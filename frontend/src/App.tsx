@@ -360,14 +360,17 @@ export function App() {
         content: t.content,
       }));
 
+      const currentSlotStatus = tasks[targetContainerId]?.status || 'idle';
+      const isSlotBusy = ['queued', 'running', 'pending_approval', 'pending_stac_approval'].includes(currentSlotStatus);
+
       const res = await api.sendWorkspaceMessage(targetContainerId, {
         message: question,
         history,
-        files: selectedFiles.join(','),
+        files: isSlotBusy ? '' : selectedFiles.join(','),
       });
 
-      // Automatically clear selected files once dispatched
-      if (selectedFiles.length > 0) setSelectedFiles([]);
+      // Only clear attached files if a new task was actually delegated
+      if (selectedFiles.length > 0 && res.type === 'task_delegated') setSelectedFiles([]);
 
       if (res.type === 'task_delegated') {
         const isQueued = res.status === 'queued';

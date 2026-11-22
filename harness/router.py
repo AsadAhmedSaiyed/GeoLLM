@@ -78,7 +78,7 @@ Existing Artifacts: {artifacts}
 Previous Analysis Summary: {summary}
 Current Workspace Status: {status}
 
-LIVE MULTI-CONTAINER STATUS (All 3 Workspaces):
+LIVE MULTI-CONTAINER STATUS (All Active Workspaces):
 {live_snapshot}
 
 CONVERSATION HISTORY:
@@ -88,7 +88,8 @@ USER MESSAGE:
 {user_message}
 
 CRITICAL RULES:
-- If the user asks for status updates, progress, what a sub-agent/container/task is currently doing ("any updates?", "about task 3", "any updates from container 3?", "any updates on this..."), ALWAYS choose "contextual_inquiry" (NEVER choose "clarification_needed").
+- If the user asks for status updates, progress, queue status, or what any sub-agent/container/task is currently doing ("any updates?", "about task 3", "how is task 4 doing?", "what are the sub-agents doing?"), ALWAYS choose "contextual_inquiry" (NEVER choose "clarification_needed" or "complex_task").
+- If Current Workspace Status is "running", "queued", "pending_approval", or "pending_stac_approval" and Attached Files for THIS message is [], any conversational question, status check, or out-of-context question MUST be classified as "contextual_inquiry" or "general_chat" (NEVER "clarification_needed").
 - If the user asks to visually inspect, zoom, or search an existing map or raster, choose "visual_inspection".
 - If the question can be accurately answered using the Live Multi-Container Status, Previous Analysis Summary, or Existing Artifacts, choose "contextual_inquiry".
 - If Attached Files is [] and the user wants to start a NEW analysis referring to "this area" / "here" without a named place, coordinates, or [AOI BBOX: ...], choose "clarification_needed" (do NOT choose "complex_task").
@@ -127,13 +128,15 @@ def _is_progress_or_status_query(user_message: str) -> bool:
     q = user_message.lower().strip()
     status_patterns = (
         r"\bany\s+updates?\b",
-        r"\bwhat\s+is\s+(?:the\s+)?(?:sub[\s-]?agent|container|task|agent)\b",
-        r"\babout\s+(?:task|container|workspace)\s*[#]?\s*[123]\b",
-        r"\b(?:from|in|on)\s+(?:task|container|workspace)\s*[#]?\s*[123]\b",
+        r"\bsub[\s-]?agents?\b",
+        r"\bwhat\s+(?:is|are)\s+(?:the\s+)?(?:sub[\s-]?agents?|containers?|tasks?|agents?|workers?)\b",
+        r"\babout\s+(?:task|container|workspace)\s*[#]?\s*\d+\b",
+        r"\b(?:from|in|on)\s+(?:task|container|workspace)\s*[#]?\s*\d+\b",
         r"\bstatus\s+of\b",
-        r"\bprogress\s+(?:of|on)\b",
-        r"\bhow\s+is\s+(?:it|the\s+task|task\s*[123]|container\s*[123])\s+(?:going|doing|progressing)\b",
-        r"\bis\s+(?:it|task\s*[123]|container\s*[123])\s+(?:done|finished|still\s+running)\b",
+        r"\bprogress\b",
+        r"\bqueue(?:d)?\b",
+        r"\bhow\s+(?:is|are)\s+(?:it|they|the\s+tasks?|task\s*\d+|container\s*\d+|sub[\s-]?agents?)\s+(?:going|doing|progressing)\b",
+        r"\bis\s+(?:it|task\s*\d+|container\s*\d+)\s+(?:done|finished|still\s+running)\b",
         r"\bwhat\s+happened\s+(?:in|to|with)\s+(?:task|container)\b",
     )
     return any(re.search(pat, q) for pat in status_patterns)
@@ -153,6 +156,17 @@ def classify_message(
         return {
             "category": "contextual_inquiry",
             "reasoning": "User is asking for live progress or status updates on a task/container.",
+            "target_artifact": None,
+            "inspection_focus": None,
+            "clarification_question": None,
+        }
+
+    # If the user explicitly attached input dataset file(s) to this message (e.g. .laz, .tif, .geojson),
+    # always delegate to the geospatial container sub-agent instead of asking for files or running VLM inspection.
+    if attached_files:
+        return {
+            "category": "complex_task",
+            "reasoning": f"User attached {len(attached_files)} dataset file(s) for analysis.",
             "target_artifact": None,
             "inspection_focus": None,
             "clarification_question": None,
@@ -259,17 +273,17 @@ def handle_general_chat(
 ) -> Dict[str, Any]:
     """Handles conceptual remote sensing questions and general chat directly."""
     snapshot_block = (
-        f"\n\n[LIVE MULTI-CONTAINER STATUS (For reference ONLY if the user asks about tasks/containers)]:\n{live_snapshot[:1200]}"
+        f"\n\n[LIVE MULTI-CONTAINER STATUS (For reference ONLY if the user asks about tasks/containers)]:\n{live_snapshot[:3000]}"
         if live_snapshot
         else ""
     )
     geollm_context = (
-        "You are GeoLLM, an autonomous AI geospatial assistant supervising 3 concurrent analysis containers (task_1, task_2, task_3). "
+        "You are GeoLLM, an autonomous AI geospatial assistant supervising all active analysis containers (task_1, task_2, task_3, task_4, ...). "
         f"The user is currently in Workspace {task_id}. "
         "Always respond directly to the user's LATEST message. "
-        "If the latest message is a casual greeting (e.g. 'hi', 'hello', 'hi bro', 'salam'), respond warmly and briefly WITHOUT dumping task statuses. "
-        "If the user asks about any container or task progress, use the LIVE MULTI-CONTAINER STATUS below to give a specific, accurate update. "
-        "You can also explain remote sensing concepts, satellite sensors, spectral indices, and GeoLLM's workflow. "
+        "If the latest message is a casual greeting or an out-of-context/general question, respond warmly, directly, and concisely WITHOUT dumping task statuses. "
+        "If the user asks about any container, sub-agent, queue, or task progress, use the LIVE MULTI-CONTAINER STATUS below to give a specific, accurate update. "
+        "You can also explain remote sensing concepts, satellite sensors, spectral indices, and GeoLLM's workflow, or answer general questions while background tasks run. "
         "Never invent facts about tools or libraries you do not know; say so plainly instead."
         + snapshot_block
     )
@@ -345,14 +359,14 @@ def handle_contextual_inquiry(
             pass
 
     geollm_context = (
-        "You are GeoLLM, a senior geospatial analyst supervising 3 concurrent analysis containers (Container #1 = task_1, Container #2 = task_2, Container #3 = task_3).\n"
+        "You are GeoLLM, a senior geospatial analyst supervising all active analysis containers (Container #1 = task_1, Container #2 = task_2, Container #3 = task_3, Container #4 = task_4, ...).\n"
         f"Active Workspace ID: {task_id}\n"
         f"Active Workspace Outputs: {json.dumps(artifacts)}\n"
         f"Active Workspace Summary & Findings: {str(summary)[:1200]}\n"
         f"{result_json_snippet}"
         f"{timeline_info}\n\n"
-        "[LIVE MULTI-CONTAINER STATUS — All 3 Workspaces (task_1, task_2, task_3)]:\n"
-        f"{(live_snapshot or 'No live snapshot provided.')[:1200]}\n\n"
+        "[LIVE MULTI-CONTAINER STATUS — All Active Workspaces]:\n"
+        f"{(live_snapshot or 'No live snapshot provided.')[:3000]}\n\n"
         "CRITICAL INSTRUCTIONS:\n"
         "1. If the user asks for updates, progress, or what the sub-agent / container is currently doing, report the EXACT live status from LIVE MULTI-CONTAINER STATUS (task question, status, step, code executions, elapsed time, deliverables).\n"
         "2. If the user asks about metrics, area changes, or findings, cite exact numbers, dates, and file names from the verified analysis above — use Charts (BarChart, LineChart, PieChart), OverviewCardBlock, and Table in openui-lang.\n"

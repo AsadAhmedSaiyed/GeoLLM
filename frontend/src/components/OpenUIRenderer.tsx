@@ -103,9 +103,11 @@ const OpenUIBlock: React.FC<{
           isStreaming={isStreaming}
           onAction={handleAction}
           onError={(errs: Array<{ code?: string; message: string; severity?: string }>) => {
-            // Ignore recoverable per-prop type-mismatch warnings so the rest of the Card/Chart/Table renders
+            // Only fall back to raw code if the root statement itself cannot be parsed at all
             const fatal = errs?.find(
-              (e) => e.severity !== 'warning' && e.code !== 'type-mismatch' && e.code !== 'unknown-component'
+              (e) =>
+                e.code === 'missing-root' ||
+                (e.code === 'syntax-error' && !program.includes('root ='))
             );
             setError(fatal ? fatal.message : null);
           }}

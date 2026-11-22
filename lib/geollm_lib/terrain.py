@@ -555,9 +555,9 @@ def fetch_orthophoto_for_bounds(
     y_min = int(lat_to_y(max_lat))
     y_max = int(lat_to_y(min_lat))
 
-    # Keep tile request count bounded to avoid slow network latency
-    if (x_max - x_min + 1) * (y_max - y_min + 1) > 36:
-        zoom = 15
+    # Keep tile request count bounded (max 16 tiles) and fetch concurrently for sub-second loading
+    while zoom > 11 and (x_max - x_min + 1) * (y_max - y_min + 1) > 16:
+        zoom -= 1
         n = 2.0 ** zoom
         x_min = int((min_lon + 180.0) / 360.0 * n)
         x_max = int((max_lon + 180.0) / 360.0 * n)
@@ -569,16 +569,28 @@ def fetch_orthophoto_for_bounds(
     w, h = tiles_x * 256, tiles_y * 256
     canvas = Image.new("RGB", (w, h), (35, 40, 48))
 
-    for i, x in enumerate(range(x_min, x_max + 1)):
-        for j, y in enumerate(range(y_min, y_max + 1)):
-            url = f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{zoom}/{y}/{x}"
-            req = urllib.request.Request(url, headers={"User-Agent": "GeoLLM/1.0"})
-            try:
-                with urllib.request.urlopen(req, timeout=3.5) as resp:
-                    tile = Image.open(io.BytesIO(resp.read()))
-                    canvas.paste(tile, (i * 256, j * 256))
-            except Exception:
-                pass
+    from concurrent.futures import ThreadPoolExecutor
+
+    tile_jobs = [
+        (i, j, x, y)
+        for i, x in enumerate(range(x_min, x_max + 1))
+        for j, y in enumerate(range(y_min, y_max + 1))
+    ]
+
+    def _fetch_one_tile(job):
+        i, j, x, y = job
+        url = f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{zoom}/{y}/{x}"
+        req = urllib.request.Request(url, headers={"User-Agent": "GeoLLM/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                return i, j, Image.open(io.BytesIO(resp.read())).convert("RGB")
+        except Exception:
+            return i, j, None
+
+    with ThreadPoolExecutor(max_workers=min(12, max(1, len(tile_jobs)))) as pool:
+        for i, j, tile in pool.map(_fetch_one_tile, tile_jobs):
+            if tile is not None:
+                canvas.paste(tile, (i * 256, j * 256))
 
     top_merc = y_min / n
     bottom_merc = (y_max + 1) / n

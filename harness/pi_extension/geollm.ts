@@ -415,4 +415,77 @@ export default function (pi: ExtensionAPI) {
       });
     },
   });
+
+  // ---- OpenStreetMap Vector Footprints Tool (Buildings, Roads, Rivers, Quarries/Mines) ----
+  pi.registerTool({
+    name: "fetch_osm_vectors",
+    label: "Fetch OpenStreetMap Vectors",
+    description:
+      "Fetch real-world OpenStreetMap (OSM) vector footprints (buildings, roads/highways, waterways/rivers, quarries/mines, industrial zones, airport runways) " +
+      "for the study area via Overpass API and stage them as an EPSG:4326 GeoJSON file (`/workspace/input/osm_vectors.geojson`) that can be read with `geopandas.read_file('/workspace/input/osm_vectors.geojson')`. " +
+      "Use this whenever vector footprints improve scientific accuracy: " +
+      "(1) separating 3D LiDAR/DSM building roofs from tree canopies using building polygons (`category == 'building'`), " +
+      "(2) masking or identifying man-made asphalt roads/runways and concrete roofs to eliminate urban false-positives in water/flood or hyperspectral mineral analysis, " +
+      "(3) counting affected buildings or road kilometers inside flood/hazard zones, or " +
+      "(4) checking if a mineral anomaly lies inside an existing quarry/mine (`category == 'quarry_mine'`). " +
+      "If `bbox` is omitted, it automatically uses the bounding box of your staged/uploaded raster or LiDAR file.",
+    parameters: Type.Object({
+      bbox: Type.Optional(
+        Type.Array(Type.Number(), {
+          description: "Optional bounding box [min_lon, min_lat, max_lon, max_lat] in EPSG:4326. If omitted, inferred from staged input rasters/point clouds.",
+        })
+      ),
+      location_name: Type.Optional(
+        Type.String({ description: "Optional place name to geocode if bbox is not provided." })
+      ),
+      categories: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "Feature categories to fetch: ['buildings', 'roads', 'waterways', 'quarries_mines', 'industrial', 'landuse']. Defaults to all core categories.",
+        })
+      ),
+      filename: Type.Optional(
+        Type.String({ description: "Output GeoJSON filename inside /workspace/input/ (default: 'osm_vectors.geojson')." })
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+      return await new Promise((resolve) => {
+        const path = require("node:path");
+        const stacCli = path.resolve(__dirname, "..", "stac_tool_cli.py");
+        const child = spawn(python, [stacCli, "fetch_osm"], {
+          env: process.env,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d: Buffer) => { stdout += d.toString(); });
+        child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
+        child.on("close", () => {
+          try {
+            const parsed = JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}");
+            resolve({
+              content: [{ type: "text", text: parsed.message || JSON.stringify(parsed, null, 2) }],
+              details: parsed,
+              isError: parsed.ok === false,
+            });
+          } catch {
+            resolve({
+              content: [{ type: "text", text: `OSM vector fetch failed: ${stderr || stdout}` }],
+              details: { ok: false, error: stderr || stdout },
+              isError: true,
+            });
+          }
+        });
+        child.on("error", (err: Error) => {
+          resolve({
+            content: [{ type: "text", text: `OSM vector fetch error: ${err.message}` }],
+            details: { ok: false, error: err.message },
+            isError: true,
+          });
+        });
+        child.stdin.write(JSON.stringify(params));
+        child.stdin.end();
+      });
+    },
+  });
 }

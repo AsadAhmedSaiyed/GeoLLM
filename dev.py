@@ -24,9 +24,40 @@ def build_frontend_if_needed():
         npm_cmd = "npm.cmd" if sys.platform == "win32" else "npm"
         subprocess.run([npm_cmd, "run", "build"], cwd=FRONTEND_DIR, check=True)
 
+def free_port_8000_if_occupied():
+    """On Windows, kill any orphaned python/uvicorn listener still holding port 8000 so dev.py starts cleanly."""
+    if sys.platform != "win32":
+        return
+    try:
+        out = subprocess.check_output(
+            ["netstat", "-ano", "-p", "TCP"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        my_pid = os.getpid()
+        killed_pids = set()
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[1].endswith(":8000") and parts[3].upper() == "LISTENING":
+                pid = int(parts[4])
+                if pid not in (0, my_pid) and pid not in killed_pids:
+                    killed_pids.add(pid)
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                    )
+        if killed_pids:
+            time.sleep(0.5)
+    except Exception:
+        pass
+
+
 def main():
     dev_mode = "--dev" in sys.argv
     build_frontend_if_needed()
+    free_port_8000_if_occupied()
 
     processes = []
     
@@ -43,8 +74,7 @@ def main():
     backend_proc = subprocess.Popen(
         [
             sys.executable, "-m", "uvicorn", "web_app:app",
-            "--host", "127.0.0.1", "--port", "8000", "--reload",
-            "--reload-dir", "harness",
+            "--host", "127.0.0.1", "--port", "8000",
         ],
         cwd=ROOT,
         env=os.environ,

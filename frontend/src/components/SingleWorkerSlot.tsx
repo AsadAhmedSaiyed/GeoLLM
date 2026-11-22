@@ -282,6 +282,10 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
       .map((a) => a.text);
 
     if (task.answer && task.answer.trim()) {
+      // If task.answer already includes an OpenUI block, always prefer task.answer
+      if (task.answer.includes('root =') || task.answer.toLowerCase().includes('```openui')) {
+        return task.answer;
+      }
       // Guard against vision revision updates overwriting detailed measurement tables
       const hasTable = task.answer.includes('|') || task.answer.includes('MEASURED') || task.answer.includes('Spectral class');
       if (!hasTable && textParts.length > 1) {
@@ -483,7 +487,33 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
 
   const renderTaskRunSections = () => (
     <div className="flex flex-col gap-3 w-full my-1">
-
+      {/* 1. Queued Status Banner */}
+      {task.status === 'queued' && (
+        <div
+          className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-3.5 flex items-center justify-between gap-3"
+          style={{ borderLeft: '4px solid #F59E0B' }}
+        >
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-bold text-amber-400">
+              ⏳ Task Queued — Waiting for Container RAM
+            </span>
+            <span className="text-[11.5px] text-muted-foreground font-mono">
+              {task.step || 'This job will start automatically as soon as an active container finishes and frees RAM.'}
+            </span>
+          </div>
+          {onCancelTask && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs border-amber-500/40 text-amber-300 hover:bg-amber-500/20"
+              onClick={() => onCancelTask(taskId)}
+            >
+              Cancel Queue
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* 2. Input Quality Gate Status Card */}
       {inputGateActivity && (

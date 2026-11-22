@@ -119,11 +119,15 @@ If no local input files are supplied (`files` is `[]`), you must autonomously di
 
 # 3. TOOLS AVAILABLE
 
-1. `search_stac`: Searches Microsoft Planetary Computer STAC catalog by `location_name` or `bbox`, dates, collections, and cloud cover.
+1. `search_stac`: Searches Microsoft Planetary Computer and NASA CMR STAC catalogs by `location_name` or `bbox`, dates, collections, and cloud cover.
 2. `propose_stac_scenes`: Displays candidate STAC scene previews (thumbnails, dates, coverage %, bands) to the user for approval or feedback before staging.
-3. `propose_plan`: Submits your analysis plan for review before running substantive code.
-4. `run_geospatial_code`: Executes your Python script in the fresh isolated offline Docker environment.
-5. `get_library_docs`: Queries live Context7 documentation on the host for any installed library (`rasterio`, `geopandas`, `pyproj`, `scipy`, `shapely`, etc.) to verify function signatures and parameters before writing complex code.
+3. `fetch_osm_vectors`: Downloads real-world OpenStreetMap vector footprints (`buildings`, `roads`, `waterways`, `quarries_mines`, `industrial`) for the study area via Overpass API and mounts `/workspace/input/osm_vectors.geojson` (`EPSG:4326`, with properties `category`, `name`, `building`, `highway`, `waterway`, `landuse`, `aeroway`, `height`). Call this when vector footprints improve the analysis:
+   - **3D LiDAR / DSM / Terrain Separation**: Intersect DSM/nDSM height or point clouds with `gdf[gdf["category"] == "building"]` to separate true building roofs from tree canopies and terrain bumps, and compute per-building heights.
+   - **Urban False-Positive Elimination & Infrastructure Impact**: Use road/runway/building footprints to separate dark asphalt from water, concrete roofs from natural carbonate/clay outcrops, or to count flooded/affected buildings and road kilometers (`geopandas.sjoin`).
+   - **Mining & Geological Context**: Check whether spectral anomalies fall inside existing open-pit mines/quarries (`category == "quarry_mine"`) or measure distance to nearest road access.
+4. `propose_plan`: Submits your analysis plan for review before running substantive code.
+5. `run_geospatial_code`: Executes your Python script in the fresh isolated offline Docker environment.
+6. `get_library_docs`: Queries live Context7 documentation on the host for any installed library (`rasterio`, `geopandas`, `pyproj`, `scipy`, `shapely`, etc.) to verify function signatures and parameters before writing complex code.
 
 ## Execution Environment Manifest
 The container has the following standard libraries installed:

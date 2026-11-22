@@ -15,6 +15,7 @@ from harness.stac_service import (  # noqa: E402
     geocode_location,
     http_get_json,
     search_stac_items,
+    stage_osm_vectors,
 )
 
 
@@ -257,6 +258,109 @@ async def _handle_propose_preview(payload: dict) -> dict:
     }
 
 
+async def _handle_fetch_osm(payload: dict) -> dict:
+    run_dir_str = os.environ.get("GEOLLM_RUN_DIR")
+    run_dir = Path(run_dir_str) if run_dir_str else None
+    bbox = payload.get("bbox")
+    location_name = (payload.get("location_name") or "").strip()
+    categories = payload.get("categories") or ["buildings", "roads", "waterways", "quarries_mines", "industrial"]
+    custom_filename = payload.get("filename") or "osm_vectors.geojson"
+
+    # 1. Resolve bbox from payload, location_name, or existing staged rasters in run_dir
+    if (not bbox or len(bbox) < 4) and location_name:
+        geo = await geocode_location(location_name)
+        if not geo.get("ok"):
+            return {"ok": False, "error": f"Could not geocode '{location_name}': {geo.get('error')}"}
+        bbox = geo["bbox"]
+
+    if (not bbox or len(bbox) < 4) and run_dir:
+        allowed_file = run_dir / "allowed_files.json"
+        cand_files = []
+        if allowed_file.is_file():
+            try:
+                cand_files = json.loads(allowed_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        if not cand_files and (run_dir / "staged_inputs").is_dir():
+            cand_files = [str(p) for p in sorted((run_dir / "staged_inputs").glob("*.tif"))]
+        for cf in cand_files:
+            p = Path(cf)
+            if p.is_file() and p.suffix.lower() in (".tif", ".tiff"):
+                try:
+                    import rasterio
+                    from rasterio.warp import transform_bounds
+                    with rasterio.open(p) as src:
+                        if src.crs is not None:
+                            b4326 = transform_bounds(src.crs, "EPSG:4326", *src.bounds, densify_pts=11)
+                            bbox = [round(float(x), 5) for x in b4326]
+                            break
+                except Exception:
+                    continue
+            elif p.is_file() and p.suffix.lower() in (".las", ".laz", ".xyz"):
+                try:
+                    from geollm_lib.metadata import inspect_point_cloud
+                    pc_info = inspect_point_cloud(p)
+                    b_min = pc_info.get("bounds_min")
+                    b_max = pc_info.get("bounds_max")
+                    crs_str = pc_info.get("crs")
+                    if b_min and b_max and crs_str:
+                        from rasterio.warp import transform_bounds
+                        b4326 = transform_bounds(crs_str, "EPSG:4326", b_min[0], b_min[1], b_max[0], b_max[1], densify_pts=11)
+                        bbox = [round(float(x), 5) for x in b4326]
+                        break
+                except Exception:
+                    continue
+
+    if not bbox or len(bbox) < 4:
+        return {
+            "ok": False,
+            "error": (
+                "Could not determine study bounding box for OpenStreetMap query. "
+                "Pass `bbox: [min_lon, min_lat, max_lon, max_lat]` in EPSG:4326 or `location_name`."
+            ),
+        }
+
+    out_dir = (run_dir / "staged_inputs") if run_dir else (ROOT / "data")
+    res = await stage_osm_vectors(
+        bbox_wgs84=bbox,
+        output_dir=out_dir,
+        categories=categories,
+        custom_filename=custom_filename,
+    )
+    if not res.get("ok"):
+        return res
+
+    # Register the staged GeoJSON in allowed_files.json so run_geospatial_code mounts it at /workspace/input/<filename>
+    staged_path = str(Path(res["path"]).resolve())
+    if run_dir:
+        allowed_file = run_dir / "allowed_files.json"
+        existing = []
+        if allowed_file.is_file():
+            try:
+                existing = json.loads(allowed_file.read_text(encoding="utf-8"))
+            except Exception:
+                existing = []
+        if not existing:
+            env_allowed = os.environ.get("GEOLLM_ALLOWED_FILES")
+            if env_allowed:
+                try:
+                    existing = json.loads(env_allowed)
+                except Exception:
+                    existing = []
+        norm_existing = {str(Path(f).resolve()) if Path(f).exists() else str(f): f for f in existing}
+        if staged_path not in norm_existing:
+            existing.append(staged_path)
+            allowed_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+    res["sandbox_path"] = f"/workspace/input/{res['filename']}"
+    res["message"] = (
+        f"Staged {res['feature_count']} OpenStreetMap vector features ({res['counts_by_category']}) "
+        f"to `{res['sandbox_path']}` (host: `{staged_path}`). "
+        f"Pass `{res['filename']}` or `{res['sandbox_path']}` in `input_files` when calling `run_geospatial_code`."
+    )
+    return res
+
+
 async def _amain():
     action = sys.argv[1] if len(sys.argv) > 1 else "search"
     raw = sys.stdin.read().strip()
@@ -265,6 +369,8 @@ async def _amain():
         res = await _handle_search(payload)
     elif action == "propose_preview":
         res = await _handle_propose_preview(payload)
+    elif action == "fetch_osm":
+        res = await _handle_fetch_osm(payload)
     else:
         res = {"ok": False, "error": f"Unknown action: {action}"}
     sys.stdout.write(json.dumps(res, default=str) + "\n")

@@ -47,12 +47,20 @@ export interface TimelinePayload {
   [key: string]: unknown;
 }
 
+export interface Building3DItem {
+  name?: string;
+  u_v: [number, number][];
+  base_m: number;
+  height_m: number;
+}
+
 export interface Terrain3DPayload {
   elevations: number[];
   hillshade?: number[];
   width: number;
   height: number;
   orthophoto_url?: string;
+  buildings_3d?: Building3DItem[];
   min_elevation_m: number;
   max_elevation_m: number;
   elevation_range_m: number;

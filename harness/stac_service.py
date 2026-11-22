@@ -1409,4 +1409,422 @@ async def stage_stac_aoi_native(
         return {"ok": False, "error": err}
 
 
+OVERPASS_ENDPOINTS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
+
+OSM_CATEGORY_QUERIES = {
+    "buildings": ('way["building"]', 'relation["building"]'),
+    "roads": ('way["highway"]',),
+    "waterways": (
+        'way["waterway"]',
+        'way["natural"="water"]',
+        'relation["natural"="water"]',
+        'way["landuse"="reservoir"]',
+    ),
+    "quarries_mines": (
+        'way["landuse"="quarry"]',
+        'relation["landuse"="quarry"]',
+        'node["man_made"="mineshaft"]',
+        'node["man_made"="adit"]',
+        'way["industrial"="mine"]',
+    ),
+    "industrial": (
+        'way["landuse"="industrial"]',
+        'relation["landuse"="industrial"]',
+        'way["aeroway"]',
+    ),
+    "landuse": (
+        'way["landuse"]',
+        'way["natural"]',
+    ),
+}
+
+
+def _osm_elements_to_geojson(
+    elements: List[Dict[str, Any]],
+    requested_categories: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Convert OSM JSON elements (from OSM API 0.6 `map.json` or Overpass `out body geom;`) into EPSG:4326 GeoJSON."""
+    features: List[Dict[str, Any]] = []
+    counts_by_type: Dict[str, int] = {}
+
+    POLYGON_KEYS = {"building", "landuse", "natural", "amenity", "leisure", "industrial", "shop", "tourism"}
+
+    # Pass 1: Index node coordinates and way geometries (supports both OSM API 0.6 node refs and Overpass inline geom)
+    node_coords: Dict[Any, List[float]] = {}
+    for el in elements:
+        if el.get("type") == "node" and "lon" in el and "lat" in el:
+            node_coords[el.get("id")] = [float(el["lon"]), float(el["lat"])]
+
+    way_coords: Dict[Any, List[List[float]]] = {}
+    for el in elements:
+        if el.get("type") == "way":
+            pts = el.get("geometry")
+            if pts:
+                coords = [[float(p["lon"]), float(p["lat"])] for p in pts if isinstance(p, dict) and "lon" in p and "lat" in p]
+            else:
+                nids = el.get("nodes") or []
+                coords = [node_coords[nid] for nid in nids if nid in node_coords]
+            if len(coords) >= 2:
+                way_coords[el.get("id")] = coords
+
+    # Map user-facing category names to internal feature category keys
+    cat_filter: Optional[set] = None
+    if requested_categories:
+        cat_map = {
+            "buildings": "building",
+            "building": "building",
+            "roads": "road",
+            "road": "road",
+            "waterways": "water",
+            "water": "water",
+            "quarries_mines": "quarry_mine",
+            "quarry_mine": "quarry_mine",
+            "industrial": "industrial_aeroway",
+            "landuse": "landuse_natural",
+        }
+        mapped = {cat_map[c.strip().lower()] for c in requested_categories if c.strip().lower() in cat_map}
+        if mapped:
+            cat_filter = mapped
+
+    seen_ids: set = set()
+    for el in elements:
+        el_type = el.get("type")
+        el_id = el.get("id")
+        osm_uid = f"{el_type}/{el_id}"
+        if osm_uid in seen_ids:
+            continue
+
+        tags = dict(el.get("tags") or {})
+        if not tags:
+            continue
+
+        # Classify primary feature category for convenient downstream filtering
+        feat_cat = "other"
+        if "building" in tags:
+            feat_cat = "building"
+        elif "highway" in tags:
+            feat_cat = "road"
+        elif "waterway" in tags or tags.get("natural") == "water" or tags.get("landuse") in ("reservoir", "basin"):
+            feat_cat = "water"
+        elif tags.get("landuse") == "quarry" or tags.get("industrial") == "mine" or tags.get("man_made") in ("mineshaft", "adit"):
+            feat_cat = "quarry_mine"
+        elif "aeroway" in tags or tags.get("landuse") == "industrial":
+            feat_cat = "industrial_aeroway"
+        elif "landuse" in tags or "natural" in tags:
+            feat_cat = "landuse_natural"
+
+        if feat_cat == "other":
+            continue
+        if cat_filter and feat_cat not in cat_filter:
+            continue
+
+        geom_obj: Optional[Dict[str, Any]] = None
+        if el_type == "node":
+            lon = el.get("lon")
+            lat = el.get("lat")
+            if lon is not None and lat is not None:
+                geom_obj = {"type": "Point", "coordinates": [float(lon), float(lat)]}
+        elif el_type == "way":
+            coords = way_coords.get(el_id) or []
+            if len(coords) >= 2:
+                is_closed = len(coords) >= 4 and coords[0][0] == coords[-1][0] and coords[0][1] == coords[-1][1]
+                is_area = is_closed and (
+                    any(k in tags for k in POLYGON_KEYS)
+                    or tags.get("area") == "yes"
+                    or tags.get("aeroway") in ("apron", "terminal", "helipad")
+                ) and tags.get("area") != "no"
+                if is_area:
+                    geom_obj = {"type": "Polygon", "coordinates": [coords]}
+                else:
+                    geom_obj = {"type": "LineString", "coordinates": coords}
+        elif el_type == "relation":
+            members = el.get("members") or []
+            outer_rings = []
+            for m in members:
+                if m.get("role") in ("outer", ""):
+                    if m.get("geometry"):
+                        coords = [[float(p["lon"]), float(p["lat"])] for p in m["geometry"] if "lon" in p and "lat" in p]
+                    elif m.get("type") == "way" and m.get("ref") in way_coords:
+                        coords = way_coords[m["ref"]]
+                    else:
+                        coords = []
+                    if len(coords) >= 4 and coords[0] == coords[-1]:
+                        outer_rings.append(coords)
+            if len(outer_rings) == 1:
+                geom_obj = {"type": "Polygon", "coordinates": outer_rings}
+            elif len(outer_rings) > 1:
+                geom_obj = {"type": "MultiPolygon", "coordinates": [[r] for r in outer_rings]}
+
+        if not geom_obj:
+            continue
+
+        seen_ids.add(osm_uid)
+        counts_by_type[feat_cat] = counts_by_type.get(feat_cat, 0) + 1
+        props = {
+            "osm_id": osm_uid,
+            "osm_type": el_type,
+            "category": feat_cat,
+            "name": tags.get("name") or tags.get("name:en") or "",
+            "building": tags.get("building") or "",
+            "building_levels": tags.get("building:levels") or "",
+            "height": tags.get("height") or "",
+            "highway": tags.get("highway") or "",
+            "waterway": tags.get("waterway") or "",
+            "landuse": tags.get("landuse") or "",
+            "natural": tags.get("natural") or "",
+            "aeroway": tags.get("aeroway") or "",
+            "industrial": tags.get("industrial") or "",
+            "man_made": tags.get("man_made") or "",
+        }
+        features.append({
+            "type": "Feature",
+            "properties": props,
+            "geometry": geom_obj,
+        })
+
+    return {
+        "type": "FeatureCollection",
+        "features": features,
+        "summary_counts": counts_by_type,
+    }
+
+
+async def _fetch_osm_api06_tile(
+    sub_bbox: List[float],
+    timeout: float = 10.0,
+) -> tuple[str, List[Dict[str, Any]], str]:
+    """Fetch raw OSM JSON elements for a single tile via official OpenStreetMap API 0.6.
+    Returns (status, elements, error_msg) where status is 'ok', 'too_dense' (HTTP 400), or 'error'.
+    """
+    min_lon, min_lat, max_lon, max_lat = [round(float(x), 5) for x in sub_bbox[:4]]
+    url = f"https://api.openstreetmap.org/api/0.6/map.json?bbox={min_lon},{min_lat},{max_lon},{max_lat}"
+    headers = {"User-Agent": "GeoLLM-Scientific-Agent/1.0", "Accept": "application/json"}
+    try:
+        if HAS_HTTPX:
+            async with httpx.AsyncClient(timeout=timeout, headers=headers, follow_redirects=True) as client:
+                resp = await client.get(url)
+                if resp.status_code == 400:
+                    return "too_dense", [], resp.text[:160]
+                resp.raise_for_status()
+                return "ok", (resp.json().get("elements") or []), ""
+        else:
+            req = urllib.request.Request(url, headers=headers)
+            def _do_get():
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        return "ok", (json.loads(r.read().decode("utf-8")).get("elements") or []), ""
+                except urllib.error.HTTPError as he:
+                    if he.code == 400:
+                        return "too_dense", [], str(he)
+                    raise
+            return await asyncio.to_thread(_do_get)
+    except Exception as exc:
+        return "error", [], f"{type(exc).__name__}: {exc}"
+
+
+async def stage_osm_vectors(
+    bbox_wgs84: List[float],
+    output_dir: Path,
+    categories: Optional[List[str]] = None,
+    custom_filename: Optional[str] = None,
+    timeout: float = 10.0,
+    max_total_s: float = 24.0,
+    max_requests: int = 24,
+) -> Dict[str, Any]:
+    """
+    Fetches OpenStreetMap vector footprints (buildings, roads, waterways, quarries/mines, industrial/runways)
+    for `bbox_wgs84` ([min_lon, min_lat, max_lon, max_lat]) and stages an EPSG:4326 GeoJSON file
+    (`osm_vectors.geojson`) into `output_dir`.
+
+    Uses dynamic adaptive quadtree tiling against the Fastly-backed official OpenStreetMap REST API 0.6:
+    - Computes the initial tile grid dynamically from the requested bbox area (respecting OSM's 0.25 sq-deg limit).
+    - Sparse areas (desert, mountains, rural) succeed in 1-4 requests.
+    - Dense urban tiles that hit OSM's 50,000-node limit (HTTP 400) automatically split into 4 sub-quadrants
+      and fetch concurrently within the wall-clock and request budget, then stitch & deduplicate by osm_id.
+    """
+    import math
+
+    if not bbox_wgs84 or len(bbox_wgs84) < 4:
+        return {"ok": False, "error": "bbox_wgs84 [min_lon, min_lat, max_lon, max_lat] is required"}
+
+    req_min_lon, req_min_lat, req_max_lon, req_max_lat = [round(float(x), 5) for x in bbox_wgs84[:4]]
+    lon_span = max(0.001, req_max_lon - req_min_lon)
+    lat_span = max(0.001, req_max_lat - req_min_lat)
+    area_sq_deg = lon_span * lat_span
+
+    # Dynamically compute initial grid dimensions so every tile is well below OSM API's 0.25 sq-deg hard cap.
+    # For huge regions (>1,000s sq km), tile dynamically up to a 4x4 grid (or cap span to 1.2 deg ~ 130 km).
+    min_lon, min_lat, max_lon, max_lat = req_min_lon, req_min_lat, req_max_lon, req_max_lat
+    was_clipped = False
+    if lon_span > 1.2 or lat_span > 1.2:
+        c_lon = (min_lon + max_lon) / 2.0
+        c_lat = (min_lat + max_lat) / 2.0
+        half_lon = min(lon_span / 2.0, 0.6)
+        half_lat = min(lat_span / 2.0, 0.6)
+        min_lon, max_lon = round(c_lon - half_lon, 5), round(c_lon + half_lon, 5)
+        min_lat, max_lat = round(c_lat - half_lat, 5), round(c_lat + half_lat, 5)
+        lon_span = max_lon - min_lon
+        lat_span = max_lat - min_lat
+        area_sq_deg = lon_span * lat_span
+        was_clipped = True
+
+    nx = max(1, min(4, math.ceil(lon_span / 0.20)))
+    ny = max(1, min(4, math.ceil(lat_span / 0.20)))
+    while (lon_span / nx) * (lat_span / ny) > 0.18 and max(nx, ny) < 4:
+        if (lon_span / nx) >= (lat_span / ny):
+            nx += 1
+        else:
+            ny += 1
+
+    cats = categories or ["buildings", "roads", "waterways", "quarries_mines", "industrial"]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(re.sub(r"[/\\]+", "_", custom_filename or "osm_vectors.geojson")).name
+    if not safe_name.lower().endswith(".geojson"):
+        safe_name = f"{Path(safe_name).stem}.geojson"
+    dest_path = output_dir / safe_name
+
+    # Build initial tile queue ordered from center outward so dense megacities prioritize core AOI first
+    c_lon = (min_lon + max_lon) / 2.0
+    c_lat = (min_lat + max_lat) / 2.0
+    dx = lon_span / nx
+    dy = lat_span / ny
+    pending_tiles: List[tuple[List[float], int]] = []
+    for ix in range(nx):
+        for iy in range(ny):
+            t_bbox = [
+                round(min_lon + ix * dx, 5),
+                round(min_lat + iy * dy, 5),
+                round(min_lon + (ix + 1) * dx, 5),
+                round(min_lat + (iy + 1) * dy, 5),
+            ]
+            pending_tiles.append((t_bbox, 0))
+    pending_tiles.sort(
+        key=lambda item: ((item[0][0] + item[0][2]) / 2.0 - c_lon) ** 2
+        + ((item[0][1] + item[0][3]) / 2.0 - c_lat) ** 2
+    )
+
+    all_elements: List[Dict[str, Any]] = []
+    last_err = "OSM API did not respond in time"
+    t_start = time.time()
+    requests_made = 0
+    tiles_succeeded = 0
+    tiles_skipped_budget = 0
+    max_depth = 3
+
+    # Adaptive quadtree breadth-first fetch with polite concurrency (4 in parallel)
+    while pending_tiles and requests_made < max_requests and (time.time() - t_start) < max_total_s:
+        remaining_budget = max_requests - requests_made
+        batch_size = min(4, len(pending_tiles), remaining_budget)
+        batch = pending_tiles[:batch_size]
+        pending_tiles = pending_tiles[batch_size:]
+        requests_made += len(batch)
+
+        rem_time = max(3.0, min(timeout, max_total_s - (time.time() - t_start)))
+        results = await asyncio.gather(
+            *[_fetch_osm_api06_tile(tb, timeout=rem_time) for tb, _ in batch],
+            return_exceptions=True,
+        )
+
+        next_splits: List[tuple[List[float], int]] = []
+        for (tb, depth), res in zip(batch, results):
+            if isinstance(res, Exception):
+                last_err = f"{type(res).__name__}: {res}"
+                continue
+            status, elems, err_msg = res
+            if status == "ok":
+                tiles_succeeded += 1
+                all_elements.extend(elems)
+            elif status == "too_dense":
+                last_err = err_msg or "Tile exceeded 50,000 OSM nodes"
+                t_w = tb[2] - tb[0]
+                t_h = tb[3] - tb[1]
+                if depth < max_depth and max(t_w, t_h) > 0.008:
+                    mx = round((tb[0] + tb[2]) / 2.0, 5)
+                    my = round((tb[1] + tb[3]) / 2.0, 5)
+                    sub_quads = [
+                        ([tb[0], tb[1], mx, my], depth + 1),
+                        ([mx, tb[1], tb[2], my], depth + 1),
+                        ([tb[0], my, mx, tb[3]], depth + 1),
+                        ([mx, my, tb[2], tb[3]], depth + 1),
+                    ]
+                    next_splits.extend(sub_quads)
+                else:
+                    tiles_skipped_budget += 1
+            else:
+                last_err = err_msg or last_err
+
+        if next_splits:
+            next_splits.sort(
+                key=lambda item: ((item[0][0] + item[0][2]) / 2.0 - c_lon) ** 2
+                + ((item[0][1] + item[0][3]) / 2.0 - c_lat) ** 2
+            )
+            # Prioritize newly subdivided quadrants close to center
+            pending_tiles = next_splits + pending_tiles
+
+    tiles_skipped_budget += len(pending_tiles)
+    coverage_complete = (tiles_skipped_budget == 0 and not was_clipped and tiles_succeeded > 0)
+
+    # Fallback: Overpass API only if OSM API 0.6 returned zero elements across all tiles
+    if not all_elements:
+        selectors: List[str] = []
+        for c in cats:
+            c_key = str(c).strip().lower()
+            if c_key in OSM_CATEGORY_QUERIES:
+                for sel in OSM_CATEGORY_QUERIES[c_key]:
+                    if sel not in selectors:
+                        selectors.append(sel)
+        if not selectors:
+            for sel_group in OSM_CATEGORY_QUERIES.values():
+                for sel in sel_group:
+                    if sel not in selectors:
+                        selectors.append(sel)
+
+        ov_bbox = f"({min_lat},{min_lon},{max_lat},{max_lon})"
+        stmt_lines = [f"  {sel}{ov_bbox};" for sel in selectors]
+        overpass_ql = (
+            f"[out:json][timeout:10];\n(\n"
+            + "\n".join(stmt_lines)
+            + "\n);\nout body geom qt 5000;"
+        )
+        for endpoint in OVERPASS_ENDPOINTS:
+            try:
+                if HAS_HTTPX:
+                    async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": "GeoLLM-Scientific-Agent/1.0"}) as client:
+                        resp = await client.post(endpoint, data={"data": overpass_ql})
+                        resp.raise_for_status()
+                        all_elements = resp.json().get("elements") or []
+                        if all_elements:
+                            break
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                continue
+
+    if not all_elements:
+        return {"ok": False, "error": f"Can't find OpenStreetMap vector data ({last_err})."}
+
+    fc = _osm_elements_to_geojson(all_elements, requested_categories=cats)
+    summary_counts = fc.pop("summary_counts", {})
+    fc["crs"] = {"type": "name", "properties": {"name": "urn:ogc:def:crs:OGC:1.3:CRS84"}}
+    dest_path.write_text(json.dumps(fc), encoding="utf-8")
+    size_mb = round(dest_path.stat().st_size / (1024 * 1024), 3)
+
+    return {
+        "ok": True,
+        "filename": dest_path.name,
+        "path": str(dest_path),
+        "size_mb": size_mb,
+        "feature_count": len(fc["features"]),
+        "counts_by_category": summary_counts,
+        "bbox": [min_lon, min_lat, max_lon, max_lat],
+        "categories": cats,
+        "tiles_fetched": tiles_succeeded,
+        "coverage_complete": coverage_complete,
+    }
+
+
+
 

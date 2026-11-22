@@ -296,6 +296,21 @@ async def handle_workspace_message(task_id: str, payload: WorkspaceMessagePayloa
         )
         category = classification.get("category", "general_chat")
 
+        # When the current workspace container is actively running/queued/awaiting approval and the user
+        # sends a chat message without new files attached, ensure conversational questions, status checks,
+        # and out-of-context topics are always answered by the Main LLM instead of asking for AOI clarification
+        # or hitting workspace_busy on follow-up questions.
+        is_workspace_busy = ts.status in ("queued", "running", "pending_approval", "pending_stac_approval")
+        if is_workspace_busy and not attached_files and "[AOI BBOX:" not in user_text:
+            if category == "clarification_needed":
+                category = "contextual_inquiry" if router._is_progress_or_status_query(user_text) else "general_chat"
+            elif category == "complex_task" and (
+                "?" in user_text
+                or len(user_text.split()) <= 14
+                or router._is_progress_or_status_query(user_text)
+            ):
+                category = "contextual_inquiry"
+
         # 2. Category D: Clarification needed
         if category == "clarification_needed":
             q = classification.get("clarification_question") or (
@@ -417,8 +432,8 @@ async def handle_workspace_message(task_id: str, payload: WorkspaceMessagePayloa
     ):
         prior_user_msgs = [
             str(h.get("content", "")).strip()
-            for h in history[:-1]
-            if h.get("role") == "user" and len(str(h.get("content", "")).strip()) > 25
+            for h in (payload.history or [])[:-1]
+            if isinstance(h, dict) and h.get("role") == "user" and len(str(h.get("content", "")).strip()) > 25
         ]
         if prior_user_msgs and prior_user_msgs[-1].lower() not in user_text.lower():
             effective_question = f"{prior_user_msgs[-1]}\n\nFollow-up instruction: {user_text}"
@@ -496,9 +511,12 @@ async def stream_task(task_id: str, request: Request):
     except (ValueError, TypeError):
         last_sent_id = 0
 
+    single_poll = request.query_params.get("poll") == "1"
+
     async def event_generator():
         nonlocal last_sent_id
         last_keepalive = time.time()
+        started_at = time.time()
 
         while True:
             if _server_shutting_down or await request.is_disconnected():
@@ -529,22 +547,17 @@ async def stream_task(task_id: str, request: Request):
                 last_keepalive = time.time()
                 yield f"id: {ev_id}\ndata: {json.dumps(ev)}\n\n"
 
-            # Stop streaming only after the final finish event has been transmitted
-            if current.status in ("done", "partial", "failed"):
-                last_ev = current.event_log[-1] if current.event_log else {}
-                try:
-                    last_ev_id = int(last_ev.get("id", 0))
-                except (ValueError, TypeError):
-                    last_ev_id = 0
-                if last_ev.get("type") == "finish" and last_sent_id >= last_ev_id:
-                    break
+            # Close stream immediately when task is not actively running (queued, pending approval, done, failed, idle)
+            # so idle/waiting tabs never hold open HTTP/1.1 browser connection slots (max 6 per host).
+            if single_poll or current.status != "running":
+                break
 
             now = time.time()
             if now - last_keepalive >= 15.0:
                 last_keepalive = now
                 yield ": keepalive\n\n"
 
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.25)
 
     headers = {
         "Cache-Control": "no-cache",
@@ -552,6 +565,29 @@ async def stream_task(task_id: str, request: Request):
         "Connection": "keep-alive",
     }
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
+
+
+@app.get("/api/tasks/{task_id}/events")
+async def get_task_events(task_id: str, since_id: int = 0):
+    """Non-blocking JSON batch endpoint for task events — never holds an HTTP/1.1 connection open."""
+    ts = task_manager.get_task(task_id)
+    if not ts:
+        return JSONResponse({"error": f"Unknown task: {task_id}"}, status_code=404)
+    events = []
+    with task_manager._lock:
+        for ev in ts.event_log:
+            try:
+                ev_id = int(ev.get("id", 0))
+            except (ValueError, TypeError):
+                ev_id = 0
+            if ev_id > since_id:
+                events.append(ev)
+    return JSONResponse({
+        "task_id": task_id,
+        "status": ts.status,
+        "step": ts.step,
+        "events": events,
+    })
 
 
 @app.post("/api/tasks/{task_id}/cancel")
@@ -565,7 +601,7 @@ async def cancel_task(task_id: str):
 async def reset_task(task_id: str):
     if task_id in task_manager.tasks:
         ts = task_manager.tasks[task_id]
-        if ts.status in ("running", "pending_approval", "pending_stac_approval"):
+        if ts.status in ("queued", "running", "pending_approval", "pending_stac_approval"):
             task_manager.cancel_task(task_id)
         with task_manager._lock:
             ts.status = "idle"
@@ -723,6 +759,189 @@ async def get_timeline(task_id: str):
     return JSONResponse({"error": "timeline.json not found"}, status_code=404)
 
 
+def _extract_3d_buildings_for_terrain(run_dir: Path, payload: dict) -> List[dict]:
+    """Extracts crisp building footprint polygons (from OSM vectors or task building GeoJSONs)
+    projected into normalized [u, v] coordinates on the 3D terrain/LiDAR mesh, with sampled heights."""
+    bounds = payload.get("bounds")
+    crs_str = payload.get("crs") or "EPSG:4326"
+    width = int(payload.get("width") or 0)
+    height = int(payload.get("height") or 0)
+    elevs = payload.get("elevations") or []
+    is_lidar = bool(payload.get("is_lidar"))
+    min_z = float(payload.get("min_elevation_m") or 0.0)
+    if not bounds or len(bounds) < 4 or width <= 1 or height <= 1 or not elevs:
+        return []
+
+    min_x, min_y, max_x, max_y = [float(b) for b in bounds[:4]]
+    span_x = max_x - min_x
+    span_y = max_y - min_y
+    if span_x <= 0 or span_y <= 0:
+        return []
+
+    # Candidate GeoJSON files: prefer OSM building footprints, then task-generated building GeoJSONs
+    geojson_cands: List[Path] = []
+    osm_staged = run_dir / "staged_inputs" / "osm_vectors.geojson"
+    if osm_staged.is_file():
+        geojson_cands.append(osm_staged)
+    for folder in (run_dir / "outputs", run_dir / "scratch" / "outputs"):
+        if folder.is_dir():
+            for fp in sorted(folder.glob("*.geojson")):
+                if any(k in fp.name.lower() for k in ("building", "osm", "footprint", "structure")):
+                    if fp not in geojson_cands:
+                        geojson_cands.append(fp)
+
+    if not geojson_cands:
+        return []
+
+    import numpy as np
+    from pyproj import Transformer
+
+    elev_2d = np.asarray(elevs, dtype=np.float32).reshape((height, width))
+    eff_min_z = max(0.0, min_z) if is_lidar else max(-500.0, min_z)
+
+    def _parse_float(val: Any) -> Optional[float]:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        if isinstance(val, str):
+            m = re.search(r"(\d+(?:\.\d+)?)", val)
+            if m:
+                return float(m.group(1))
+        return None
+
+    import re
+    buildings: List[dict] = []
+
+    for gj_path in geojson_cands:
+        try:
+            gj = json.loads(gj_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        feats = gj.get("features") or []
+        if not feats:
+            continue
+
+        # Determine source CRS (default EPSG:4326 for GeoJSON unless coordinates are clearly projected)
+        src_crs = "EPSG:4326"
+        crs_obj = gj.get("crs")
+        if isinstance(crs_obj, dict):
+            cname = str((crs_obj.get("properties") or {}).get("name") or "")
+            m_epsg = re.search(r"EPSG[:/]+(\d+)", cname, re.I)
+            if m_epsg:
+                src_crs = f"EPSG:{m_epsg.group(1)}"
+        else:
+            # Heuristic check on first coordinate
+            for f in feats:
+                g = f.get("geometry") or {}
+                c = g.get("coordinates")
+                if c:
+                    while isinstance(c, list) and c and isinstance(c[0], list):
+                        c = c[0]
+                    if isinstance(c, list) and len(c) >= 2 and (abs(float(c[0])) > 180 or abs(float(c[1])) > 90):
+                        src_crs = crs_str
+                    break
+
+        transformer = None
+        if src_crs.upper() != crs_str.upper():
+            try:
+                transformer = Transformer.from_crs(src_crs, crs_str, always_xy=True)
+            except Exception:
+                transformer = None
+
+        file_buildings: List[dict] = []
+        for feat in feats:
+            props = feat.get("properties") or {}
+            geom = feat.get("geometry") or {}
+            gtype = geom.get("type")
+            if gtype not in ("Polygon", "MultiPolygon"):
+                continue
+
+            # If this is an OSM file, filter to buildings only
+            if "osm" in gj_path.name.lower():
+                cat = str(props.get("category") or "").lower()
+                if cat != "building" and not props.get("building"):
+                    continue
+
+            rings = []
+            if gtype == "Polygon":
+                coords = geom.get("coordinates") or []
+                if coords and len(coords[0]) >= 4:
+                    rings.append(coords[0])
+            elif gtype == "MultiPolygon":
+                for poly in (geom.get("coordinates") or []):
+                    if poly and len(poly[0]) >= 4:
+                        rings.append(poly[0])
+
+            for ring in rings:
+                xs = [float(pt[0]) for pt in ring]
+                ys = [float(pt[1]) for pt in ring]
+                if transformer is not None:
+                    try:
+                        xs, ys = transformer.transform(xs, ys)
+                    except Exception:
+                        continue
+
+                us = [(x - min_x) / span_x for x in xs]
+                vs = [(max_y - y) / span_y for y in ys]
+
+                # Keep buildings that overlap the 3D scene bounds
+                u_min, u_max = min(us), max(us)
+                v_min, v_max = min(vs), max(vs)
+                if u_max < 0.0 or u_min > 1.0 or v_max < 0.0 or v_min > 1.0:
+                    continue
+
+                # Clamp vertices to scene bounds and simplify dense rings
+                uv_pts = [
+                    [round(max(0.0, min(1.0, u)), 4), round(max(0.0, min(1.0, v)), 4)]
+                    for u, v in zip(us, vs)
+                ]
+                if len(uv_pts) > 40:
+                    step = max(1, len(uv_pts) // 36)
+                    uv_pts = uv_pts[::step]
+                    if uv_pts[0] != uv_pts[-1]:
+                        uv_pts.append(uv_pts[0])
+
+                # Sample elevation/height from the 3D grid inside the footprint bbox
+                c0 = max(0, min(width - 1, int(u_min * (width - 1))))
+                c1 = max(c0 + 1, min(width, int(u_max * (width - 1)) + 1))
+                r0 = max(0, min(height - 1, int(v_min * (height - 1))))
+                r1 = max(r0 + 1, min(height, int(v_max * (height - 1)) + 1))
+                patch = elev_2d[r0:r1, c0:c1]
+                valid_patch = patch[np.isfinite(patch) & (patch > -500.0)]
+
+                prop_h = (
+                    _parse_float(props.get("height_p95_m"))
+                    or _parse_float(props.get("height_max_m"))
+                    or _parse_float(props.get("height"))
+                )
+                levels = _parse_float(props.get("building_levels") or props.get("building:levels"))
+
+                if is_lidar:
+                    base_m = 0.0
+                    sampled_h = float(np.percentile(valid_patch, 88) - eff_min_z) if valid_patch.size else 0.0
+                    h_m = prop_h if (prop_h and prop_h > 2.0) else (sampled_h if sampled_h > 2.5 else (levels * 3.2 if levels else 6.0))
+                else:
+                    base_m = float(np.percentile(valid_patch, 20) - eff_min_z) if valid_patch.size else 0.0
+                    h_m = prop_h if (prop_h and prop_h > 2.0) else (levels * 3.2 if levels else 8.0)
+
+                h_m = max(3.5, min(120.0, float(h_m)))
+                area_proxy = (u_max - u_min) * (v_max - v_min)
+                file_buildings.append({
+                    "name": str(props.get("name") or props.get("building") or f"Building {props.get('id', '')}").strip(),
+                    "u_v": uv_pts,
+                    "base_m": round(max(0.0, base_m), 2),
+                    "height_m": round(h_m, 2),
+                    "_area": area_proxy,
+                })
+
+        if file_buildings:
+            # Prefer the richest building layer (OSM architectural footprints if present)
+            file_buildings.sort(key=lambda b: b["_area"], reverse=True)
+            buildings = [{k: v for k, v in b.items() if k != "_area"} for b in file_buildings[:350]]
+            break
+
+    return buildings
+
+
 @app.get("/api/runs/{task_id}/terrain_3d.json")
 async def get_terrain_3d(task_id: str):
     """Serve precomputed 3D terrain/LiDAR mesh payload or dynamically generate one on the fly."""
@@ -744,106 +963,108 @@ async def get_terrain_3d(task_id: str):
 
     if cands and cands[0].exists():
         cand_file = cands[0]
-        # Only use cached 3D payload if it is newer than the output GeoTIFFs
-        # and has a valid non-flat elevation range (or no output GeoTIFFs exist)
         is_stale = newest_tif_mtime > cand_file.stat().st_mtime
         try:
             data = json.loads(cand_file.read_text(encoding="utf-8"))
             elev_range = float(data.get("elevation_range_m", 0) or 0)
+            src_name = str(data.get("source") or "").lower()
+            is_categorical_src = any(k in src_name for k in ("class", "mask", "exposure", "risk", "label", "cluster", "direction", "zone"))
             is_flat_zero = elev_range <= 0.0 and bool(output_tifs)
             is_old_version = str(data.get("version", "1.0")) < "2.0"
-            if not is_stale and not is_flat_zero and not is_old_version:
-                data["orthophoto_url"] = f"/api/runs/{task_id}/orthophoto.png"
+            if not is_stale and not is_flat_zero and not is_old_version and not is_categorical_src:
+                v_ts = int(cand_file.stat().st_mtime_ns)
+                data["orthophoto_url"] = f"/api/runs/{task_id}/orthophoto.png?v={v_ts}"
+                data["buildings_3d"] = await asyncio.to_thread(_extract_3d_buildings_for_terrain, p, data)
                 return JSONResponse(data)
         except Exception:
             pass
 
     # Dynamic on-the-fly generation if an elevation or LiDAR GeoTIFF exists in run outputs or input files
-    from geollm_lib.lidar import generate_lidar_3d_payload
-    from geollm_lib.terrain import generate_terrain_3d_payload
+    def _build_terrain_3d_sync() -> Optional[dict]:
+        from geollm_lib.lidar import generate_lidar_3d_payload
+        from geollm_lib.terrain import generate_terrain_3d_payload
 
-    all_tifs = list(p.rglob("*.tif"))
-    if ts.files:
-        for f in ts.files:
-            pf = Path(f)
-            if pf.exists() and pf.suffix.lower() == ".tif" and pf not in all_tifs:
-                all_tifs.append(pf)
+        all_tifs = list(p.rglob("*.tif"))
+        if ts.files:
+            for f in ts.files:
+                pf = Path(f)
+                if pf.exists() and pf.suffix.lower() == ".tif" and pf not in all_tifs:
+                    all_tifs.append(pf)
 
-    # 1. Prioritize Canopy Height Model (CHM) and Above-Ground Objects
-    chm_cands = [
-        f for f in all_tifs
-        if any(k in f.name.lower() for k in ["chm", "canopy_height", "above_ground", "canopy", "height_classes"])
-        and "bare_ground" not in f.name.lower()
-    ]
-    # Prioritize continuous canopy height rasters over classified discrete rasters
-    chm_cands.sort(key=lambda f: (
-        0 if "canopy_height.tif" in f.name.lower() else
-        1 if "above_ground" in f.name.lower() else
-        2 if "chm" in f.name.lower() else
-        3 if "canopy" in f.name.lower() else 4
-    ))
+        # Strictly exclude categorical/class/mask/exposure/risk/slope/direction rasters from 3D heightmaps
+        def _is_non_elevation(name: str) -> bool:
+            n = name.lower()
+            return any(k in n for k in (
+                "class", "mask", "exposure", "risk", "label", "cluster", "rgb", "preview",
+                "direction", "zone", "water_loss", "water_mask", "suitab", "slope", "accumulation",
+                "tree_canopy", "tree_height", "building_height", "buildings_only", "trees_only",
+            ))
 
-    dsm_cands = [f for f in all_tifs if "dsm" in f.name.lower()]
-    dtm_cands = [f for f in all_tifs if "dtm" in f.name.lower() or "bare_ground" in f.name.lower()]
-    if not dtm_cands and dsm_cands:
-        for dsm in dsm_cands:
-            dtm_guess = Path("data") / dsm.name.replace("dsm", "dtm")
-            if dtm_guess.exists():
-                dtm_cands.append(dtm_guess)
-                break
+        chm_cands = [
+            f for f in all_tifs
+            if any(k in f.name.lower() for k in ["chm", "ndsm", "canopy_height", "above_ground", "canopy"])
+            and "bare_ground" not in f.name.lower()
+            and not _is_non_elevation(f.name)
+        ]
+        chm_cands.sort(key=lambda f: (
+            0 if "chm" in f.name.lower() or "ndsm" in f.name.lower() else
+            1 if "above_ground" in f.name.lower() else
+            2 if "canopy_height" in f.name.lower() else
+            3 if "canopy" in f.name.lower() else 4
+        ))
 
-    dem_cands = [
-        f for f in all_tifs
-        if any(k in f.name.lower() for k in ["dem", "cop-dem", "slope"])
-        or ("elevation" in f.name.lower() and "bare_ground" not in f.name.lower())
-    ]
+        dsm_cands = [f for f in all_tifs if "dsm" in f.name.lower() and not _is_non_elevation(f.name)]
+        dtm_cands = [f for f in all_tifs if ("dtm" in f.name.lower() or "bare_ground" in f.name.lower()) and not _is_non_elevation(f.name)]
+        if not dtm_cands and dsm_cands:
+            for dsm in dsm_cands:
+                dtm_guess = Path("data") / dsm.name.replace("dsm", "dtm")
+                if dtm_guess.exists():
+                    dtm_cands.append(dtm_guess)
+                    break
 
-    payload = None
-    if chm_cands:
-        try:
-            out_json = p / "terrain_3d.json"
-            payload = generate_lidar_3d_payload(chm_cands[0], out_json_path=out_json, max_dim=512)
-        except Exception:
-            pass
+        dem_cands = [
+            f for f in all_tifs
+            if (
+                any(k in f.name.lower() for k in ["dem", "cop-dem"])
+                or ("elevation" in f.name.lower() and "bare_ground" not in f.name.lower())
+            )
+            and not _is_non_elevation(f.name)
+        ]
+        # Prefer original/filled continuous DEM over derived rasters
+        dem_cands.sort(key=lambda f: (0 if "dem" in f.name.lower() else 1, len(f.name)))
 
-    # 2. If DSM + DTM pair exists, subtract to compute CHM
-    if not payload and dsm_cands and dtm_cands:
-        try:
-            out_json = p / "terrain_3d.json"
-            payload = generate_lidar_3d_payload(dsm_cands[0], dtm_path=dtm_cands[0], out_json_path=out_json, max_dim=512)
-        except Exception:
-            pass
+        out_json = p / "terrain_3d.json"
+        if chm_cands:
+            try:
+                return generate_lidar_3d_payload(chm_cands[0], out_json_path=out_json, max_dim=320)
+            except Exception:
+                pass
+        if dsm_cands and dtm_cands:
+            try:
+                return generate_lidar_3d_payload(dsm_cands[0], dtm_path=dtm_cands[0], out_json_path=out_json, max_dim=320)
+            except Exception:
+                pass
+        if dsm_cands:
+            try:
+                return generate_terrain_3d_payload(dsm_cands[0], out_json, max_dim=320)
+            except Exception:
+                pass
+        if dem_cands:
+            return generate_terrain_3d_payload(dem_cands[0], out_json, max_dim=320)
 
-    # 3. If single DSM exists without DTM, render as terrain elevation (not relative height)
-    if not payload and dsm_cands:
-        try:
-            out_json = p / "terrain_3d.json"
-            payload = generate_terrain_3d_payload(dsm_cands[0], out_json, max_dim=512)
-        except Exception:
-            pass
+        valid_elevation_tifs = [f for f in all_tifs if not _is_non_elevation(f.name)]
+        if valid_elevation_tifs:
+            return generate_terrain_3d_payload(valid_elevation_tifs[0], out_json, max_dim=320)
+        return None
 
-    # 4. Standard DEM
-    if not payload and dem_cands:
-        try:
-            out_json = p / "terrain_3d.json"
-            payload = generate_terrain_3d_payload(dem_cands[0], out_json, max_dim=512)
-        except Exception as e:
-            return JSONResponse({"error": f"Failed to generate terrain 3D mesh: {e}"}, status_code=500)
-
-    # 5. Fallback to any non-categorical tif (exclude class masks from 3D heightmaps)
-    valid_elevation_tifs = [
-        f for f in all_tifs
-        if not any(k in f.name.lower() for k in ["class", "mask", "water", "label", "cluster", "rgb", "preview"])
-    ]
-    if not payload and valid_elevation_tifs:
-        try:
-            out_json = p / "terrain_3d.json"
-            payload = generate_terrain_3d_payload(valid_elevation_tifs[0], out_json, max_dim=512)
-        except Exception as e:
-            return JSONResponse({"error": f"Failed to generate terrain 3D mesh: {e}"}, status_code=500)
+    try:
+        payload = await asyncio.to_thread(_build_terrain_3d_sync)
+    except Exception as e:
+        return JSONResponse({"error": f"Failed to generate terrain 3D mesh: {e}"}, status_code=500)
 
     if payload:
-        payload["orthophoto_url"] = f"/api/runs/{task_id}/orthophoto.png"
+        payload["orthophoto_url"] = f"/api/runs/{task_id}/orthophoto.png?v={int(time.time() * 1000)}"
+        payload["buildings_3d"] = await asyncio.to_thread(_extract_3d_buildings_for_terrain, p, payload)
         return JSONResponse(payload)
 
     return JSONResponse({"error": "No elevation or LiDAR raster found"}, status_code=404)
@@ -863,32 +1084,198 @@ async def get_task_orthophoto(task_id: str):
         return JSONResponse({"error": "No run_dir"}, status_code=404)
     p = Path(run_dir)
     cache_path = p / "orthophoto.png"
+    t3d_path = p / "terrain_3d.json"
+    no_cache_hdr = {"Cache-Control": "no-store, max-age=0"}
+
+    # Only serve cached orthophoto if it is newer than terrain_3d.json (so reused workspaces never show old photos)
     if cache_path.exists():
-        return FileResponse(cache_path, media_type="image/png")
+        if not t3d_path.exists() or cache_path.stat().st_mtime >= t3d_path.stat().st_mtime:
+            return FileResponse(cache_path, media_type="image/png", headers=no_cache_hdr)
 
-    all_tifs = list(p.rglob("*.tif"))
-    if ts.files:
-        for f in ts.files:
-            pf = Path(f)
-            if pf.exists() and pf.suffix.lower() == ".tif" and pf not in all_tifs:
-                all_tifs.append(pf)
-    if not all_tifs:
-        return JSONResponse({"error": "No raster found"}, status_code=404)
+    for f in (ts.files or []):
+        pf = Path(f)
+        if pf.is_file() and pf.suffix.lower() in (".png", ".jpg", ".jpeg") and "orthophoto" in pf.name.lower():
+            return FileResponse(pf, media_type="image/png", headers=no_cache_hdr)
 
-    import rasterio
-    from rasterio.warp import transform_bounds
-    from geollm_lib.terrain import fetch_orthophoto_for_bounds
-    try:
+    # Prefer the exact bounds from terrain_3d.json so the orthophoto aligns 100% with the 3D mesh
+    wgs84_bounds = None
+    if t3d_path.exists():
+        try:
+            t3d_data = json.loads(t3d_path.read_text(encoding="utf-8"))
+            b = t3d_data.get("bounds")
+            crs_str = t3d_data.get("crs") or "EPSG:4326"
+            if b and len(b) >= 4:
+                from rasterio.warp import transform_bounds
+                wgs84_bounds = transform_bounds(crs_str, "EPSG:4326", *b[:4])
+        except Exception:
+            pass
+
+    if wgs84_bounds is None:
+        all_tifs = list(p.rglob("*.tif"))
+        if ts.files:
+            for f in ts.files:
+                pf = Path(f)
+                if pf.exists() and pf.suffix.lower() == ".tif" and pf not in all_tifs:
+                    all_tifs.append(pf)
+        if not all_tifs:
+            return JSONResponse({"error": "No raster found"}, status_code=404)
+        import rasterio
+        from rasterio.warp import transform_bounds
         with rasterio.open(all_tifs[0]) as src:
             wgs84_bounds = transform_bounds(src.crs, "EPSG:4326", *src.bounds)
 
+    from geollm_lib.terrain import fetch_orthophoto_for_bounds
+    try:
         await asyncio.to_thread(fetch_orthophoto_for_bounds, *wgs84_bounds, str(cache_path))
         if cache_path.exists():
-            return FileResponse(cache_path, media_type="image/png")
+            return FileResponse(cache_path, media_type="image/png", headers=no_cache_hdr)
     except Exception as e:
         return JSONResponse({"error": f"Failed to fetch aerial orthophoto: {e}"}, status_code=500)
 
     return JSONResponse({"error": "Could not create orthophoto"}, status_code=500)
+
+
+def _enrich_answer_with_openui(run_dir: Optional[str], answer: Optional[str], question: str = "") -> Optional[str]:
+    """Dynamically builds an interactive OpenUI Lang dashboard card from result.json / analysis_summary.json
+    whenever a completed task's answer is plain markdown without an OpenUI block."""
+    import re
+    if not run_dir:
+        return answer
+    if answer and ("root =" in answer or "```openui" in answer.lower()):
+        return answer
+
+    rd = Path(run_dir)
+    rjson: Dict[str, Any] = {}
+    for search_dir in [rd / "outputs", rd / "scratch" / "outputs", rd]:
+        if not search_dir.is_dir():
+            continue
+        for fname in ("result.json", "analysis_summary.json"):
+            fp = search_dir / fname
+            if fp.is_file():
+                try:
+                    loaded = json.loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        rjson.update(loaded)
+                except Exception:
+                    pass
+        if rjson:
+            break
+
+    if not rjson:
+        return answer
+
+    def _fmt_label(k: str) -> str:
+        s = re.sub(r"[_-]+", " ", str(k)).strip()
+        s = re.sub(r"\b(km2|m2|ha|pct|deg|m)\b", lambda m: {"km2": "(km²)", "m2": "(m²)", "ha": "(ha)", "pct": "(%)", "deg": "(°)", "m": "(m)"}[m.group(1)], s, flags=re.I)
+        return s[:1].upper() + s[1:] if s else "Metric"
+
+    def _fmt_num(v: Any) -> str:
+        if isinstance(v, bool):
+            return str(v)
+        if isinstance(v, int):
+            return f"{v:,}"
+        if isinstance(v, float):
+            if abs(v) >= 100:
+                return f"{v:,.1f}"
+            if abs(v) >= 1:
+                return f"{v:,.2f}"
+            return f"{v:.4f}"
+        return str(v)
+
+    # 1. Extract top scalar KPI metrics dynamically from rjson
+    skip_keys = {"schema_version", "status", "ok", "attempt", "exit_code", "crs", "input", "study_area"}
+    scalars: List[tuple[str, str]] = []
+
+    def _collect_scalars(obj: Any, prefix: str = ""):
+        if not isinstance(obj, dict) or len(scalars) >= 12:
+            return
+        for k, v in obj.items():
+            if k in skip_keys or len(scalars) >= 12:
+                continue
+            label = _fmt_label(f"{prefix} {k}".strip() if prefix else k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                scalars.append((label, _fmt_num(v)))
+            elif isinstance(v, dict) and prefix == "" and k not in ("grid", "raster_grid", "datasets", "method", "validation"):
+                _collect_scalars(v, "" if k in ("statistics", "summary", "change_detection", "endpoint_comparison") else k)
+
+    _collect_scalars(rjson)
+
+    # 2. Extract time-series / category chart data if present
+    chart_labels: List[str] = []
+    chart_values: List[float] = []
+    chart_metric_name = "Measured Value"
+
+    if isinstance(rjson.get("observations"), list) and len(rjson["observations"]) >= 2:
+        for obs in rjson["observations"][:20]:
+            if isinstance(obs, dict):
+                dt = str(obs.get("date") or obs.get("label") or "")
+                for vk, vv in obs.items():
+                    if isinstance(vv, (int, float)) and not isinstance(vv, bool) and ("area" in vk.lower() or "val" in vk.lower() or "mean" in vk.lower()):
+                        chart_labels.append(dt)
+                        chart_values.append(round(float(vv), 2))
+                        chart_metric_name = _fmt_label(vk)
+                        break
+    elif isinstance(rjson.get("statistics"), dict) and isinstance(rjson["statistics"].get("per_date_water_area"), list):
+        for obs in rjson["statistics"]["per_date_water_area"][:20]:
+            if isinstance(obs, dict) and "date" in obs and "water_area_km2" in obs:
+                chart_labels.append(str(obs["date"]))
+                chart_values.append(round(float(obs["water_area_km2"]), 2))
+                chart_metric_name = "Water Area (km²)"
+    elif isinstance(rjson.get("buildings"), list) and len(rjson["buildings"]) >= 2:
+        for b in rjson["buildings"][:8]:
+            if isinstance(b, dict) and "id" in b:
+                h_val = b.get("height_p95_m") or b.get("height_max_m") or b.get("height_median_m")
+                if isinstance(h_val, (int, float)):
+                    chart_labels.append(f"Bldg #{b['id']}")
+                    chart_values.append(round(float(h_val), 2))
+                    chart_metric_name = "Height (m)"
+
+    if not scalars and not chart_labels:
+        return answer
+
+    title_str = str(rjson.get("study_area") or rjson.get("input") or "Geospatial Intelligence Summary").replace('"', "'")
+    subtitle_str = str(rjson.get("crs") or "Verified Container Output").replace('"', "'")
+
+    lines = [f'hdr = CardHeader("{title_str}", "{subtitle_str}")']
+    children = ["hdr"]
+
+    # KPI Overview Cards (up to 4 top metrics)
+    if scalars:
+        kpi_refs = []
+        for idx, (k_lbl, k_val) in enumerate(scalars[:4], 1):
+            safe_lbl = k_lbl.replace('"', "'")
+            safe_val = k_val.replace('"', "'")
+            lines.append(f'kt{idx} = BoldText("number", "{safe_val}", "{safe_lbl}", "text", "md")')
+            lines.append(f'ki{idx} = OverviewCardItem("kpi_{idx}", kt{idx})')
+            kpi_refs.append(f"ki{idx}")
+        lines.append(f'kpis = OverviewCardBlock([{", ".join(kpi_refs)}], "grid", true)')
+        children.append("kpis")
+
+    # Interactive Chart (LineChart for temporal dates, BarChart for categories/buildings)
+    if len(chart_labels) >= 2 and len(chart_labels) == len(chart_values):
+        is_temporal = any(re.match(r"^20\d{2}", lbl) for lbl in chart_labels)
+        lbls_json = json.dumps(chart_labels)
+        vals_json = json.dumps(chart_values)
+        safe_mname = chart_metric_name.replace('"', "'")
+        lines.append(f'ser1 = Series("{safe_mname}", {vals_json})')
+        if is_temporal:
+            lines.append(f'chart1 = LineChart({lbls_json}, [ser1], "natural", "Date", "{safe_mname}", 220)')
+        else:
+            lines.append(f'chart1 = BarChart({lbls_json}, [ser1], "grouped", "Feature", "{safe_mname}", 220)')
+        children.append("chart1")
+
+    # Additional metrics table / entity list
+    if len(scalars) > 4:
+        rows = []
+        for k_lbl, k_val in scalars[4:10]:
+            rows.append({"left": k_lbl, "right": k_val, "rightVariant": "number"})
+        lines.append(f'elist = EntityList({json.dumps(rows)}, "small", {{"left": "Parameter / Metric", "right": "Computed Value"}})')
+        children.append("elist")
+
+    openui_program = f'root = Card([{", ".join(children)}])\n' + "\n".join(lines)
+    if answer and answer.strip():
+        return f"```openui-lang\n{openui_program}\n```\n\n{answer.strip()}"
+    return f"```openui-lang\n{openui_program}\n```"
 
 
 @app.get("/api/tasks/{task_id}/artifacts")
@@ -898,6 +1285,7 @@ async def get_task_artifacts(task_id: str):
         return JSONResponse({"artifacts": [], "timeline_frames": []})
     run_dir = ts.state.get("run_dir") or (ts.result.get("run_dir") if ts.result else None) or str(RUNS_DIR / task_id)
     ans = ts.result.get("answer") if isinstance(ts.result, dict) else None
+    ans = _enrich_answer_with_openui(run_dir, ans, ts.question or "")
     timeline_frames: List[str] = []
     if run_dir:
         rd = Path(run_dir)
@@ -1152,18 +1540,20 @@ def resolve_raster_path(path_str: str) -> Optional[Path]:
 
 
 _RASTER_PNG_CACHE: Dict[tuple, bytes] = {}
+_RASTER_ARRAY_CACHE: Dict[tuple, dict] = {}
 
 
 def geotiff_to_png_bytes(
     tif_path: Path,
-    max_dim: int = 2048,
+    max_dim: int = 1024,
     cmap_name: Optional[str] = None,
     vmin_override: Optional[float] = None,
     vmax_override: Optional[float] = None,
     band_idx: int = 1,
 ) -> bytes:
+    resolved_str = str(tif_path.resolve())
     mtime = os.path.getmtime(tif_path)
-    cache_key = (str(tif_path.resolve()), mtime, cmap_name, vmin_override, vmax_override, band_idx)
+    cache_key = (resolved_str, mtime, max_dim, cmap_name, vmin_override, vmax_override, band_idx)
     if cache_key in _RASTER_PNG_CACHE:
         return _RASTER_PNG_CACHE[cache_key]
 
@@ -1174,155 +1564,180 @@ def geotiff_to_png_bytes(
     from rasterio.enums import Resampling
     import matplotlib.cm as cm
 
-    with rasterio.open(tif_path) as src:
-        src_h, src_w = src.height, src.width
-        if max(src_h, src_w) > max_dim:
-            scale = max_dim / max(src_h, src_w)
-            out_shape = (max(1, int(src_h * scale)), max(1, int(src_w * scale)))
-        else:
-            out_shape = (src_h, src_w)
+    # Fast in-memory array cache so changing colormaps or min/max stretch sliders never re-reads disk
+    arr_cache_key = (resolved_str, mtime, max_dim, band_idx)
+    cached_band = _RASTER_ARRAY_CACHE.get(arr_cache_key)
 
-        nodata = src.nodata
-
-        if src.count >= 3 and band_idx == 1 and not cmap_name:
-            rgb_data = src.read([1, 2, 3], out_shape=out_shape, resampling=Resampling.bilinear)
-            rgba = np.zeros((out_shape[0], out_shape[1], 4), dtype=np.uint8)
-            mask = np.ones(out_shape, dtype=bool)
-            for i in range(3):
-                b = rgb_data[i].astype(np.float32)
-                if nodata is not None:
-                    mask &= (b != nodata)
-                valid = b[mask] if np.any(mask) else b
-                if len(valid) > 0:
-                    b_min, b_max = np.nanpercentile(valid, 2), np.nanpercentile(valid, 98)
-                else:
-                    b_min, b_max = 0, 1
-                if b_max > b_min:
-                    norm = np.clip((b - b_min) / (b_max - b_min) * 255.0, 0, 255).astype(np.uint8)
-                else:
-                    norm = np.zeros(out_shape, dtype=np.uint8)
-                rgba[:, :, i] = norm
-            rgba[:, :, 3] = np.where(mask, 255, 0).astype(np.uint8)
-            img = Image.fromarray(rgba, "RGBA")
-        else:
-            eff_band = min(max(1, band_idx), src.count)
-            is_int = np.issubdtype(src.dtypes[eff_band - 1], np.integer)
-            # Read nearest first when no explicit continuous cmap is requested so discrete
-            # integer-valued float masks (e.g. 0.0 / 1.0) are not blurred by bilinear interpolation.
-            b = src.read(
-                eff_band,
-                out_shape=out_shape,
-                resampling=Resampling.nearest if (is_int or not cmap_name) else Resampling.bilinear,
-            )
-            mask = np.isfinite(b)
-            if nodata is not None:
-                mask &= (b != nodata)
-
-            # Check colormap from raster file if no custom cmap was requested
-            cmap = None
-            if not cmap_name:
-                try:
-                    cmap = src.colormap(eff_band)
-                except (ValueError, IndexError):
-                    pass
-
-            if cmap:
-                rgba = np.zeros((out_shape[0], out_shape[1], 4), dtype=np.uint8)
-                for val, col in cmap.items():
-                    val_mask = (b == val)
-                    rgba[val_mask, 0] = col[0]
-                    rgba[val_mask, 1] = col[1]
-                    rgba[val_mask, 2] = col[2]
-                    rgba[val_mask, 3] = 0 if (nodata is not None and val == nodata) else (col[3] if len(col) > 3 else 255)
-                img = Image.fromarray(rgba, "RGBA")
+    if cached_band is None:
+        with rasterio.open(tif_path) as src:
+            src_h, src_w = src.height, src.width
+            if max(src_h, src_w) > max_dim:
+                scale = max_dim / max(src_h, src_w)
+                out_shape = (max(1, int(src_h * scale)), max(1, int(src_w * scale)))
             else:
-                valid_b = b[mask] if np.any(mask) else np.array([])
-                is_integer_values = is_int or (
-                    len(valid_b) > 0 and bool(np.all(np.floor(valid_b) == valid_b))
-                )
-                unique_vals = np.unique(valid_b) if (is_integer_values and len(valid_b) > 0) else np.array([])
+                out_shape = (src_h, src_w)
 
-                # If discrete integer classification (int dtype OR float storing integer class IDs)
-                # and no explicit continuous cmap requested — matches /api/raster/stats legend palette
-                if is_integer_values and 0 < len(unique_vals) <= 30 and not cmap_name:
-                    palette = [
-                        [46, 204, 113, 230],   # Emerald green
-                        [52, 152, 219, 230],   # Blue
-                        [241, 196, 15, 230],   # Yellow
-                        [231, 76, 60, 230],    # Red
-                        [155, 89, 182, 230],   # Purple
-                        [230, 126, 34, 230],   # Orange
-                        [26, 188, 156, 230],   # Turquoise
-                        [243, 156, 18, 230],   # Gold
-                        [149, 165, 166, 230],  # Gray
-                        [52, 73, 94, 230],     # Navy
-                    ]
-                    rgba = np.zeros((out_shape[0], out_shape[1], 4), dtype=np.uint8)
-                    for idx, val in enumerate(unique_vals):
-                        if nodata is not None and val == nodata:
-                            continue
-                        col = palette[idx % len(palette)]
-                        val_mask = (b == val) & mask
-                        rgba[val_mask] = col
-                    img = Image.fromarray(rgba, "RGBA")
-                else:
-                    if not is_int and not cmap_name:
-                        # Continuous float raster: re-read with bilinear resampling for smooth gradients
-                        b = src.read(eff_band, out_shape=out_shape, resampling=Resampling.bilinear)
-                        mask = np.isfinite(b)
-                        if nodata is not None:
-                            mask &= (b != nodata)
-                    b_float = b.astype(np.float32)
-                    valid_pixels = b_float[mask] if np.any(mask) else b_float.flatten()
-                    if vmin_override is not None and vmax_override is not None and vmax_override > vmin_override:
-                        vmin, vmax = vmin_override, vmax_override
-                    elif len(valid_pixels) > 0:
-                        vmin = vmin_override if vmin_override is not None else float(np.nanpercentile(valid_pixels, 2))
-                        vmax = vmax_override if vmax_override is not None else float(np.nanpercentile(valid_pixels, 98))
+            nodata = src.nodata
+            count = src.count
+            eff_band = min(max(1, band_idx), count)
+            is_int = np.issubdtype(src.dtypes[eff_band - 1], np.integer)
+
+            rgb_rgba = None
+            if count >= 3 and band_idx == 1:
+                rgb_data = src.read([1, 2, 3], out_shape=out_shape, resampling=Resampling.bilinear)
+                rgba = np.zeros((out_shape[0], out_shape[1], 4), dtype=np.uint8)
+                mask_rgb = np.ones(out_shape, dtype=bool)
+                for i in range(3):
+                    b_ch = rgb_data[i].astype(np.float32)
+                    if nodata is not None:
+                        mask_rgb &= (b_ch != nodata)
+                    mask_rgb &= np.isfinite(b_ch)
+                    valid_ch = b_ch[mask_rgb] if np.any(mask_rgb) else b_ch
+                    if len(valid_ch) > 0:
+                        b_min, b_max = float(np.nanpercentile(valid_ch, 2)), float(np.nanpercentile(valid_ch, 98))
                     else:
-                        vmin, vmax = 0.0, 1.0
-
-                    if vmax > vmin:
-                        norm = np.clip((b_float - vmin) / (vmax - vmin), 0.0, 1.0)
+                        b_min, b_max = 0.0, 1.0
+                    if b_max > b_min:
+                        norm = np.clip((b_ch - b_min) / (b_max - b_min) * 255.0, 0, 255).astype(np.uint8)
                     else:
-                        norm = np.zeros_like(b_float)
+                        norm = np.zeros(out_shape, dtype=np.uint8)
+                    rgba[:, :, i] = norm
+                rgba[:, :, 3] = np.where(mask_rgb, 255, 0).astype(np.uint8)
+                rgb_rgba = rgba
 
-                    # Dynamic colormap resolution
+            b_near = src.read(eff_band, out_shape=out_shape, resampling=Resampling.nearest)
+            mask = np.isfinite(b_near)
+            if nodata is not None:
+                mask &= (b_near != nodata)
+
+            file_cmap = None
+            try:
+                file_cmap = src.colormap(eff_band)
+            except (ValueError, IndexError):
+                pass
+
+            valid_b = b_near[mask] if np.any(mask) else np.array([])
+            is_integer_values = is_int or (
+                len(valid_b) > 0 and bool(np.all(np.floor(valid_b) == valid_b))
+            )
+            unique_vals = np.unique(valid_b) if (is_integer_values and len(valid_b) > 0) else np.array([])
+
+            b_float = b_near.astype(np.float32)
+            valid_pixels = b_float[mask] if np.any(mask) else b_float.flatten()
+            if len(valid_pixels) > 0:
+                p02 = float(np.nanpercentile(valid_pixels, 2))
+                p98 = float(np.nanpercentile(valid_pixels, 98))
+            else:
+                p02, p98 = 0.0, 1.0
+
+            cached_band = {
+                "out_shape": out_shape,
+                "nodata": nodata,
+                "count": count,
+                "is_int": is_int,
+                "is_integer_values": is_integer_values,
+                "unique_vals": unique_vals,
+                "file_cmap": file_cmap,
+                "rgb_rgba": rgb_rgba,
+                "b_near": b_near,
+                "b_float": b_float,
+                "mask": mask,
+                "p02": p02,
+                "p98": p98,
+            }
+            while len(_RASTER_ARRAY_CACHE) >= 48:
+                _RASTER_ARRAY_CACHE.pop(next(iter(_RASTER_ARRAY_CACHE)), None)
+            _RASTER_ARRAY_CACHE[arr_cache_key] = cached_band
+
+    out_shape = cached_band["out_shape"]
+    nodata = cached_band["nodata"]
+    b = cached_band["b_near"]
+    b_float = cached_band["b_float"]
+    mask = cached_band["mask"]
+    is_integer_values = cached_band["is_integer_values"]
+    unique_vals = cached_band["unique_vals"]
+    file_cmap = cached_band["file_cmap"]
+
+    if cached_band["rgb_rgba"] is not None and band_idx == 1 and not cmap_name:
+        img = Image.fromarray(cached_band["rgb_rgba"], "RGBA")
+    elif file_cmap and not cmap_name:
+        rgba = np.zeros((out_shape[0], out_shape[1], 4), dtype=np.uint8)
+        for val, col in file_cmap.items():
+            val_mask = (b == val)
+            rgba[val_mask, 0] = col[0]
+            rgba[val_mask, 1] = col[1]
+            rgba[val_mask, 2] = col[2]
+            rgba[val_mask, 3] = 0 if (nodata is not None and val == nodata) else (col[3] if len(col) > 3 else 255)
+        img = Image.fromarray(rgba, "RGBA")
+    elif is_integer_values and 0 < len(unique_vals) <= 30 and not cmap_name:
+        palette = [
+            [46, 204, 113, 230],   # Emerald green
+            [52, 152, 219, 230],   # Blue
+            [241, 196, 15, 230],   # Yellow
+            [231, 76, 60, 230],    # Red
+            [155, 89, 182, 230],   # Purple
+            [230, 126, 34, 230],   # Orange
+            [26, 188, 156, 230],   # Turquoise
+            [243, 156, 18, 230],   # Gold
+            [149, 165, 166, 230],  # Gray
+            [52, 73, 94, 230],     # Navy
+        ]
+        rgba = np.zeros((out_shape[0], out_shape[1], 4), dtype=np.uint8)
+        for idx, val in enumerate(unique_vals):
+            if nodata is not None and val == nodata:
+                continue
+            col = palette[idx % len(palette)]
+            val_mask = (b == val) & mask
+            rgba[val_mask] = col
+        img = Image.fromarray(rgba, "RGBA")
+    else:
+        if vmin_override is not None and vmax_override is not None and vmax_override > vmin_override:
+            vmin, vmax = vmin_override, vmax_override
+        else:
+            vmin = vmin_override if vmin_override is not None else cached_band["p02"]
+            vmax = vmax_override if vmax_override is not None else cached_band["p98"]
+
+        if vmax > vmin:
+            norm = np.clip((b_float - vmin) / (vmax - vmin), 0.0, 1.0)
+        else:
+            norm = np.zeros_like(b_float)
+
+        chosen_cmap = cm.viridis
+        if cmap_name:
+            c_lower = cmap_name.lower().strip()
+            cmap_aliases = {
+                "ndvi": "RdYlGn",
+                "blues": "Blues",
+                "greens": "Greens",
+                "reds": "Reds",
+                "spectral": "Spectral",
+                "grayscale": "gray",
+                "greyscale": "gray",
+                "grey": "gray",
+            }
+            mapped_name = cmap_aliases.get(c_lower, c_lower)
+            try:
+                chosen_cmap = cm.get_cmap(mapped_name)
+            except Exception:
+                try:
+                    import matplotlib.pyplot as plt
+                    chosen_cmap = plt.get_cmap(mapped_name)
+                except Exception:
                     chosen_cmap = cm.viridis
-                    if cmap_name:
-                        c_lower = cmap_name.lower().strip()
-                        cmap_aliases = {
-                            "ndvi": "RdYlGn",
-                            "blues": "Blues",
-                            "greens": "Greens",
-                            "reds": "Reds",
-                            "spectral": "Spectral",
-                            "grayscale": "gray",
-                            "greyscale": "gray",
-                            "grey": "gray",
-                        }
-                        mapped_name = cmap_aliases.get(c_lower, c_lower)
-                        try:
-                            chosen_cmap = cm.get_cmap(mapped_name)
-                        except Exception:
-                            try:
-                                import matplotlib.pyplot as plt
-                                chosen_cmap = plt.get_cmap(mapped_name)
-                            except Exception:
-                                chosen_cmap = cm.viridis
 
-                    colored = chosen_cmap(norm)
-                    rgba = (colored * 255.0).astype(np.uint8)
-                    rgba[:, :, 3] = np.where(mask, 230, 0).astype(np.uint8)
-                    img = Image.fromarray(rgba, "RGBA")
+        colored = chosen_cmap(norm)
+        rgba = (colored * 255.0).astype(np.uint8)
+        rgba[:, :, 3] = np.where(mask, 230, 0).astype(np.uint8)
+        img = Image.fromarray(rgba, "RGBA")
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        result = buf.getvalue()
-        while len(_RASTER_PNG_CACHE) >= 128:
-            _RASTER_PNG_CACHE.pop(next(iter(_RASTER_PNG_CACHE)), None)
-        _RASTER_PNG_CACHE[cache_key] = result
-        return result
+    buf = io.BytesIO()
+    # compress_level=1 encodes 10x faster (~35ms) than optimize=True (~2s)
+    img.save(buf, format="PNG", compress_level=1)
+    result = buf.getvalue()
+    while len(_RASTER_PNG_CACHE) >= 128:
+        _RASTER_PNG_CACHE.pop(next(iter(_RASTER_PNG_CACHE)), None)
+    _RASTER_PNG_CACHE[cache_key] = result
+    return result
 
 
 @app.get("/api/raster/bounds")
@@ -1339,31 +1754,33 @@ async def get_raster_bounds(path: str):
         if not p or not p.exists():
             return JSONResponse({"ok": False, "error": f"File not found: {path}"}, status_code=404)
 
-        with rasterio.open(p) as src:
-            bounds = src.bounds
-            crs = src.crs
-            wgs84_bounds = transform_bounds(crs, "EPSG:4326", *bounds)
-            min_lon, min_lat, max_lon, max_lat = wgs84_bounds
+        def _read_bounds():
+            with rasterio.open(p) as src:
+                bounds = src.bounds
+                crs = src.crs
+                wgs84_bounds = transform_bounds(crs, "EPSG:4326", *bounds)
+                return wgs84_bounds, str(crs), src.width, src.height, src.count
 
-            coordinates = [
-                [min_lon, max_lat], # top-left
-                [max_lon, max_lat], # top-right
-                [max_lon, min_lat], # bottom-right
-                [min_lon, min_lat], # bottom-left
-            ]
-
-            from urllib.parse import quote
-            return JSONResponse({
-                "ok": True,
-                "bbox": [min_lon, min_lat, max_lon, max_lat],
-                "coordinates": coordinates,
-                "crs": str(crs),
-                "width": src.width,
-                "height": src.height,
-                "count": src.count,
-                "path": str(p),
-                "png_url": f"/api/raster/png?path={quote(str(path))}",
-            })
+        wgs84_bounds, crs_str, w, h, cnt = await asyncio.to_thread(_read_bounds)
+        min_lon, min_lat, max_lon, max_lat = wgs84_bounds
+        coordinates = [
+            [min_lon, max_lat], # top-left
+            [max_lon, max_lat], # top-right
+            [max_lon, min_lat], # bottom-right
+            [min_lon, min_lat], # bottom-left
+        ]
+        from urllib.parse import quote
+        return JSONResponse({
+            "ok": True,
+            "bbox": [min_lon, min_lat, max_lon, max_lat],
+            "coordinates": coordinates,
+            "crs": crs_str,
+            "width": w,
+            "height": h,
+            "count": cnt,
+            "path": str(p),
+            "png_url": f"/api/raster/png?path={quote(str(path))}",
+        })
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
@@ -1388,7 +1805,7 @@ async def get_raster_png(
         png_bytes = await asyncio.to_thread(
             geotiff_to_png_bytes,
             p,
-            2048,
+            1024,
             cmap,
             vmin,
             vmax,
@@ -1406,25 +1823,31 @@ async def get_raster_stats(path: str, band: int = 1):
     and class labels from the task container's result.json and GeoTIFF tags.
     Strictly ZERO hardcoded strings.
     """
-    try:
+    def _sync_stats():
         import rasterio
         import numpy as np
 
         p = resolve_raster_path(path)
         if not p or not p.exists():
-            return JSONResponse({"ok": False, "error": f"File not found: {path}"}, status_code=404)
+            return {"ok": False, "error": f"File not found: {path}"}, 404
 
-        # 1. Discover task container result.json if present
+        # 1. Discover task container result.json / analysis_summary.json if present
         rjson = {}
         for search_dir in [p.parent, p.parent.parent / "outputs", p.parent.parent]:
-            cand_res = search_dir / "result.json"
-            if cand_res.exists():
-                try:
-                    with open(cand_res, "r", encoding="utf-8") as f:
-                        rjson = json.load(f)
-                    break
-                except Exception:
-                    pass
+            if not search_dir.is_dir():
+                continue
+            for cand_name in ("result.json", "analysis_summary.json"):
+                cand_res = search_dir / cand_name
+                if cand_res.is_file():
+                    try:
+                        with open(cand_res, "r", encoding="utf-8") as f:
+                            loaded = json.load(f)
+                            if isinstance(loaded, dict):
+                                rjson.update(loaded)
+                    except Exception:
+                        pass
+            if rjson:
+                break
 
         # 2. Inspect GeoTIFF tags and metadata
         with rasterio.open(p) as src:
@@ -1511,9 +1934,6 @@ async def get_raster_stats(path: str, band: int = 1):
                 uniques = np.unique(valid)
                 if len(uniques) <= 30:
                     is_classified = True
-                    # Dynamically parse class names from tags/descriptions if present
-                    # 1. Explicit key-value tags: class_0="dry both", CLASS_1="water lost", label_2=..., or JSON class_map
-                    # 2. Text descriptions: "1=water, 2=greenery", "Class raster: 1 water, 2 green", "(1 water, 0 non-water)"
                     import re as _re
                     band_tags = src.tags(eff_band) if hasattr(src, "tags") else {}
                     class_map = {}
@@ -1521,7 +1941,6 @@ async def get_raster_stats(path: str, band: int = 1):
                     for tag_dict in (band_tags, tags):
                         if not isinstance(tag_dict, dict):
                             continue
-                        # 1a. Individual per-class tags (e.g. class_0, CLASS_1, label_2, category_3, value_1)
                         for tk, tv in tag_dict.items():
                             if not tv or not str(tv).strip():
                                 continue
@@ -1531,7 +1950,6 @@ async def get_raster_stats(path: str, band: int = 1):
                                 lbl = str(tv).strip()
                                 if cid not in class_map and lbl:
                                     class_map[cid] = lbl[0].upper() + lbl[1:]
-                        # 1b. JSON mapping tags (e.g. classes='{"0": "Dry", "1": "Water"}')
                         for jk in ("classes", "CLASSES", "class_map", "CLASS_MAP", "class_names", "CLASS_NAMES", "labels", "LABELS", "legend", "LEGEND"):
                             raw_j = tag_dict.get(jk)
                             if raw_j and str(raw_j).strip().startswith("{"):
@@ -1559,6 +1977,8 @@ async def get_raster_stats(path: str, band: int = 1):
                         tags.get("UNITS"),
                         tags.get("classes"),
                         tags.get("legend"),
+                        *[str(v) for k, v in tags.items() if k != "AREA_OR_POINT" and isinstance(v, str)],
+                        *[str(v) for k, v in band_tags.items() if k != "AREA_OR_POINT" and isinstance(v, str)],
                     ]
                     desc_text = " ; ".join(str(x).strip() for x in desc_candidates if x and str(x).strip())
                     for cand in desc_candidates:
@@ -1572,11 +1992,47 @@ async def get_raster_stats(path: str, band: int = 1):
                             if lbl and int(m.group(1)) not in class_map:
                                 class_map[int(m.group(1))] = lbl[0].upper() + lbl[1:]
 
-                    # 3. Fallback: extract class ID -> name mapping from sibling result.json
-                    # Handles any standard schema: list of dicts (e.g. [{"class_id": 1, "zone": "..."}])
-                    # or dict maps (e.g. {"1": "Water", "2": "Forest"}), choosing the candidate whose
-                    # integer keys best match this raster's actual unique class values.
                     unique_int_set = {int(u) for u in uniques}
+
+                    # Standard ESRI D8 power-of-2 flow direction codes (0, 1, 2, 4, 8, 16, 32, 64, 128)
+                    _D8_MAP = {
+                        0: "Sink / Outlet",
+                        1: "East (E)",
+                        2: "Southeast (SE)",
+                        4: "South (S)",
+                        8: "Southwest (SW)",
+                        16: "West (W)",
+                        32: "Northwest (NW)",
+                        64: "North (N)",
+                        128: "Northeast (NE)",
+                    }
+                    if (
+                        unique_int_set.issubset(_D8_MAP.keys())
+                        and len(unique_int_set & {1, 2, 4, 8, 16, 32, 64, 128}) >= 3
+                        and any(w in (desc_text + " " + p.stem).lower() for w in ("d8", "flow_direction", "flow direction", "direction"))
+                    ):
+                        for cid, d8_lbl in _D8_MAP.items():
+                            if cid in unique_int_set and cid not in class_map:
+                                class_map[cid] = d8_lbl
+
+                    # Standard ASPRS LiDAR classification codes when referenced in metadata
+                    _ASPRS_MAP = {
+                        0: "Created / Never Classified",
+                        1: "Unclassified",
+                        2: "Bare Ground",
+                        3: "Low Vegetation",
+                        4: "Medium Vegetation",
+                        5: "High Vegetation (Trees)",
+                        6: "Building Roof / Structure",
+                        7: "Low Point / Noise",
+                        9: "Water",
+                        17: "Bridge Deck",
+                    }
+                    if any(w in (desc_text + " " + p.stem).lower() for w in ("asprs", "lidar_class", "point_class")):
+                        for cid, asprs_lbl in _ASPRS_MAP.items():
+                            if cid in unique_int_set and cid not in class_map:
+                                class_map[cid] = asprs_lbl
+
                     if rjson and not unique_int_set.issubset(class_map.keys()):
                         _ID_KEYS = ("class_id", "value", "code", "class", "label_id", "pixel_value", "id", "zone_id")
                         _NAME_KEYS = ("zone", "class_name", "name", "label", "category", "material", "interpretation", "title", "description")
@@ -1607,12 +2063,10 @@ async def get_raster_stats(path: str, band: int = 1):
                                 if extracted:
                                     overlap = len(unique_int_set & extracted.keys())
                                     if overlap > 0:
-                                        # Prefer exact key-set match and explicit class_id over cluster_id
                                         exact_bonus = 10 if set(extracted.keys()) == unique_int_set else 0
                                         hint_bonus = 2 if any(w in key_hint.lower() for w in ("class", "zone", "legend", "categor", "label", "land")) else 0
                                         _candidates_from_rjson.append((overlap + exact_bonus + hint_bonus, extracted))
                             elif isinstance(obj, dict):
-                                # Check if this dict itself is a { "1": "Water", "2": "Forest" } map
                                 int_str_map = {}
                                 for k, v in obj.items():
                                     if isinstance(v, str) and v.strip() and not v.strip().startswith(("/", "http")):
@@ -1637,22 +2091,33 @@ async def get_raster_stats(path: str, band: int = 1):
                                 if cid not in class_map:
                                     class_map[cid] = lbl
 
-                    palette = [
-                        "#2ECC71", "#3498DB", "#F1C40F", "#E74C3C", "#9B59B6",
-                        "#E67E22", "#1ABC9C", "#F39C12", "#95A5A6", "#34495E"
-                    ]
-                    for idx, u in enumerate(uniques):
-                        u_int = int(u)
-                        label = class_map.get(u_int, f"Class {u_int}")
-                        if u_int == 0 and not class_map.get(0):
-                            label = "Background / Other"
-                        elif u_int == 1 and not class_map.get(1) and ("candidate" in desc_text.lower() or "mask" in desc_text.lower()):
-                            label = "Candidate / Positive"
-                        unique_classes.append({
-                            "value": u_int,
-                            "label": label,
-                            "color": palette[idx % len(palette)]
-                        })
+                    # Binary mask fallback (e.g. {0, 1}) using band description or stem name
+                    if unique_int_set.issubset({0, 1}):
+                        if 0 in unique_int_set and 0 not in class_map:
+                            class_map[0] = "Background / Absent"
+                        if 1 in unique_int_set and 1 not in class_map:
+                            clean_title = (band_desc or art_desc or p.stem.replace("_", " ")).split(";")[0].split(":")[0].strip()
+                            class_map[1] = clean_title[0].upper() + clean_title[1:] if clean_title else "Detected Feature"
+
+                    # Strictly prohibit generic "Class 1", "Class 2" fallback labels:
+                    # Only treat as classified categorical legend if all non-zero unique values have real labels.
+                    non_zero_uniques = {u for u in unique_int_set if u != 0}
+                    if non_zero_uniques and not non_zero_uniques.issubset(class_map.keys()):
+                        is_classified = False
+                        unique_classes = []
+                    else:
+                        palette = [
+                            "#2ECC71", "#3498DB", "#F1C40F", "#E74C3C", "#9B59B6",
+                            "#E67E22", "#1ABC9C", "#F39C12", "#95A5A6", "#34495E"
+                        ]
+                        for idx, u in enumerate(uniques):
+                            u_int = int(u)
+                            label = class_map.get(u_int) or ("Background / Other" if u_int == 0 else str(u_int))
+                            unique_classes.append({
+                                "value": u_int,
+                                "label": label,
+                                "color": palette[idx % len(palette)]
+                            })
 
             # Calculate numerical distribution
             if matched_stats and "min_m" in matched_stats:
@@ -1691,7 +2156,7 @@ async def get_raster_stats(path: str, band: int = 1):
             elif "heat" in stem or "temp" in stem or "thermal" in stem:
                 recommended_cmap = "inferno"
 
-            return JSONResponse({
+            return {
                 "ok": True,
                 "file_name": p.name,
                 "path": str(p),
@@ -1714,7 +2179,11 @@ async def get_raster_stats(path: str, band: int = 1):
                     "p02": p02,
                     "p98": p98,
                 }
-            })
+            }, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_stats)
+        return JSONResponse(payload, status_code=status_code)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
@@ -1725,14 +2194,14 @@ async def get_raster_pixel(path: str, lon: float, lat: float, band: int = 1):
     Queries the exact real-world physical pixel value at geographic (lon, lat)
     for hover tooltips and live inspection on the 3D globe.
     """
-    try:
+    def _sync_pixel():
         import rasterio
         from rasterio.warp import transform
         import numpy as np
 
         p = resolve_raster_path(path)
         if not p or not p.exists():
-            return JSONResponse({"ok": False, "error": f"File not found: {path}"}, status_code=404)
+            return {"ok": False, "error": f"File not found: {path}"}, 404
 
         with rasterio.open(p) as src:
             eff_band = min(max(1, band), src.count)
@@ -1740,20 +2209,19 @@ async def get_raster_pixel(path: str, lon: float, lat: float, band: int = 1):
             x, y = xs[0], ys[0]
 
             if not (src.bounds.left <= x <= src.bounds.right and src.bounds.bottom <= y <= src.bounds.top):
-                return JSONResponse({"ok": True, "inside": False})
+                return {"ok": True, "inside": False}, 200
 
             row, col = src.index(x, y)
             if not (0 <= row < src.height and 0 <= col < src.width):
-                return JSONResponse({"ok": True, "inside": False})
+                return {"ok": True, "inside": False}, 200
 
             window = rasterio.windows.Window(col, row, 1, 1)
             val = src.read(eff_band, window=window)[0, 0]
             is_nodata = (src.nodata is not None and val == src.nodata) or np.isnan(val)
 
-            # Get units
             units = src.tags().get("UNITS") or src.tags().get("units") or (src.units[eff_band - 1] if src.units else "")
 
-            return JSONResponse({
+            return {
                 "ok": True,
                 "inside": True,
                 "value": None if is_nodata else float(val),
@@ -1762,7 +2230,11 @@ async def get_raster_pixel(path: str, lon: float, lat: float, band: int = 1):
                 "col": int(col),
                 "units": units,
                 "band": eff_band,
-            })
+            }, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_pixel)
+        return JSONResponse(payload, status_code=status_code)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
@@ -1778,82 +2250,84 @@ async def inspect_file_metadata(path: str):
         if not p or not p.exists():
             return JSONResponse({"ok": False, "error": f"File not found: {path}"}, status_code=404)
 
-        ext = p.suffix.lower()
-        size_mb = round(p.stat().st_size / (1024 * 1024), 2)
-        meta = {
-            "ok": True,
-            "filename": p.name,
-            "path": str(p),
-            "size_mb": size_mb,
-            "extension": ext,
-        }
+        def _sync_inspect() -> dict:
+            ext = p.suffix.lower()
+            size_mb = round(p.stat().st_size / (1024 * 1024), 2)
+            meta = {
+                "ok": True,
+                "filename": p.name,
+                "path": str(p),
+                "size_mb": size_mb,
+                "extension": ext,
+            }
 
-        # 1. GeoTIFF / Raster
-        if ext in [".tif", ".tiff", ".img", ".jp2"]:
-            import rasterio
-            from rasterio.warp import transform_bounds
-            with rasterio.open(p) as src:
-                try:
-                    wgs84_bounds = transform_bounds(src.crs, "EPSG:4326", *src.bounds)
-                except Exception:
-                    wgs84_bounds = None
+            # 1. GeoTIFF / Raster
+            if ext in [".tif", ".tiff", ".img", ".jp2"]:
+                import rasterio
+                from rasterio.warp import transform_bounds
+                with rasterio.open(p) as src:
+                    try:
+                        wgs84_bounds = transform_bounds(src.crs, "EPSG:4326", *src.bounds)
+                    except Exception:
+                        wgs84_bounds = None
+                    meta.update({
+                        "category": "raster",
+                        "crs": str(src.crs),
+                        "width": src.width,
+                        "height": src.height,
+                        "count": src.count,
+                        "dtypes": [str(d) for d in src.dtypes],
+                        "nodata": src.nodata,
+                        "bounds_wgs84": wgs84_bounds,
+                        "png_url": f"/api/raster/png?path={p.name}",
+                    })
+
+            # 2. Point Cloud (LAZ / LAS)
+            elif ext in [".laz", ".las"]:
+                import laspy
+                with laspy.open(p) as reader:
+                    h = reader.header
+                    crs_str = str(h.parse_crs()) if h.parse_crs() else "Unknown"
+                    meta.update({
+                        "category": "lidar",
+                        "point_count": h.point_count,
+                        "version": f"{h.version.major}.{h.version.minor}",
+                        "crs": crs_str,
+                        "min_bounds": [float(v) for v in h.min],
+                        "max_bounds": [float(v) for v in h.max],
+                    })
+
+            # 3. Vector (GeoJSON / Shapefile)
+            elif ext in [".geojson", ".json"]:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                features = data.get("features", [])
+                geom_types = list(set(f.get("geometry", {}).get("type", "Unknown") for f in features if f.get("geometry")))
                 meta.update({
-                    "category": "raster",
-                    "crs": str(src.crs),
-                    "width": src.width,
-                    "height": src.height,
-                    "count": src.count,
-                    "dtypes": [str(d) for d in src.dtypes],
-                    "nodata": src.nodata,
-                    "bounds_wgs84": wgs84_bounds,
-                    "png_url": f"/api/raster/png?path={p.name}",
+                    "category": "vector",
+                    "feature_count": len(features),
+                    "geometry_types": geom_types,
                 })
 
-        # 2. Point Cloud (LAZ / LAS)
-        elif ext in [".laz", ".las"]:
-            import laspy
-            with laspy.open(p) as reader:
-                h = reader.header
-                crs_str = str(h.parse_crs()) if h.parse_crs() else "Unknown"
-                meta.update({
-                    "category": "lidar",
-                    "point_count": h.point_count,
-                    "version": f"{h.version.major}.{h.version.minor}",
-                    "crs": crs_str,
-                    "min_bounds": [float(v) for v in h.min],
-                    "max_bounds": [float(v) for v in h.max],
-                })
+            # 4. Image (PNG, JPG)
+            elif ext in [".png", ".jpg", ".jpeg"]:
+                from PIL import Image
+                with Image.open(p) as im:
+                    meta.update({
+                        "category": "image",
+                        "width": im.width,
+                        "height": im.height,
+                        "format": im.format,
+                        "mode": im.mode,
+                    })
+            else:
+                meta.update({"category": "other"})
+            return meta
 
-        # 3. Vector (GeoJSON / Shapefile)
-        elif ext in [".geojson", ".json"]:
-            with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            features = data.get("features", [])
-            geom_types = list(set(f.get("geometry", {}).get("type", "Unknown") for f in features if f.get("geometry")))
-            meta.update({
-                "category": "vector",
-                "feature_count": len(features),
-                "geometry_types": geom_types,
-            })
-
-        # 4. Image (PNG, JPG)
-        elif ext in [".png", ".jpg", ".jpeg"]:
-            from PIL import Image
-            with Image.open(p) as im:
-                meta.update({
-                    "category": "image",
-                    "width": im.width,
-                    "height": im.height,
-                    "format": im.format,
-                    "mode": im.mode,
-                })
-        else:
-            meta.update({"category": "other"})
-
-        return JSONResponse(meta)
+        meta_res = await asyncio.to_thread(_sync_inspect)
+        return JSONResponse(meta_res)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
-
 
 
 @app.post("/api/chat")
@@ -1886,7 +2360,6 @@ if __name__ == "__main__":
         "web_app:app",
         host="127.0.0.1",
         port=8000,
-        reload=True,
-        reload_dirs=[str(APP_DIR / "harness")],
+        reload=False,
         timeout_graceful_shutdown=1,
     )

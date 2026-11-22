@@ -30,6 +30,8 @@ export function reduceTaskSSEEvent(
 
   // 0. Start
   if (eventType === 'start') {
+    // If replaying from event #1, reset activities cleanly so reconnects never duplicate historical events
+    const shouldReset = msg.id === 1;
     return {
       ...prev,
       status: 'running',
@@ -37,6 +39,7 @@ export function reduceTaskSSEEvent(
       step: 'Starting analysis',
       error: null,
       answer: null,
+      activities: shouldReset ? [] : activities,
     };
   }
 
@@ -100,9 +103,12 @@ export function reduceTaskSSEEvent(
     };
   }
 
-  // 3. Tool execution start
+  // 3. Tool execution start (deduplicate by toolCallId)
   if (eventType === 'tool_start') {
-    activities.push({
+    const existingIdx = msg.toolCallId
+      ? activities.findIndex((a) => a.type === 'tool' && a.id === msg.toolCallId)
+      : -1;
+    const toolItem: ActivityItem = {
       type: 'tool',
       id: msg.toolCallId,
       toolName: msg.toolName,
@@ -111,7 +117,12 @@ export function reduceTaskSSEEvent(
       code_attempt: msg.code_attempt,
       max_attempts: msg.max_attempts,
       running: true,
-    });
+    };
+    if (existingIdx >= 0) {
+      activities[existingIdx] = toolItem;
+    } else {
+      activities.push(toolItem);
+    }
 
     return {
       ...prev,
@@ -721,16 +732,33 @@ export function useMultiTaskStreams(options?: {
     }
   }, []);
 
+  const lastEventIdRef = useRef<Record<string, number>>({});
+
   const startSlotStream = useCallback(
-    (taskId: string, lastId: number = 0) => {
+    (taskId: string, lastId?: number) => {
       if (streamsRef.current[taskId]) {
+        const prevLast = streamsRef.current[taskId]?.getLastEventId() || 0;
+        if (prevLast > 0) {
+          lastEventIdRef.current[taskId] = Math.max(lastEventIdRef.current[taskId] || 0, prevLast);
+        }
         streamsRef.current[taskId]?.close();
       }
+      if (lastId === 0) {
+        lastEventIdRef.current[taskId] = 0;
+      }
+      const resumeFromId = lastId !== undefined ? lastId : (lastEventIdRef.current[taskId] || 0);
 
       streamsRef.current[taskId] = connectTaskStream(
         taskId,
         {
           onEvent: (msg) => {
+            if (typeof msg.id === 'number' && msg.id > 0) {
+              const prevSeen = lastEventIdRef.current[taskId] || 0;
+              if (msg.id <= prevSeen && msg.id !== 1) {
+                return;
+              }
+              lastEventIdRef.current[taskId] = Math.max(prevSeen, msg.id);
+            }
             setTasks((prev) => ({
               ...prev,
               [taskId]: reduceTaskSSEEvent(prev[taskId] || DEFAULT_TASK_STATE, msg),
@@ -757,7 +785,7 @@ export function useMultiTaskStreams(options?: {
             streamsRef.current[taskId] = null;
           },
         },
-        lastId
+        resumeFromId
       );
     },
     [appendFeedFromSSE, fetchArtifacts]
@@ -765,6 +793,10 @@ export function useMultiTaskStreams(options?: {
 
   const stopSlotStream = useCallback((taskId: string) => {
     if (streamsRef.current[taskId]) {
+      const prevLast = streamsRef.current[taskId]?.getLastEventId() || 0;
+      if (prevLast > 0) {
+        lastEventIdRef.current[taskId] = Math.max(lastEventIdRef.current[taskId] || 0, prevLast);
+      }
       streamsRef.current[taskId]?.close();
       streamsRef.current[taskId] = null;
     }
@@ -773,6 +805,7 @@ export function useMultiTaskStreams(options?: {
   const resetSlotState = useCallback(
     (taskId: string) => {
       stopSlotStream(taskId);
+      lastEventIdRef.current[taskId] = 0;
       notifiedResumedRef.current.delete(taskId);
       setTasks((prev) => ({
         ...prev,
@@ -806,6 +839,7 @@ export function useMultiTaskStreams(options?: {
 
         list.forEach((t) => {
           if (t.status && t.status !== 'idle') {
+            // Replay checkpoint history once, and only keep stream open if actively running
             startSlotStream(t.task_id, 0);
             fetchArtifacts(t.task_id);
             if (
@@ -845,8 +879,8 @@ export function useMultiTaskStreams(options?: {
         setTasks((prev) => {
           const next = { ...prev };
           list.forEach((t) => {
-            const current = next[t.task_id];
-            if (!current || current.status === 'idle') return;
+            const current = next[t.task_id] || DEFAULT_TASK_STATE;
+            if (current.status === 'idle' && (!t.status || t.status === 'idle')) return;
             const isNowTerminal = ['done', 'partial', 'failed'].includes(t.status);
             if (isNowTerminal) {
               notifiedResumedRef.current.delete(t.task_id);
@@ -854,7 +888,22 @@ export function useMultiTaskStreams(options?: {
                 streamsRef.current[t.task_id]?.close();
                 streamsRef.current[t.task_id] = null;
               }
-            } else if (
+              if (current.status !== t.status) {
+                fetchArtifacts(t.task_id);
+              }
+            } else if (t.status === 'running' && !streamsRef.current[t.task_id]) {
+              // Resume from last seen event ID so we never re-append already-rendered events
+              startSlotStream(t.task_id);
+            } else if (t.status !== 'running' && streamsRef.current[t.task_id]) {
+              // Free HTTP/1.1 connection once poll confirms task is queued or waiting for human approval
+              const prevLast = streamsRef.current[t.task_id]?.getLastEventId() || 0;
+              if (prevLast > 0) {
+                lastEventIdRef.current[t.task_id] = Math.max(lastEventIdRef.current[t.task_id] || 0, prevLast);
+              }
+              streamsRef.current[t.task_id]?.close();
+              streamsRef.current[t.task_id] = null;
+            }
+            if (
               (t.status === 'running' || t.status === 'pending_approval' || t.status === 'pending_stac_approval') &&
               !notifiedResumedRef.current.has(t.task_id)
             ) {
@@ -877,7 +926,7 @@ export function useMultiTaskStreams(options?: {
       } catch {
         // ignore fallback poll error
       }
-    }, 5000);
+    }, 3000);
 
     const currentStreams = streamsRef.current;
     return () => {

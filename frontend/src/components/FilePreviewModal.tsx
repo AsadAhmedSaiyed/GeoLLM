@@ -132,6 +132,10 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
     setLoading(true);
 
+    const timeoutId = setTimeout(() => {
+      if (isMounted) setLoading(false);
+    }, 12000);
+
     api.inspectFile(targetPath)
       .then((res) => {
         if (!isMounted) return;
@@ -139,26 +143,30 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         setMeta(res);
 
         if (res.category === 'raster') {
-          api.getRasterStats(targetPath).then((s) => {
-            if (isMounted) {
-              RASTER_STATS_CACHE[targetPath] = s;
-              setRasterStats(s);
-              if (s.recommended_cmap && !userChangedCmapRef.current) {
-                setSelectedCmap(s.recommended_cmap);
+          api.getRasterStats(targetPath)
+            .then((s) => {
+              if (isMounted) {
+                RASTER_STATS_CACHE[targetPath] = s;
+                setRasterStats(s);
+                if (s.recommended_cmap && !userChangedCmapRef.current) {
+                  setSelectedCmap(s.recommended_cmap);
+                }
               }
-            }
-          });
+            })
+            .catch(() => {});
         }
       })
       .catch((err) => {
         console.error('Failed to inspect file:', err);
       })
       .finally(() => {
+        clearTimeout(timeoutId);
         if (isMounted) setLoading(false);
       });
 
     return () => {
       isMounted = false;
+      clearTimeout(timeoutId);
     };
   }, [targetPath]);
 
@@ -248,7 +256,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
         {/* Content Body */}
         <div className="p-4 overflow-y-auto space-y-4 flex-1">
-          {loading ? (
+          {loading && !isRaster && !isImage ? (
             <div className="py-12 flex flex-col items-center justify-center gap-2 text-muted-foreground">
               <Loader2 className="h-6 w-6 animate-spin text-teal-400" />
               <span className="text-xs">Analyzing file metadata and structure...</span>

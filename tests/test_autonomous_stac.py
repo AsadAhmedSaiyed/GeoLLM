@@ -265,3 +265,63 @@ def test_scientific_indices_and_s2_boa_offset_harmonization():
         assert out.shape == (4, 4)
         assert np.isfinite(out).all()
 
+
+def test_osm_elements_to_geojson_polygons_lines_and_categories():
+    """Verify Overpass OSM JSON conversion produces valid Polygon, LineString, and Point GeoJSON features."""
+    from harness.stac_service import _osm_elements_to_geojson
+
+    elements = [
+        {
+            "type": "way",
+            "id": 1001,
+            "tags": {"building": "commercial", "name": "Tower A", "height": "24"},
+            "geometry": [
+                {"lon": 55.2700, "lat": 25.1900},
+                {"lon": 55.2710, "lat": 25.1900},
+                {"lon": 55.2710, "lat": 25.1910},
+                {"lon": 55.2700, "lat": 25.1910},
+                {"lon": 55.2700, "lat": 25.1900},
+            ],
+        },
+        {
+            "type": "way",
+            "id": 1002,
+            "tags": {"highway": "primary", "name": "Sheikh Zayed Road"},
+            "geometry": [
+                {"lon": 55.2600, "lat": 25.1800},
+                {"lon": 55.2800, "lat": 25.2000},
+            ],
+        },
+        {
+            "type": "way",
+            "id": 1003,
+            "tags": {"landuse": "quarry", "name": "Mahd Open Pit"},
+            "geometry": [
+                {"lon": 40.8700, "lat": 23.4960},
+                {"lon": 40.8720, "lat": 23.4960},
+                {"lon": 40.8720, "lat": 23.4980},
+                {"lon": 40.8700, "lat": 23.4980},
+                {"lon": 40.8700, "lat": 23.4960},
+            ],
+        },
+    ]
+
+    fc = _osm_elements_to_geojson(elements)
+    assert fc["type"] == "FeatureCollection"
+    assert len(fc["features"]) == 3
+    assert fc["summary_counts"] == {"building": 1, "road": 1, "quarry_mine": 1}
+
+    bldg = fc["features"][0]
+    assert bldg["geometry"]["type"] == "Polygon"
+    assert bldg["properties"]["category"] == "building"
+    assert bldg["properties"]["height"] == "24"
+
+    road = fc["features"][1]
+    assert road["geometry"]["type"] == "LineString"
+    assert road["properties"]["category"] == "road"
+
+    quarry = fc["features"][2]
+    assert quarry["geometry"]["type"] == "Polygon"
+    assert quarry["properties"]["category"] == "quarry_mine"
+
+

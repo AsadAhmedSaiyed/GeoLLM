@@ -313,10 +313,17 @@ class TaskManager:
                 status = cp.get("status", "idle") if cp else "idle"
                 question = (cp.get("question") if cp else "") or (start_ev.get("question") if start_ev else "")
 
-                # Check if failed or cancelled
+                # Check if failed or cancelled (unless interrupted by server restart / pi process killed)
                 is_cancelled = (ws_dir / "cancelled.flag").exists()
-                is_failed = is_cancelled or status == "failed" or current_stage == "failed" or (
-                    last_finish is not None and (last_finish.get("status") == "failed" or last_finish.get("ok") is False)
+                err_str = str((cp.get("error") if cp else "") or (last_finish.get("error") if last_finish else ""))
+                is_interrupted_restart = (not is_cancelled) and ("pi exited unexpectedly" in err_str.lower())
+                is_failed = is_cancelled or (
+                    not is_interrupted_restart
+                    and (
+                        status == "failed"
+                        or current_stage == "failed"
+                        or (last_finish is not None and (last_finish.get("status") == "failed" or last_finish.get("ok") is False))
+                    )
                 )
 
                 # Check if ALREADY complete
@@ -426,15 +433,43 @@ class TaskManager:
                             ev["type"] = "superseded_finish"
                             break
 
-        # OUTSIDE LOCK: Launch auto-resumed background worker threads
+        # OUTSIDE LOCK: Launch auto-resumed background worker threads via submit_task / queue
         for tid, q, files, run_id in tasks_to_resume:
             print(f"[TaskManager] Auto-resuming task {tid} from disk checkpoint...", flush=True)
             ts = self.tasks[tid]
-            t = threading.Thread(
-                target=self._work, args=(tid, q, files, {}, run_id), daemon=True
-            )
-            ts._thread = t
-            t.start()
+            profile = estimate_job_resources(q, files)
+            budget_gb = get_host_budget_gb()
+            with self._lock:
+                active_statuses = ("running", "pending_approval", "pending_stac_approval")
+                used_gb = sum(
+                    t_s.allocated_ram_gb
+                    for t_id, t_s in self.tasks.items()
+                    if t_id != tid and t_s.status in active_statuses and t_s.allocated_ram_gb > 0
+                )
+                active_n = sum(
+                    1
+                    for t_id, t_s in self.tasks.items()
+                    if t_id != tid and t_s.status in active_statuses and t_s.allocated_ram_gb > 0
+                )
+                if active_n == 0 or (used_gb + profile.memory_gb <= budget_gb):
+                    ts.allocated_ram_gb = profile.memory_gb
+                    ts.resource_tier = profile.tier
+                    can_start_now = True
+                else:
+                    ts.status = "queued"
+                    ts.step = f"Queued — waiting for free RAM ({profile.memory} needed; {used_gb:.0f}/{budget_gb:.0f} GB in use)"
+                    ts.allocated_ram_gb = 0.0
+                    ts.resource_tier = profile.tier
+                    self._pending_queue.append((tid, q, files, {}, run_id, profile.memory_gb, profile.tier))
+                    can_start_now = False
+            if can_start_now:
+                t = threading.Thread(
+                    target=self._work, args=(tid, q, files, {}, run_id), daemon=True
+                )
+                ts._thread = t
+                t.start()
+            else:
+                self._on_step(tid, {"type": "status", "status": "queued", "step": ts.step}, run_id)
 
     # ---- public API ----
 
@@ -608,6 +643,13 @@ class TaskManager:
                         ts.allocated_ram_gb = 0.0
                         ts.resource_tier = profile.tier
                         print(f"[GeoLLM:{tid}] {ts.step}", flush=True)
+                        save_checkpoint(tid, "task_queued", {
+                            "question": question,
+                            "files": files,
+                            "status": "queued",
+                            "step": ts.step,
+                            "bbox": kw.get("bbox"),
+                        }, self.runs_dir)
                         self._pending_queue.append((tid, question, files, kw, current_run_id, profile.memory_gb, profile.tier))
                         self._on_step(tid, {"type": "status", "status": "queued", "step": ts.step}, current_run_id)
                     return tid

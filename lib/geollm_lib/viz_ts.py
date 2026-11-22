@@ -197,9 +197,9 @@ def generate_downsampled_frame(
         count = src.count
         if count >= 3:
             # 3-band RGB composite
-            r = src.read(1, masked=True).filled(np.nan)
-            g = src.read(2, masked=True).filled(np.nan)
-            b = src.read(3, masked=True).filled(np.nan)
+            r = src.read(1, masked=True).astype("float32").filled(np.nan)
+            g = src.read(2, masked=True).astype("float32").filled(np.nan)
+            b = src.read(3, masked=True).astype("float32").filled(np.nan)
             rgb_bands = [r, g, b]
             stretched = []
             for ch in rgb_bands:
@@ -213,7 +213,7 @@ def generate_downsampled_frame(
             rgb_arr = np.stack(stretched, axis=-1)
             is_rgb = True
         else:
-            arr = src.read(1, masked=True)
+            arr = src.read(1, masked=True).astype("float32")
             data = arr.filled(np.nan)
             is_rgb = False
 

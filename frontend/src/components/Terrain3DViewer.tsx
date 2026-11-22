@@ -70,7 +70,9 @@ function computeZScale(data: Terrain3DPayload, exagg: number): number {
     return (MESH_SIZE / sceneWidthM) * exagg;
   }
   const rangeZ = Math.max(data.elevation_range_m || 1.0, 1.0);
-  return (45.0 / rangeZ) * exagg;
+  // Keep gentle coastal/flat DEMs (<400m relief) naturally proportioned instead of stretching them into jagged cliffs
+  const targetMaxY = rangeZ >= 400.0 ? 38.0 : Math.max(7.0, (rangeZ / 400.0) * 38.0);
+  return (targetMaxY / rangeZ) * exagg;
 }
 
 function createCirclePointSprite(): THREE.CanvasTexture | null {
@@ -182,6 +184,7 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
   const [meta, setMeta] = useState<Terrain3DPayload | null>(null);
   const [exaggeration, setExaggeration] = useState<number>(1.0);
   const [wireframe, setWireframe] = useState<boolean>(false);
+  const [showBuildings, setShowBuildings] = useState<boolean>(true);
   const [surfaceMode, setSurfaceMode] = useState<string>('realistic_urban');
   const [renderMode, setRenderMode] = useState<'surface' | 'points'>('surface');
   const [measuring, setMeasuring] = useState<boolean>(false);
@@ -191,6 +194,7 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
   const sceneRef = useRef<THREE.Scene | null>(null);
   const worldGroupRef = useRef<THREE.Group | null>(null);
   const surfaceGroupRef = useRef<THREE.Group | null>(null);
+  const buildingsGroupRef = useRef<THREE.Group | null>(null);
   const meshRef = useRef<THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial> | null>(null);
   const pointsRef = useRef<THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial> | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -241,9 +245,18 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
       pointsRef.current.material?.map?.dispose();
       pointsRef.current.material?.dispose();
     }
+    if (buildingsGroupRef.current) {
+      buildingsGroupRef.current.traverse((obj) => {
+        if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();
+        const mat = (obj as THREE.Mesh).material;
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+        else if (mat) mat.dispose();
+      });
+    }
     sceneRef.current = null;
     worldGroupRef.current = null;
     surfaceGroupRef.current = null;
+    buildingsGroupRef.current = null;
     meshRef.current = null;
     pointsRef.current = null;
     rendererRef.current = null;
@@ -282,6 +295,16 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
         pPos.setY(i, Math.max(0, baseH[i] * zScale));
       }
       pPos.needsUpdate = true;
+    }
+
+    // 3. Update 3D Extruded Building heights & base elevations
+    if (buildingsGroupRef.current) {
+      buildingsGroupRef.current.children.forEach((child) => {
+        const bHeight = Number(child.userData?.heightM || 6.0);
+        const bBase = Number(child.userData?.baseM || 0.0);
+        child.scale.y = Math.max(0.25, bHeight * zScale);
+        child.position.y = Math.max(0, bBase * zScale) + 0.08;
+      });
     }
   };
 
@@ -496,21 +519,15 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
     const planeD = MESH_SIZE * (gridH / gridW);
     const isLidar = checkIsLidar(data);
 
-    // Sample aerial orthophoto if available so Point Cloud mode has true photorealistic RGB
-    const pixels = data.orthophoto_url
-      ? await sampleImagePixels(data.orthophoto_url, gridW, gridH)
-      : null;
-
     const elevs = data.elevations;
 
-    // 1. High-Resolution Continuous Photorealistic DSM Mesh
+    // 1. High-Resolution Continuous Photorealistic DSM Mesh (renders immediately without waiting on orthophoto HTTP fetch)
     const geometry = new THREE.PlaneGeometry(planeW, planeD, gridW - 1, gridH - 1);
     geometry.rotateX(-Math.PI / 2);
 
     const isBuiltInTheme = BUILTIN_THEMES.includes(initialMode);
-    const colors = isBuiltInTheme
-      ? computeColorsForTheme(initialMode, data)
-      : computeAmbientOcclusionColors(data);
+    const fallbackTheme = isLidar ? 'realistic_urban' : data.default_surface || 'desert';
+    const colors = computeColorsForTheme(isBuiltInTheme ? initialMode : fallbackTheme, data);
     geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
     const material = new THREE.MeshStandardMaterial({
@@ -527,11 +544,11 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
     surfaceGroup.add(mesh);
     meshRef.current = mesh;
 
-    // 2. Production-Grade Multi-Return 3D LiDAR Point Cloud
+    // 2. Production-Grade Multi-Return 3D LiDAR Point Cloud (strided for instant <50ms construction)
     const pointPositions: number[] = [];
     const pointColors: number[] = [];
     const pointHeights: number[] = [];
-    const ptStride = gridW > 520 ? 2 : 1;
+    const ptStride = gridW > 260 ? 2 : 1;
     const cellWorldW = planeW / Math.max(gridW - 1, 1);
     const cellWorldD = planeD / Math.max(gridH - 1, 1);
 
@@ -551,9 +568,9 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
         const x = (col / Math.max(gridW - 1, 1) - 0.5) * planeW + jx;
         const z = (row / Math.max(gridH - 1, 1) - 0.5) * planeD + jz;
 
-        const r = pixels ? pixels[idx * 4] / 255 : colors[idx * 3];
-        const g = pixels ? pixels[idx * 4 + 1] / 255 : colors[idx * 3 + 1];
-        const b = pixels ? pixels[idx * 4 + 2] / 255 : colors[idx * 3 + 2];
+        const r = colors[idx * 3];
+        const g = colors[idx * 3 + 1];
+        const b = colors[idx * 3 + 2];
 
         pointPositions.push(x, 0, z);
         pointHeights.push(hM);
@@ -594,10 +611,87 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
 
     surfaceGroup.visible = renderMode === 'surface';
 
+    // 3. Crisp Extruded 3D Building Blocks (from OSM / Building Footprints GeoJSON)
+    const buildingsGroup = new THREE.Group();
+    buildingsGroup.visible = showBuildings;
+    const bList = Array.isArray(data.buildings_3d) ? data.buildings_3d : [];
+    if (bList.length > 0) {
+      const wallMat = new THREE.MeshStandardMaterial({
+        color: 0xe2e8f0,
+        roughness: 0.45,
+        metalness: 0.12,
+        transparent: true,
+        opacity: 0.88,
+      });
+      const edgeMat = new THREE.LineBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.85,
+      });
+      bList.forEach((b) => {
+        if (!Array.isArray(b.u_v) || b.u_v.length < 3) return;
+        const shape = new THREE.Shape();
+        b.u_v.forEach(([u, v], idx) => {
+          const sx = (u - 0.5) * planeW;
+          const sy = -((v - 0.5) * planeD);
+          if (idx === 0) shape.moveTo(sx, sy);
+          else shape.lineTo(sx, sy);
+        });
+        shape.closePath();
+        try {
+          const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+            depth: 1.0,
+            bevelEnabled: false,
+            curveSegments: 1,
+          });
+          extrudeGeo.rotateX(-Math.PI / 2);
+          const bMesh = new THREE.Mesh(extrudeGeo, wallMat);
+          bMesh.castShadow = true;
+          bMesh.receiveShadow = true;
+          bMesh.userData = {
+            heightM: b.height_m || 6.0,
+            baseM: b.base_m || 0.0,
+            name: b.name || 'Building',
+          };
+          const edges = new THREE.LineSegments(new THREE.EdgesGeometry(extrudeGeo, 25), edgeMat);
+          bMesh.add(edges);
+          buildingsGroup.add(bMesh);
+        } catch {
+          // skip degenerate polygon
+        }
+      });
+    }
+    worldGroup.add(buildingsGroup);
+    buildingsGroupRef.current = buildingsGroup;
+
     updateElevationVertices(exagg, data);
 
+    // Load aerial orthophoto texture asynchronously in background without delaying 3D scene display
     if (initialMode && !isBuiltInTheme) {
       applySurfaceMode(initialMode, data);
+    }
+    if (data.orthophoto_url) {
+      sampleImagePixels(data.orthophoto_url, gridW, gridH).then((pixels) => {
+        if (!pixels || !pointsRef.current) return;
+        const colorAttr = pointsRef.current.geometry.attributes.color;
+        if (!colorAttr) return;
+        let ptIdx = 0;
+        for (let row = 0; row < gridH; row += ptStride) {
+          for (let col = 0; col < gridW; col += ptStride) {
+            const idx = row * gridW + col;
+            const hM = isLidar
+              ? Math.max(0, elevs[idx] - Math.max(0, data.min_elevation_m))
+              : Math.max(0, elevs[idx] - Math.max(-500, data.min_elevation_m));
+            const r = pixels[idx * 4] / 255;
+            const g = pixels[idx * 4 + 1] / 255;
+            const b = pixels[idx * 4 + 2] / 255;
+            colorAttr.setXYZ(ptIdx++, r, g, b);
+            if (isLidar && hM > 2.8) colorAttr.setXYZ(ptIdx++, r * 0.82, g * 0.82, b * 0.82);
+            if (isLidar && hM > 7.5) colorAttr.setXYZ(ptIdx++, r * 0.68, g * 0.68, b * 0.68);
+          }
+        }
+        colorAttr.needsUpdate = true;
+      });
     }
 
     camera.position.set(0, 140, zoomRef.current);
@@ -715,6 +809,13 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
     if (surfaceGroupRef.current) surfaceGroupRef.current.visible = renderMode === 'surface';
     if (pointsRef.current) pointsRef.current.visible = renderMode === 'points';
   }, [renderMode]);
+
+  // Dynamic 3D Buildings visibility toggle
+  useEffect(() => {
+    if (buildingsGroupRef.current) {
+      buildingsGroupRef.current.visible = showBuildings;
+    }
+  }, [showBuildings]);
 
   // Dynamic exaggeration update without reconstructing the scene
   useEffect(() => {
@@ -1130,6 +1231,21 @@ export const Terrain3DViewer: React.FC<Terrain3DViewerProps> = ({
               <MapPin className="h-3 w-3" />
               <span>{measuring ? 'Measuring (Click 3D)' : 'Slice Profile'}</span>
             </button>
+
+            {meta?.buildings_3d && meta.buildings_3d.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowBuildings((prev) => !prev)}
+                title="Toggle crisp 3D extruded building footprints"
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-border text-[11.5px] transition-colors cursor-pointer ${
+                  showBuildings
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                    : 'bg-muted text-foreground hover:bg-muted/80'
+                }`}
+              >
+                <span>3D Buildings ({meta.buildings_3d.length})</span>
+              </button>
+            )}
 
             <button
               type="button"

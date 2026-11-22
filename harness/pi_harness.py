@@ -467,7 +467,11 @@ def solve(question, files, overrides=None, max_turns=None, explain=True, on_step
             files = list(existing_staged)
             facts = inspect_dataset(files)
     if not files and (run_dir / "staged_inputs").is_dir():
-        disk_staged = [str(p) for p in sorted((run_dir / "staged_inputs").glob("*.tif")) if p.stat().st_size > 1000]
+        disk_staged = [
+            str(p)
+            for p in sorted((run_dir / "staged_inputs").iterdir())
+            if p.is_file() and p.suffix.lower() in (".tif", ".tiff", ".nc", ".h5", ".he5", ".geojson") and p.stat().st_size > 100
+        ]
         if disk_staged:
             files = disk_staged
             facts = inspect_dataset(files)

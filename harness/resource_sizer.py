@@ -101,7 +101,9 @@ def _inspect_file_footprint(files: Iterable[str]) -> tuple[float, float, bool, i
         ext = p.suffix.lower()
         if ext in (".las", ".laz", ".xyz"):
             has_lidar = True
-            uncompressed_mb += (sz / 1e6) * (6.0 if ext == ".laz" else 1.5)
+            # Note: geollm_lib.lidar streams .las/.laz in memory-safe chunks (max_points cap),
+            # so peak container RAM is ~2.5x compressed file size rather than full 6x expansion.
+            uncompressed_mb += (sz / 1e6) * (2.5 if ext == ".laz" else 1.5)
         elif ext in (".tif", ".tiff"):
             # Fast header-only read when rasterio is available
             est_done = False
@@ -117,12 +119,14 @@ def _inspect_file_footprint(files: Iterable[str]) -> tuple[float, float, bool, i
                             bpp = 2
                         elif "64" in dt:
                             bpp = 8
-                    uncompressed_mb += (src.width * src.height * max(1, src.count) * bpp) / 1e6
+                    # Single-raster uncompressed footprint; multi-file series read 1-2 bands at a time
+                    r_mb = (src.width * src.height * max(1, src.count) * bpp) / 1e6
+                    uncompressed_mb += r_mb if count <= 4 else (r_mb * 0.45)
                     est_done = True
             except Exception:
                 pass
             if not est_done:
-                uncompressed_mb += (sz / 1e6) * 4.0
+                uncompressed_mb += (sz / 1e6) * 2.5
         else:
             uncompressed_mb += sz / 1e6
 
@@ -142,7 +146,7 @@ def estimate_job_resources(
     default_memory: str = "8g",
     default_cpus: float = 4.0,
 ) -> ResourceProfile:
-    """Pick Small (4g/2c), Medium (8g/4c), or Large (16g/6-8c) clamped to host hardware."""
+    """Pick Small (3g/2c), Medium (5g/3c), or Large (8-12g/4-6c) clamped to host hardware so 2-4 containers run concurrently."""
     host_cpus = float(os.cpu_count() or 4)
     budget_gb = get_host_budget_gb()
     file_list = list(files or [])
@@ -151,21 +155,21 @@ def estimate_job_resources(
     q_low = (question or "").lower()
     is_heavy_query = any(kw in q_low for kw in _HEAVY_KEYWORDS)
 
-    # Tier classification based on real data footprint so multiple light/medium tabs run concurrently
-    if disk_mb > 400.0 or uncomp_mb > 1200.0:
+    # Tier classification based on real data footprint so 3-4 light/medium tabs run concurrently on a 16 GB machine (12 GB budget)
+    if disk_mb > 500.0 or uncomp_mb > 1400.0:
         tier = "large"
-        target_gb = min(16.0, max(8.0, budget_gb * 0.67))
+        target_gb = min(12.0, max(6.0, budget_gb * 0.5))
         target_cpus = min(max(4.0, default_cpus), max(2.0, host_cpus - 1.0), 8.0)
         reason = f"large data ({disk_mb:.0f} MB on disk, ~{uncomp_mb:.0f} MB unpacked" + (", LiDAR)" if has_lidar else ")")
-    elif disk_mb < 100.0 and uncomp_mb < 350.0:
+    elif disk_mb <= 180.0 and uncomp_mb <= 500.0:
         tier = "small"
-        target_gb = min(4.0, budget_gb)
+        target_gb = min(3.0, budget_gb)
         target_cpus = min(2.0, host_cpus)
         reason = f"lightweight data ({n_files} file(s), {disk_mb:.1f} MB)"
     else:
         tier = "medium"
-        target_gb = min(6.0, budget_gb)
-        target_cpus = min(max(3.0, default_cpus), host_cpus)
+        target_gb = min(4.0, budget_gb)
+        target_cpus = min(max(2.0, default_cpus), host_cpus)
         reason = f"standard data ({n_files} file(s), {disk_mb:.1f} MB" + (", multi-step/heavy op)" if is_heavy_query else ")")
 
     mem_int = max(2, int(round(target_gb)))
