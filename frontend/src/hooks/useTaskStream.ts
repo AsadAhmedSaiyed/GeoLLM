@@ -579,6 +579,7 @@ export function useTaskStream(taskId: string, initialTask?: Partial<TaskState>) 
 }
 
 export function useMultiTaskStreams(options?: {
+  activeTaskId?: string;
   onStacStaged?: () => void;
   onTaskResumed?: (taskId: string, question: string, step: string) => void;
 }) {
@@ -589,11 +590,15 @@ export function useMultiTaskStreams(options?: {
   const [feedItems, setFeedItems] = useState<SupervisorFeedItem[]>([
     {
       type: 'assistant',
-      text: 'GeoLLM Supervisor connected. I oversee all 3 container sandboxes.',
+      text: 'GeoLLM Supervisor connected. I oversee all container sandboxes.',
     },
   ]);
 
   const streamsRef = useRef<Record<string, TaskStreamSubscription | null>>({});
+  const activeTaskIdRef = useRef<string | undefined>(options?.activeTaskId);
+  activeTaskIdRef.current = options?.activeTaskId;
+  const tasksRef = useRef<Record<string, TaskState>>(tasks);
+  tasksRef.current = tasks;
   const onStacStagedRef = useRef(options?.onStacStaged);
   onStacStagedRef.current = options?.onStacStaged;
   const onTaskResumedRef = useRef(options?.onTaskResumed);
@@ -736,6 +741,22 @@ export function useMultiTaskStreams(options?: {
 
   const startSlotStream = useCallback(
     (taskId: string, lastId?: number) => {
+      // Keep at most 1 SSE EventSource open across all tabs (prevents HTTP/1.1 6-connection
+      // starvation that blocks Main LLM chat, 3D viewer, and output file fetches).
+      Object.keys(streamsRef.current).forEach((otherId) => {
+        if (otherId !== taskId && streamsRef.current[otherId]) {
+          const prevOther = streamsRef.current[otherId]?.getLastEventId() || 0;
+          if (prevOther > 0) {
+            lastEventIdRef.current[otherId] = Math.max(
+              lastEventIdRef.current[otherId] || 0,
+              prevOther
+            );
+          }
+          streamsRef.current[otherId]?.close();
+          streamsRef.current[otherId] = null;
+        }
+      });
+
       if (streamsRef.current[taskId]) {
         const prevLast = streamsRef.current[taskId]?.getLastEventId() || 0;
         if (prevLast > 0) {
@@ -815,7 +836,29 @@ export function useMultiTaskStreams(options?: {
     [stopSlotStream]
   );
 
-  // Restore active tasks on mount & run 1s elapsed timer + 5s fallback polling
+  // Switch the single active SSE stream whenever the user switches workspace tabs
+  useEffect(() => {
+    const activeId = options?.activeTaskId;
+    if (!activeId) return;
+
+    Object.keys(streamsRef.current).forEach((tid) => {
+      if (tid !== activeId && streamsRef.current[tid]) {
+        const prevLast = streamsRef.current[tid]?.getLastEventId() || 0;
+        if (prevLast > 0) {
+          lastEventIdRef.current[tid] = Math.max(lastEventIdRef.current[tid] || 0, prevLast);
+        }
+        streamsRef.current[tid]?.close();
+        streamsRef.current[tid] = null;
+      }
+    });
+
+    const activeState = tasksRef.current[activeId];
+    if (activeState?.status === 'running' && !streamsRef.current[activeId]) {
+      startSlotStream(activeId);
+    }
+  }, [options?.activeTaskId, startSlotStream]);
+
+  // Restore active tasks on mount & run 1s elapsed timer + 3s fallback polling
   useEffect(() => {
     (async () => {
       try {
@@ -839,8 +882,11 @@ export function useMultiTaskStreams(options?: {
 
         list.forEach((t) => {
           if (t.status && t.status !== 'idle') {
-            // Replay checkpoint history once, and only keep stream open if actively running
-            startSlotStream(t.task_id, 0);
+            // Only open a live SSE connection for the currently active running tab
+            // (never open 5+ SSE streams at once, which exhausts Chrome's 6-connection HTTP/1.1 pool)
+            if (t.status === 'running' && (!activeTaskIdRef.current || t.task_id === activeTaskIdRef.current)) {
+              startSlotStream(t.task_id, 0);
+            }
             fetchArtifacts(t.task_id);
             if (
               (t.status === 'running' || t.status === 'pending_approval' || t.status === 'pending_stac_approval') &&
@@ -882,6 +928,7 @@ export function useMultiTaskStreams(options?: {
             const current = next[t.task_id] || DEFAULT_TASK_STATE;
             if (current.status === 'idle' && (!t.status || t.status === 'idle')) return;
             const isNowTerminal = ['done', 'partial', 'failed'].includes(t.status);
+            const isActiveTab = !activeTaskIdRef.current || t.task_id === activeTaskIdRef.current;
             if (isNowTerminal) {
               notifiedResumedRef.current.delete(t.task_id);
               if (streamsRef.current[t.task_id]) {
@@ -891,11 +938,11 @@ export function useMultiTaskStreams(options?: {
               if (current.status !== t.status) {
                 fetchArtifacts(t.task_id);
               }
-            } else if (t.status === 'running' && !streamsRef.current[t.task_id]) {
-              // Resume from last seen event ID so we never re-append already-rendered events
+            } else if (t.status === 'running' && isActiveTab && !streamsRef.current[t.task_id]) {
+              // Resume from last seen event ID for the active tab only
               startSlotStream(t.task_id);
-            } else if (t.status !== 'running' && streamsRef.current[t.task_id]) {
-              // Free HTTP/1.1 connection once poll confirms task is queued or waiting for human approval
+            } else if ((t.status !== 'running' || !isActiveTab) && streamsRef.current[t.task_id]) {
+              // Free HTTP/1.1 connection whenever task is queued, awaiting approval, or in a background tab
               const prevLast = streamsRef.current[t.task_id]?.getLastEventId() || 0;
               if (prevLast > 0) {
                 lastEventIdRef.current[t.task_id] = Math.max(lastEventIdRef.current[t.task_id] || 0, prevLast);

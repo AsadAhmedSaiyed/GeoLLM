@@ -36,6 +36,111 @@ ACTIVE_DOWNLOADS: Dict[str, Dict[str, Any]] = {}
 DOWNLOAD_TASKS: Dict[str, asyncio.Task] = {}
 CANCELLATION_FLAGS: Dict[str, bool] = {}
 
+# Shared in-memory SAS token cache so 100+ concurrent band downloads reuse 1 token
+# instead of hammering /api/sas/v1/sign per band (which triggers rate-limits & HTTP 409).
+_SAS_TOKEN_CACHE: Dict[str, tuple] = {}
+_SAS_TOKEN_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _parse_iso_expiry(expiry_str: Optional[str]) -> float:
+    """Parse Planetary Computer msft:expiry ISO timestamp into epoch seconds."""
+    if not expiry_str:
+        return time.time() + 1800.0
+    try:
+        from datetime import datetime, timezone
+        s = str(expiry_str).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).astimezone(timezone.utc).timestamp()
+    except Exception:
+        return time.time() + 1800.0
+
+
+def _extract_azure_account_container(url: str) -> tuple:
+    """Extract (account, container) from https://<account>.blob.core.windows.net/<container>/..."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if not host.endswith(".blob.core.windows.net"):
+            return None, None
+        account = host.split(".")[0]
+        parts = [p for p in parsed.path.split("/") if p]
+        container = parts[0] if parts else None
+        return (account or None), (container or None)
+    except Exception:
+        return None, None
+
+
+async def sign_planetary_computer_href(
+    raw_href: str,
+    collection: Optional[str] = None,
+    force_refresh: bool = False,
+) -> str:
+    """Sign an Azure Blob URL using cached Planetary Computer container/collection SAS tokens."""
+    if not raw_href or "blob.core.windows.net" not in raw_href:
+        return raw_href
+
+    base_href = raw_href.split("?")[0] if force_refresh else raw_href
+    if not force_refresh and "sig=" in raw_href:
+        return raw_href
+
+    account, container = _extract_azure_account_container(base_href)
+    cache_key = (
+        f"{account}/{container}"
+        if account and container
+        else (collection or "default")
+    )
+
+    now = time.time()
+    cached = _SAS_TOKEN_CACHE.get(cache_key)
+    if not force_refresh and cached and cached[1] - 300.0 > now:
+        token = cached[0]
+        sep = "&" if "?" in base_href else "?"
+        return f"{base_href}{sep}{token}"
+
+    lock = _SAS_TOKEN_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        now = time.time()
+        cached = _SAS_TOKEN_CACHE.get(cache_key)
+        if not force_refresh and cached and cached[1] - 300.0 > now:
+            token = cached[0]
+            sep = "&" if "?" in base_href else "?"
+            return f"{base_href}{sep}{token}"
+
+        endpoints = []
+        if account and container:
+            endpoints.append(f"{SAS_API_URL}/token/{account}/{container}")
+        if collection:
+            endpoints.append(f"{SAS_API_URL}/token/{collection}")
+
+        last_err: Optional[Exception] = None
+        for attempt in range(4):
+            for ep in endpoints:
+                try:
+                    tok_data = await http_get_json(ep, timeout=20.0)
+                    token = tok_data.get("token")
+                    if token:
+                        exp = _parse_iso_expiry(tok_data.get("msft:expiry"))
+                        _SAS_TOKEN_CACHE[cache_key] = (token, exp)
+                        sep = "&" if "?" in base_href else "?"
+                        return f"{base_href}{sep}{token}"
+                except Exception as exc:
+                    last_err = exc
+            if attempt < 3:
+                await asyncio.sleep(0.5 * (2 ** attempt))
+
+        # Final fallback: per-URL /sign endpoint (properly URL-encoded)
+        try:
+            q_href = urllib.parse.quote(base_href, safe="")
+            sign_data = await http_get_json(f"{SAS_API_URL}/sign?href={q_href}", timeout=20.0)
+            if sign_data.get("href"):
+                return sign_data["href"]
+        except Exception as exc:
+            last_err = exc
+
+        logger.warning(f"Planetary Computer SAS signing failed for {cache_key}: {last_err}")
+        return base_href
+
 def register_download_task(stage_id: str, task: asyncio.Task):
     """Register active asyncio.Task for cancellation handling."""
     DOWNLOAD_TASKS[stage_id] = task
@@ -508,12 +613,10 @@ async def search_stac_items(
         elif "rendered_preview" in assets:
             thumb_url = assets["rendered_preview"].get("href")
 
-        # Sign thumbnail if available
+        # Sign thumbnail if available (uses shared cached SAS token)
         if thumb_url and "blob.core.windows.net" in thumb_url:
             try:
-                sign_data = await http_get_json(f"{SAS_API_URL}/sign?href={thumb_url}", timeout=10.0)
-                if sign_data.get("msft:expiry") and sign_data.get("href"):
-                    thumb_url = sign_data.get("href")
+                thumb_url = await sign_planetary_computer_href(thumb_url, collection=collection)
             except Exception:
                 pass
 
@@ -629,12 +732,8 @@ async def stage_stac_asset(
 
     raw_href = assets[asset_key]["href"]
 
-    # 2. Sign URL with Planetary Computer SAS Token
-    try:
-        sign_data = await http_get_json(f"{SAS_API_URL}/sign?href={raw_href}", timeout=30.0)
-        signed_href = sign_data.get("href", raw_href)
-    except Exception:
-        signed_href = raw_href
+    # 2. Sign URL with cached Planetary Computer SAS Token
+    signed_href = await sign_planetary_computer_href(raw_href, collection=collection)
 
     # 3. Download asset to output_dir (sanitize any '/' or '\' in asset_key or custom_filename)
     ext = Path(raw_href.split("?")[0]).suffix.lower() or ".tif"
@@ -1294,11 +1393,7 @@ async def stage_stac_aoi_native(
             progress_callback=progress_callback, cancel_check=cancel_check,
         )
 
-    try:
-        sign_data = await http_get_json(f"{SAS_API_URL}/sign?href={raw_href}", timeout=30.0)
-        signed_href = sign_data.get("href", raw_href)
-    except Exception:
-        signed_href = raw_href
+    signed_href = await sign_planetary_computer_href(raw_href, collection=collection)
 
     if custom_filename:
         filename = custom_filename if custom_filename.endswith(ext) else f"{custom_filename}{ext}"
@@ -1360,17 +1455,38 @@ async def stage_stac_aoi_native(
             "eo_cloud_cover": props.get("eo:cloud_cover"),
         }
         loop = asyncio.get_running_loop()
-        cog_res = await loop.run_in_executor(
-            None,
-            _sync_stage_cog_window_native,
-            signed_href,
-            dest_path,
-            bbox_wgs84,
-            max_native_pixels,
-            metadata_tags,
-            _on_cog_progress,
-            cancel_check,
-        )
+        try:
+            cog_res = await loop.run_in_executor(
+                None,
+                _sync_stage_cog_window_native,
+                signed_href,
+                dest_path,
+                bbox_wgs84,
+                max_native_pixels,
+                metadata_tags,
+                _on_cog_progress,
+                cancel_check,
+            )
+        except Exception as first_exc:
+            msg = str(first_exc)
+            if "409" in msg or "403" in msg or "PublicAccessNotPermitted" in msg:
+                logger.warning(f"Refreshing SAS token after {msg[:120]} for {filename}")
+                signed_href = await sign_planetary_computer_href(
+                    raw_href, collection=collection, force_refresh=True
+                )
+                cog_res = await loop.run_in_executor(
+                    None,
+                    _sync_stage_cog_window_native,
+                    signed_href,
+                    dest_path,
+                    bbox_wgs84,
+                    max_native_pixels,
+                    metadata_tags,
+                    _on_cog_progress,
+                    cancel_check,
+                )
+            else:
+                raise
         if not cog_res.get("ok"):
             ACTIVE_DOWNLOADS[stage_id].update({
                 "status": "failed",

@@ -49,6 +49,7 @@ export const TimeSeriesPanel: React.FC<TimeSeriesPanelProps> = ({
           const framesWithGif: TimelineFrame[] = data.frames.map((fr) => ({
             ...fr,
             gif_url: fr.gif_url || data.gif_url,
+            bbox: data.bbox,
           }));
           setTimeline({ ...data, frames: framesWithGif });
           setCurrentIndex(0);

@@ -71,6 +71,7 @@ export interface SingleWorkerSlotProps {
   onPreviewFile?: (artifact: string | ArtifactItem) => void;
   onSwitchToGlobe?: (artifact?: string | ArtifactItem) => void;
   onSeeOutputs?: () => void;
+  onAnimateOnGlobe?: () => void;
   onOpenTerrain3D?: (info: {
     taskId: string;
     payloadUrl: string;
@@ -85,6 +86,8 @@ export interface SingleWorkerSlotProps {
       file?: string;
       png_url?: string;
       gif_url?: string;
+      raster_path?: string;
+      bbox?: [number, number, number, number];
       label?: string;
       date?: string | null;
     } | null) => void;
@@ -105,16 +108,22 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
   onPreviewFile: _onPreviewFile,
   onSwitchToGlobe: _onSwitchToGlobe,
   onSeeOutputs,
+  onAnimateOnGlobe,
   onOpenTerrain3D,
   onNotify,
   renderTimeSeriesPanel,
 }) => {
   const [revisionFeedback, setRevisionFeedback] = useState('');
-  const [showLogs, setShowLogs] = useState(true);
+  const [showLogs, setShowLogs] = useState(false);
+  useEffect(() => {
+    setShowLogs(false);
+  }, [taskId]);
   const [timelineFrame, setTimelineFrame] = useState<{
     file?: string;
     png_url?: string;
     gif_url?: string;
+    raster_path?: string;
+    bbox?: [number, number, number, number];
     label?: string;
     date?: string | null;
   } | null>(null);
@@ -780,6 +789,21 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
       {/* 6. Time Series Animation & Synchronized Frame Viewer */}
       {hasTimeline && (
         <div className="bg-card rounded-lg p-3 border border-border">
+          {onAnimateOnGlobe && (
+            <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-border/70">
+              <span className="text-[11px] font-semibold text-foreground">
+                Time-Series Frames
+              </span>
+              <button
+                type="button"
+                onClick={onAnimateOnGlobe}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-primary/15 hover:bg-primary/25 border border-primary/40 text-[10.5px] font-semibold text-teal-400 transition-colors"
+              >
+                <Map className="h-3 w-3 shrink-0" />
+                <span>Animate on 3D Globe</span>
+              </button>
+            </div>
+          )}
           {(timelineFrame || gifArt) &&
             (() => {
               const frameFname =
@@ -951,7 +975,7 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
       {/* 8. Live Execution & Reasoning Activity Feed */}
       {relevantActivities.length > 0 && (
         <div className="bg-muted border border-border rounded-lg p-3.5">
-          <div className="flex items-center justify-between mb-2">
+          <div className={`flex items-center justify-between ${showLogs ? 'mb-2' : ''}`}>
             <span className="flex items-center gap-1.5 font-semibold text-xs text-foreground">
               <Microscope className="h-4 w-4 text-sky-400 shrink-0" />
               <span>Execution Log & Reasoning ({relevantActivities.length} events)</span>

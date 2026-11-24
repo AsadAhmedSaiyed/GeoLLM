@@ -10,6 +10,8 @@ import {
   Terrain3DPayload,
   SupervisorChatMessage,
   SupervisorChatResponse,
+  FileHudResponse,
+  ExplainPixelResponse,
 } from '@/types/geospatial';
 import {
   StacCollection,
@@ -283,14 +285,93 @@ export const api = {
 
   getRasterPngUrl(
     rasterPath: string,
-    options?: { cmap?: string; vmin?: number; vmax?: number; band?: number }
+    options?: {
+      cmap?: string;
+      vmin?: number;
+      vmax?: number;
+      band?: number;
+      hideClasses?: number[];
+      maskBelow?: number | null;
+      maskAbove?: number | null;
+      highlightNodata?: boolean;
+    }
   ): string {
     const params = new URLSearchParams({ path: rasterPath });
     if (options?.cmap) params.set('cmap', options.cmap);
     if (options?.vmin !== undefined && options.vmin !== null) params.set('vmin', String(options.vmin));
     if (options?.vmax !== undefined && options.vmax !== null) params.set('vmax', String(options.vmax));
     if (options?.band) params.set('band', String(options.band));
+    if (options?.hideClasses && options.hideClasses.length > 0) {
+      params.set('hide_classes', options.hideClasses.join(','));
+    }
+    if (options?.maskBelow !== undefined && options.maskBelow !== null) {
+      params.set('mask_below', String(options.maskBelow));
+    }
+    if (options?.maskAbove !== undefined && options.maskAbove !== null) {
+      params.set('mask_above', String(options.maskAbove));
+    }
+    if (options?.highlightNodata) {
+      params.set('highlight_nodata', 'true');
+    }
     return `/api/raster/png?${params.toString()}`;
+  },
+
+  /** Unified raster overlay URL for 3D Globe time-series animation (never inherits unrelated file's cmap). */
+  getTimelineRasterUrl(rasterPath: string): string {
+    const lower = rasterPath.toLowerCase();
+    // 3-band True-Color RGB GeoTIFFs: omit cmap so backend renders true native RGB colors
+    if (lower.includes('rgb') || lower.includes('truecolor') || lower.includes('true_color') || lower.includes('natural_color')) {
+      return this.getRasterPngUrl(rasterPath);
+    }
+    if (lower.includes('water_mask') || lower.includes('flood_mask') || lower.includes('_mask_')) {
+      return this.getRasterPngUrl(rasterPath, {
+        cmap: 'blues',
+        vmin: 0,
+        vmax: 1.65,
+        hideClasses: [0],
+      });
+    }
+    if (lower.includes('veg') || lower.includes('ndvi') || lower.includes('crop') || lower.includes('canopy')) {
+      return this.getRasterPngUrl(rasterPath, {
+        cmap: 'Greens',
+        hideClasses: [0],
+      });
+    }
+    if (lower.includes('surface_class') || lower.includes('urban') || lower.includes('built') || lower.includes('construction')) {
+      return this.getRasterPngUrl(rasterPath, {
+        cmap: 'inferno',
+        hideClasses: [0],
+      });
+    }
+    // Default: omit cmap so 3-band RGB GeoTIFFs render true color and single-band rasters use their native default
+    return this.getRasterPngUrl(rasterPath);
+  },
+
+  /** Esri World Imagery static satellite basemap matching the 3D Globe tiles for a WGS84 bbox. */
+  getSatelliteBasemapUrl(bbox?: number[] | null): string | null {
+    if (!bbox || bbox.length < 4) return null;
+    const [w, s, e, n] = bbox;
+    return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export?bbox=${w},${s},${e},${n}&bboxSR=4326&imageSR=4326&size=720,720&format=jpg&f=image`;
+  },
+
+  async getTaskFileHud(taskId: string, rasterPath: string, band: number = 1): Promise<FileHudResponse> {
+    return request<FileHudResponse>(
+      `/api/tasks/${encodeURIComponent(taskId)}/file_hud?path=${encodeURIComponent(rasterPath)}&band=${band}`
+    );
+  },
+
+  async explainTaskPixel(
+    taskId: string,
+    payload: { path: string; lon: number; lat: number; band?: number }
+  ): Promise<ExplainPixelResponse> {
+    return request<ExplainPixelResponse>(
+      `/api/tasks/${encodeURIComponent(taskId)}/explain_pixel`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    );
   },
 
   async getTimeline(taskId: string): Promise<TimelinePayload> {
@@ -374,11 +455,18 @@ export const api = {
     timestamp?: number;
     error?: string;
   }> {
-    return request(`/api/workspace/${encodeURIComponent(taskId)}/message`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 45000);
+    try {
+      return await request(`/api/workspace/${encodeURIComponent(taskId)}/message`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } finally {
+      window.clearTimeout(timer);
+    }
   },
 
   async getWorkspaceConversation(taskId: string): Promise<{

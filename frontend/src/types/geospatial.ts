@@ -33,6 +33,8 @@ export interface TimelineFrame {
   label?: string;
   png_url?: string;
   gif_url?: string;
+  raster_path?: string;
+  bbox?: [number, number, number, number];
   [key: string]: unknown;
 }
 
@@ -44,7 +46,84 @@ export interface TimelinePayload {
   metric_name?: string;
   title?: string;
   unit?: string;
+  bbox?: [number, number, number, number];
+  coordinates?: [
+    [number, number],
+    [number, number],
+    [number, number],
+    [number, number]
+  ];
   [key: string]: unknown;
+}
+
+export interface FileHudOpenUICard {
+  id: string;
+  title: string;
+  openui: string;
+}
+
+export interface FileHudVectorOption {
+  id: string;
+  name: string;
+  label: string;
+  url: string;
+}
+
+export interface FileHudControlsSpec {
+  is_classified: boolean;
+  classes: Array<RasterClassItem & { pct?: number }>;
+  continuous_range?: {
+    min: number;
+    max: number;
+    p02: number;
+    p98: number;
+    units?: string;
+  } | null;
+  band_count: number;
+  active_band: number;
+  band_descriptions: string[];
+  wavelengths_nm: number[];
+  is_hyperspectral: boolean;
+  vectors: FileHudVectorOption[];
+  nodata_pct: number;
+}
+
+export interface FileHudResponse {
+  ok: boolean;
+  task_id: string;
+  file_name: string;
+  path: string;
+  openui_cards: FileHudOpenUICard[];
+  xai: {
+    formula: string;
+    threshold: string;
+    crs: string;
+    resolution_m: number;
+    confidence: string;
+    vision_verdict: string;
+    limitation: string;
+    nodata_pct: number;
+  };
+  controls: FileHudControlsSpec;
+  error?: string;
+}
+
+export interface ExplainPixelResponse {
+  ok: boolean;
+  inside: boolean;
+  lon?: number;
+  lat?: number;
+  file_name?: string;
+  is_nodata?: boolean;
+  value?: number | null;
+  units?: string;
+  class_label?: string | null;
+  neighborhood_mean?: number | null;
+  relative_position_pct?: number | null;
+  formula?: string;
+  threshold?: string;
+  caveat?: string;
+  error?: string;
 }
 
 export interface Building3DItem {

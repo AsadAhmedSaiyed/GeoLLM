@@ -8,9 +8,19 @@ if (typeof maplibregl.setWorkerUrl === 'function') {
 }
 import { TaskState } from '@/types/task';
 import { ArtifactItem } from '@/types/sse';
-import { RasterPixelResponse } from '@/types/geospatial';
+import {
+  RasterPixelResponse,
+  FileHudResponse,
+  FileHudVectorOption,
+  ExplainPixelResponse,
+  TimelinePayload,
+  TimelineFrame,
+} from '@/types/geospatial';
 import { api } from '@/services/api';
 import { RasterLegendWidget } from '@/components/RasterLegendWidget';
+import { GlobeHudDock } from '@/components/GlobeHudDock';
+import { GlobeTimelineBar } from '@/components/GlobeTimelineBar';
+import { GlobeControlPanel } from '@/components/GlobeControlPanel';
 import {
   SquareDashedMousePointer,
   Satellite,
@@ -28,12 +38,15 @@ import {
   Loader2,
   AlertTriangle,
   Eye,
+  ShieldCheck,
 } from 'lucide-react';
 
 export interface GlobeViewProps {
   tasks: Record<string, TaskState>;
   activeTaskId?: string;
   activeWorkspaceName?: string;
+  isConsoleOpen?: boolean;
+  onAskAboutFile?: (prompt: string) => void;
   onOpenStacSearchWithAoi?: (bbox: number[]) => void;
   onSendAoiToTask?: (bbox: number[], taskId: string) => void;
   pendingOverlay?: string | ArtifactItem | null;
@@ -108,6 +121,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   tasks = {},
   activeTaskId = 'task_1',
   activeWorkspaceName = '',
+  isConsoleOpen = false,
+  onAskAboutFile,
   onOpenStacSearchWithAoi,
   onSendAoiToTask,
   pendingOverlay,
@@ -130,9 +145,27 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   const [overlayLoadingId, setOverlayLoadingId] = useState<string | null>(null);
   const [overlayError, setOverlayError] = useState<string | null>(null);
   const [rasterCmap, setRasterCmap] = useState<string>('viridis');
+  const [customPaletteActive, setCustomPaletteActive] = useState<boolean>(false);
   const [rasterStretch, setRasterStretch] = useState<{ vmin?: number; vmax?: number }>({});
   const [isInspectMode, setIsInspectMode] = useState<boolean>(false);
   const [inspectedPixel, setInspectedPixel] = useState<RasterPixelResponse | null>(null);
+
+  // Mission Control HUD state (dynamic per clicked GeoTIFF & workspace)
+  const [hudData, setHudData] = useState<FileHudResponse | null>(null);
+  const [hudLoading, setHudLoading] = useState<boolean>(false);
+  const [timelineData, setTimelineData] = useState<TimelinePayload | null>(null);
+  const [hiddenClasses, setHiddenClasses] = useState<number[]>([]);
+  const [maskBelow, setMaskBelow] = useState<number | null>(null);
+  const [maskAbove, setMaskAbove] = useState<number | null>(null);
+  const [activeBand, setActiveBand] = useState<number>(1);
+  const [highlightNodata, setHighlightNodata] = useState<boolean>(false);
+  const [activeVectorIds, setActiveVectorIds] = useState<string[]>([]);
+  const activeVectorIdsRef = useRef<string[]>([]);
+  activeVectorIdsRef.current = activeVectorIds;
+  const [explainMode, setExplainMode] = useState<boolean>(false);
+  const [explainLoading, setExplainLoading] = useState<boolean>(false);
+  const [explainedPixel, setExplainedPixel] = useState<ExplainPixelResponse | null>(null);
+  const [stopPlaybackNonce, setStopPlaybackNonce] = useState<number>(0);
 
   const clearAoi = () => {
     setSelectedBbox(null);
@@ -384,22 +417,44 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     [currentTaskState?.artifacts, currentTaskState?.timelineFrames]
   );
 
-  // Reset mounted overlays & invalidate in-flight raster requests when switching workspaces
+  // Reset mounted overlays, vectors, timeline layer & HUD state when switching workspaces
   useEffect(() => {
     requestSeqRef.current += 1;
     setOverlayLoadingId(null);
     setOverlayError(null);
+    setHudData(null);
+    setHudLoading(false);
+    setTimelineData(null);
+    setHiddenClasses([]);
+    setMaskBelow(null);
+    setMaskAbove(null);
+    setActiveBand(1);
+    setHighlightNodata(false);
+    setExplainMode(false);
+    setExplainedPixel(null);
 
     const map = mapInstanceRef.current;
-    if (map && activeLayersRef.current.length > 0) {
+    if (map) {
       activeLayersRef.current.forEach((old) => {
         if (map.getLayer(old.id)) map.removeLayer(old.id);
         const oldSrc = `src-${old.id}`;
         if (map.getSource(oldSrc)) map.removeSource(oldSrc);
       });
+      if (map.getLayer('timeline-aoi-border')) map.removeLayer('timeline-aoi-border');
+      if (map.getSource('src-timeline-aoi-border')) map.removeSource('src-timeline-aoi-border');
+      if (map.getLayer('timeline-anim-layer')) map.removeLayer('timeline-anim-layer');
+      if (map.getSource('src-timeline-anim-layer')) map.removeSource('src-timeline-anim-layer');
+      activeVectorIdsRef.current.forEach((vid) => {
+        if (map.getLayer(`vec-fill-${vid}`)) map.removeLayer(`vec-fill-${vid}`);
+        if (map.getLayer(`vec-line-${vid}`)) map.removeLayer(`vec-line-${vid}`);
+        if (map.getLayer(`vec-pt-${vid}`)) map.removeLayer(`vec-pt-${vid}`);
+        if (map.getSource(`src-vec-${vid}`)) map.removeSource(`src-vec-${vid}`);
+      });
     }
     activeLayersRef.current = [];
+    activeVectorIdsRef.current = [];
     setActiveLayers([]);
+    setActiveVectorIds([]);
   }, [activeTaskId]);
 
   // "See Outputs" trigger from chat panel: expand Analysis Overlays & zoom globe to workspace location
@@ -487,6 +542,13 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         if (map.getLayer(layerId)) map.removeLayer(layerId);
         if (map.getSource(sourceId)) map.removeSource(sourceId);
 
+        // Remove any active time-series animation layer & AOI border so the clicked GeoTIFF never overlaps with animation
+        if (map.getLayer('timeline-aoi-border')) map.removeLayer('timeline-aoi-border');
+        if (map.getSource('src-timeline-aoi-border')) map.removeSource('src-timeline-aoi-border');
+        if (map.getLayer('timeline-anim-layer')) map.removeLayer('timeline-anim-layer');
+        if (map.getSource('src-timeline-anim-layer')) map.removeSource('src-timeline-anim-layer');
+        setStopPlaybackNonce((n) => n + 1);
+
         const pngUrl = data.png_url || api.getRasterPngUrl(fullPath);
         map.addSource(sourceId, {
           type: 'image',
@@ -544,8 +606,76 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     [activeTaskId]
   );
 
+  const primaryLayerPath = activeLayers[0]?.fullPath || null;
+
+  // Reset file-specific filter controls whenever a new GeoTIFF is selected
+  useEffect(() => {
+    setHiddenClasses([]);
+    setMaskBelow(null);
+    setMaskAbove(null);
+    setActiveBand(1);
+    setHighlightNodata(false);
+    setExplainedPixel(null);
+    setCustomPaletteActive(false);
+  }, [primaryLayerPath]);
+
+  // Fetch dynamic Generative UI (OpenUI) + Scientific Control spec for the clicked GeoTIFF
+  useEffect(() => {
+    if (!primaryLayerPath) {
+      setHudData(null);
+      setHudLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setHudLoading(true);
+    api
+      .getTaskFileHud(activeTaskId, primaryLayerPath, activeBand)
+      .then((res) => {
+        if (!cancelled) setHudData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) console.warn('Could not load file HUD:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setHudLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTaskId, primaryLayerPath, activeBand]);
+
+  // Fetch workspace timeline.json for on-globe playback (quietly ignored if workspace has no time series)
+  const artifactCount = currentTaskState?.artifacts?.length || 0;
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getTimeline(activeTaskId)
+      .then((res) => {
+        if (!cancelled && res && Array.isArray(res.frames) && res.frames.length > 1) {
+          setTimelineData(res);
+        } else if (!cancelled) {
+          setTimelineData(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTimelineData(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTaskId, artifactCount]);
+
   const updateActiveRasterImage = useCallback(
-    (cmapVal?: string, vminVal?: number, vmaxVal?: number) => {
+    (overrides?: {
+      cmap?: string;
+      vmin?: number;
+      vmax?: number;
+      band?: number;
+      hideClasses?: number[];
+      maskBelow?: number | null;
+      maskAbove?: number | null;
+      highlightNodata?: boolean;
+    }) => {
       const map = mapInstanceRef.current;
       if (!map || activeLayersRef.current.length === 0) return;
       const active = activeLayersRef.current[0];
@@ -554,26 +684,285 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
       const sourceId = `src-${active.id}`;
       const source = map.getSource(sourceId) as maplibregl.ImageSource | undefined;
       if (source && typeof source.updateImage === 'function') {
+        const nextHidden =
+          overrides?.hideClasses !== undefined ? overrides.hideClasses : hiddenClasses;
+        const nextBelow =
+          overrides?.maskBelow !== undefined ? overrides.maskBelow : maskBelow;
+        const nextAbove =
+          overrides?.maskAbove !== undefined ? overrides.maskAbove : maskAbove;
+        const nextHighlight =
+          overrides?.highlightNodata !== undefined
+            ? overrides.highlightNodata
+            : highlightNodata;
+
         const newUrl = api.getRasterPngUrl(active.fullPath, {
-          cmap: cmapVal ?? rasterCmap,
-          vmin: vminVal ?? rasterStretch.vmin,
-          vmax: vmaxVal ?? rasterStretch.vmax,
+          cmap: overrides?.cmap ?? rasterCmap,
+          vmin: overrides?.vmin !== undefined ? overrides.vmin : rasterStretch.vmin,
+          vmax: overrides?.vmax !== undefined ? overrides.vmax : rasterStretch.vmax,
+          band: overrides?.band ?? activeBand,
+          hideClasses: nextHidden.length > 0 ? nextHidden : undefined,
+          maskBelow: nextBelow,
+          maskAbove: nextAbove,
+          highlightNodata: nextHighlight,
         });
         source.updateImage({ url: newUrl });
       }
     },
-    [rasterCmap, rasterStretch]
+    [rasterCmap, rasterStretch, activeBand, hiddenClasses, maskBelow, maskAbove, highlightNodata]
   );
 
   const handleColormapChange = (cmap: string) => {
     setRasterCmap(cmap);
-    updateActiveRasterImage(cmap, rasterStretch.vmin, rasterStretch.vmax);
+    setCustomPaletteActive(true);
+    updateActiveRasterImage({ cmap });
   };
 
   const handleStretchChange = (vmin: number, vmax: number) => {
     setRasterStretch({ vmin, vmax });
-    updateActiveRasterImage(rasterCmap, vmin, vmax);
+    updateActiveRasterImage({ vmin, vmax });
   };
+
+  const handleToggleClass = (classValue: number) => {
+    const next = hiddenClasses.includes(classValue)
+      ? hiddenClasses.filter((v) => v !== classValue)
+      : [...hiddenClasses, classValue];
+    setHiddenClasses(next);
+    updateActiveRasterImage({ hideClasses: next });
+  };
+
+  const handleMaskRangeChange = (below: number | null, above: number | null) => {
+    setMaskBelow(below);
+    setMaskAbove(above);
+    updateActiveRasterImage({ maskBelow: below, maskAbove: above });
+  };
+
+  const handleBandChange = (band: number) => {
+    setActiveBand(band);
+    updateActiveRasterImage({ band });
+  };
+
+  const handleToggleHighlightNodata = () => {
+    const next = !highlightNodata;
+    setHighlightNodata(next);
+    updateActiveRasterImage({ highlightNodata: next });
+  };
+
+  const handleToggleVector = useCallback(async (vec: FileHudVectorOption) => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+
+    const srcId = `src-vec-${vec.id}`;
+    const fillId = `vec-fill-${vec.id}`;
+    const lineId = `vec-line-${vec.id}`;
+    const ptId = `vec-pt-${vec.id}`;
+
+    if (activeVectorIdsRef.current.includes(vec.id)) {
+      if (map.getLayer(ptId)) map.removeLayer(ptId);
+      if (map.getLayer(lineId)) map.removeLayer(lineId);
+      if (map.getLayer(fillId)) map.removeLayer(fillId);
+      if (map.getSource(srcId)) map.removeSource(srcId);
+      setActiveVectorIds((prev) => prev.filter((id) => id !== vec.id));
+      return;
+    }
+
+    try {
+      const res = await fetch(vec.url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const geojson = await res.json();
+
+      if (map.getLayer(ptId)) map.removeLayer(ptId);
+      if (map.getLayer(lineId)) map.removeLayer(lineId);
+      if (map.getLayer(fillId)) map.removeLayer(fillId);
+      if (map.getSource(srcId)) map.removeSource(srcId);
+
+      map.addSource(srcId, { type: 'geojson', data: geojson });
+      map.addLayer({
+        id: fillId,
+        type: 'fill',
+        source: srcId,
+        filter: ['==', ['geometry-type'], 'Polygon'],
+        paint: { 'fill-color': '#38BDF8', 'fill-opacity': 0.22 },
+      });
+      map.addLayer({
+        id: lineId,
+        type: 'line',
+        source: srcId,
+        paint: { 'line-color': '#38BDF8', 'line-width': 1.6, 'line-opacity': 0.9 },
+      });
+      map.addLayer({
+        id: ptId,
+        type: 'circle',
+        source: srcId,
+        filter: ['==', ['geometry-type'], 'Point'],
+        paint: {
+          'circle-radius': 4,
+          'circle-color': '#F59E0B',
+          'circle-stroke-color': '#0F172A',
+          'circle-stroke-width': 1,
+        },
+      });
+      setActiveVectorIds((prev) => (prev.includes(vec.id) ? prev : [...prev, vec.id]));
+    } catch (err) {
+      console.warn('Could not mount GeoJSON vector overlay:', vec.name, err);
+    }
+  }, []);
+
+  const handleResetControls = () => {
+    setHiddenClasses([]);
+    setMaskBelow(null);
+    setMaskAbove(null);
+    setHighlightNodata(false);
+    updateActiveRasterImage({
+      hideClasses: [],
+      maskBelow: null,
+      maskAbove: null,
+      highlightNodata: false,
+    });
+    const map = mapInstanceRef.current;
+    if (map && activeVectorIdsRef.current.length > 0) {
+      activeVectorIdsRef.current.forEach((vid) => {
+        if (map.getLayer(`vec-pt-${vid}`)) map.removeLayer(`vec-pt-${vid}`);
+        if (map.getLayer(`vec-line-${vid}`)) map.removeLayer(`vec-line-${vid}`);
+        if (map.getLayer(`vec-fill-${vid}`)) map.removeLayer(`vec-fill-${vid}`);
+        if (map.getSource(`src-vec-${vid}`)) map.removeSource(`src-vec-${vid}`);
+      });
+      setActiveVectorIds([]);
+    }
+  };
+
+  // On-globe Time-Series Frame Animation
+  const handleTimelineFrameChange = useCallback(
+    (frame: TimelineFrame) => {
+      const map = mapInstanceRef.current;
+      if (!map) return;
+
+      const coords =
+        timelineData?.coordinates ||
+        (activeLayersRef.current[0]?.bbox
+          ? ([
+              [activeLayersRef.current[0].bbox[0], activeLayersRef.current[0].bbox[3]],
+              [activeLayersRef.current[0].bbox[2], activeLayersRef.current[0].bbox[3]],
+              [activeLayersRef.current[0].bbox[2], activeLayersRef.current[0].bbox[1]],
+              [activeLayersRef.current[0].bbox[0], activeLayersRef.current[0].bbox[1]],
+            ] as [[number, number], [number, number], [number, number], [number, number]])
+          : null);
+      if (!coords) return;
+
+      // Only drape georeferenced GeoTIFF frames on the 3D Globe (independent of selected file's cmap)
+      if (!frame.raster_path) return;
+      const frameUrl = api.getTimelineRasterUrl(frame.raster_path);
+
+      const layerId = 'timeline-anim-layer';
+      const sourceId = 'src-timeline-anim-layer';
+
+      // Hide static GeoTIFF overlay(s) while time-series animation is active to prevent visual overlap
+      activeLayersRef.current.forEach((l) => {
+        if (map.getLayer(l.id)) {
+          map.setLayoutProperty(l.id, 'visibility', 'none');
+        }
+      });
+
+      const existingSrc = map.getSource(sourceId) as maplibregl.ImageSource | undefined;
+
+      if (existingSrc && typeof existingSrc.updateImage === 'function') {
+        existingSrc.updateImage({ url: frameUrl, coordinates: coords });
+      } else {
+        if (map.getLayer(layerId)) map.removeLayer(layerId);
+        if (map.getSource(sourceId)) map.removeSource(sourceId);
+        map.addSource(sourceId, {
+          type: 'image',
+          url: frameUrl,
+          coordinates: coords,
+        });
+        map.addLayer({
+          id: layerId,
+          type: 'raster',
+          source: sourceId,
+          paint: {
+            'raster-opacity': layerOpacityRef.current,
+            'raster-fade-duration': 0,
+          },
+        });
+        if (timelineData?.bbox && activeLayersRef.current.length === 0) {
+          map.fitBounds(
+            [
+              [timelineData.bbox[0], timelineData.bbox[1]],
+              [timelineData.bbox[2], timelineData.bbox[3]],
+            ],
+            { padding: 80, duration: 900 }
+          );
+        }
+      }
+
+      // Draw a crisp AOI outline border around the animated time-series footprint
+      const borderSrcId = 'src-timeline-aoi-border';
+      const borderLayerId = 'timeline-aoi-border';
+      const borderGeoJson = {
+        type: 'FeatureCollection' as const,
+        features: [
+          {
+            type: 'Feature' as const,
+            properties: {},
+            geometry: {
+              type: 'Polygon' as const,
+              coordinates: [[coords[0], coords[1], coords[2], coords[3], coords[0]]],
+            },
+          },
+        ],
+      };
+      const existingBorderSrc = map.getSource(borderSrcId) as maplibregl.GeoJSONSource | undefined;
+      if (existingBorderSrc) {
+        existingBorderSrc.setData(borderGeoJson);
+      } else {
+        if (map.getLayer(borderLayerId)) map.removeLayer(borderLayerId);
+        map.addSource(borderSrcId, { type: 'geojson', data: borderGeoJson });
+        map.addLayer({
+          id: borderLayerId,
+          type: 'line',
+          source: borderSrcId,
+          paint: {
+            'line-color': '#38BDF8',
+            'line-width': 2.2,
+            'line-opacity': 0.95,
+          },
+        });
+      }
+    },
+    [timelineData]
+  );
+
+  // Explainable AI: Click-to-Explain Pixel on the 3D Globe
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map || !explainMode) return;
+
+    map.getCanvas().style.cursor = 'help';
+    const onClickExplain = (e: maplibregl.MapMouseEvent) => {
+      if (aoiMode || activeLayersRef.current.length === 0) return;
+      const active = activeLayersRef.current[0];
+      if (!active?.fullPath) return;
+
+      setExplainLoading(true);
+      api
+        .explainTaskPixel(activeTaskId, {
+          path: active.fullPath,
+          lon: e.lngLat.lng,
+          lat: e.lngLat.lat,
+          band: activeBand,
+        })
+        .then((res) => setExplainedPixel(res))
+        .catch((err) => console.warn('Explain pixel failed:', err))
+        .finally(() => setExplainLoading(false));
+    };
+
+    map.on('click', onClickExplain);
+    return () => {
+      map.off('click', onClickExplain);
+      if (map.getCanvas() && !isInspectMode && !aoiMode) {
+        map.getCanvas().style.cursor = '';
+      }
+    };
+  }, [explainMode, activeTaskId, activeBand, aoiMode, isInspectMode]);
 
   // Live Pixel Inspection on Hover / Click
   useEffect(() => {
@@ -658,6 +1047,21 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
       if (timerId) clearTimeout(timerId);
     };
   }, [pendingOverlay, loadGeoTiffOverlay, onPendingOverlayConsumed]);
+
+  // Remove / deselect a mounted GeoTIFF overlay from the 3D Globe
+  const removeGeoTiffOverlay = useCallback((layerId: string) => {
+    const map = mapInstanceRef.current;
+    if (map) {
+      if (map.getLayer(layerId)) map.removeLayer(layerId);
+      const srcId = `src-${layerId}`;
+      if (map.getSource(srcId)) map.removeSource(srcId);
+    }
+    setActiveLayers((prev) => {
+      const next = prev.filter((l) => l.id !== layerId);
+      activeLayersRef.current = next;
+      return next;
+    });
+  }, []);
 
   const zoomToExtent = (bbox?: [number, number, number, number]) => {
     const map = mapInstanceRef.current;
@@ -790,9 +1194,108 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         </button>
       </div>
 
+      {/* Left Floating Generative UI (OpenUI) File Insights Dock */}
+      <GlobeHudDock
+        hudData={hudData}
+        loading={hudLoading}
+        visible={!isConsoleOpen && Boolean(primaryLayerPath)}
+        onAskAboutFile={onAskAboutFile}
+      />
+
+      {/* Bottom-Center Floating Time-Series / Wavelength Scrubber Bar */}
+      <GlobeTimelineBar
+        timeline={timelineData}
+        stopPlaybackNonce={stopPlaybackNonce}
+        activeBand={activeBand}
+        bandCount={hudData?.controls?.band_count || 1}
+        wavelengthsNm={hudData?.controls?.wavelengths_nm}
+        bandDescriptions={hudData?.controls?.band_descriptions}
+        isHyperspectral={hudData?.controls?.is_hyperspectral}
+        onTimelineFrameChange={handleTimelineFrameChange}
+        onBandChange={handleBandChange}
+      />
+
+      {/* Explainable AI Pixel Explanation Floating Card */}
+      {(explainLoading || explainedPixel) && (
+        <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-[19] w-[340px] max-w-[90vw] bg-card border border-sky-400/50 rounded-lg p-3 shadow-2xl pointer-events-auto text-[11px]">
+          <div className="flex items-center justify-between gap-2 mb-1.5 pb-1 border-b border-border">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-sky-400">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>Explainable AI — Pixel Probe</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setExplainedPixel(null)}
+              className="text-muted-foreground hover:text-foreground"
+              title="Close explanation"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {explainLoading ? (
+            <div className="flex items-center gap-2 py-2 text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 text-teal-400 animate-spin" />
+              <span>Inspecting pixel & methodology…</span>
+            </div>
+          ) : explainedPixel?.ok && explainedPixel.inside ? (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                <span>
+                  {explainedPixel.lat != null ? explainedPixel.lat.toFixed(4) : '—'}°,{' '}
+                  {explainedPixel.lon != null ? explainedPixel.lon.toFixed(4) : '—'}°
+                </span>
+                {explainedPixel.is_nodata ? (
+                  <span className="text-rose-400 font-semibold">NoData / Masked</span>
+                ) : explainedPixel.value != null ? (
+                  <span className="text-teal-400 font-semibold">
+                    {explainedPixel.class_label
+                      ? `${explainedPixel.class_label} (${explainedPixel.value})`
+                      : `${explainedPixel.value.toFixed(3)}${explainedPixel.units ? ` ${explainedPixel.units}` : ''}`}
+                  </span>
+                ) : null}
+              </div>
+              <p className="text-foreground leading-snug">
+                {explainedPixel.is_nodata
+                  ? `This pixel is masked or outside valid sensor coverage in ${explainedPixel.file_name || 'this raster'}.`
+                  : explainedPixel.class_label
+                    ? `Classified as "${explainedPixel.class_label}" (code ${explainedPixel.value}) in ${explainedPixel.file_name || 'this raster'}${explainedPixel.threshold ? ` using ${explainedPixel.threshold}` : ''}.`
+                    : `Measured ${explainedPixel.value != null ? explainedPixel.value.toFixed(3) : 'N/A'}${explainedPixel.units ? ` ${explainedPixel.units}` : ''} in ${explainedPixel.file_name || 'this raster'}${explainedPixel.relative_position_pct != null ? ` (${explainedPixel.relative_position_pct.toFixed(0)}th percentile across the scene)` : ''}.`}
+              </p>
+              {explainedPixel.formula && (
+                <div className="font-mono text-[10px] bg-muted/70 border border-border rounded px-2 py-1 text-sky-300">
+                  Formula: {explainedPixel.formula}
+                </div>
+              )}
+              {explainedPixel.neighborhood_mean != null && (
+                <div className="flex justify-between font-mono text-[10px] text-muted-foreground">
+                  <span>3×3 Neighborhood Mean</span>
+                  <span className="text-foreground">
+                    {explainedPixel.neighborhood_mean.toFixed(3)}
+                    {explainedPixel.relative_position_pct != null
+                      ? ` (p${Math.round(explainedPixel.relative_position_pct)})`
+                      : ''}
+                  </span>
+                </div>
+              )}
+              {explainedPixel.caveat && (
+                <div className="text-[10px] text-muted-foreground italic border-t border-border/60 pt-1">
+                  Note: {explainedPixel.caveat}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="text-muted-foreground py-1">
+              {explainedPixel?.error ||
+                'Clicked point is outside the active GeoTIFF footprint.'}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Right-Hand Floating Stack below Top Toolbar */}
-      {(showInspector || activeLayers.length > 0) && (
-        <div className="absolute top-[58px] right-4 z-[18] flex flex-col items-end gap-2.5 max-h-[calc(100%-190px)] pointer-events-none">
+      {(showInspector || activeLayers.length > 0 || workspaceOutputs.length > 0 || overlayError) && (
+        <div className="absolute top-[64px] right-5 z-[18] flex flex-col items-end gap-4 max-h-[calc(100%-84px)] overflow-y-auto no-scrollbar pointer-events-none pb-4">
           {/* Floating Metadata Inspector Card */}
           {showInspector && (
             <div className="w-[280px] bg-card border border-border rounded-lg p-3.5 text-[11.5px] text-muted-foreground shadow-2xl pointer-events-auto shrink-0">
@@ -902,7 +1405,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
 
           {/* Workspace Outputs & Analysis Overlays */}
           {(workspaceOutputs.length > 0 || activeLayers.length > 0 || overlayError) && (
-            <div className="w-[300px] bg-card border border-border rounded-lg p-2.5 shadow-2xl pointer-events-auto flex flex-col min-h-0">
+            <div className="w-[300px] bg-card border border-border rounded-lg p-3.5 shadow-2xl pointer-events-auto flex flex-col shrink-0">
               <div
                 onClick={() => setOverlaysCollapsed((prev) => !prev)}
                 className={`flex justify-between items-center cursor-pointer select-none ${
@@ -970,20 +1473,27 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                           const val = parseFloat(e.target.value);
                           setLayerOpacity(val);
                           const map = mapInstanceRef.current;
-                          if (map) {
-                            activeLayers.forEach((l) => {
-                              if (map.getLayer(l.id)) {
-                                map.setPaintProperty(l.id, 'raster-opacity', val);
+                            if (map) {
+                              activeLayers.forEach((l) => {
+                                if (map.getLayer(l.id)) {
+                                  map.setPaintProperty(l.id, 'raster-opacity', val);
+                                }
+                              });
+                              if (map.getLayer('timeline-anim-layer')) {
+                                map.setPaintProperty(
+                                  'timeline-anim-layer',
+                                  'raster-opacity',
+                                  val
+                                );
                               }
-                            });
-                          }
+                            }
                         }}
                         className="w-full accent-teal-500 cursor-pointer"
                       />
                     </div>
                   )}
 
-                  <div className="flex flex-col gap-1 max-h-[420px] overflow-y-auto">
+                  <div className="flex flex-col gap-1.5 max-h-[300px] overflow-y-auto no-scrollbar">
                     {workspaceOutputs.length === 0 ? (
                       <div className="py-2 text-center text-[10.5px] text-muted-foreground">
                         No output files in this workspace yet.
@@ -1007,14 +1517,20 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                             <div
                               onClick={() => {
                                 if (isTiff) {
-                                  void loadGeoTiffOverlay(art);
+                                  if (mountedLayer) {
+                                    removeGeoTiffOverlay(layerId);
+                                  } else {
+                                    void loadGeoTiffOverlay(art);
+                                  }
                                 } else if (isPng && onPreviewArtifact) {
                                   onPreviewArtifact(art);
                                 }
                               }}
                               title={
                                 isTiff
-                                  ? 'Click to load on globe (replaces overlapping raster)'
+                                  ? mountedLayer
+                                    ? 'Click to deselect and remove from globe'
+                                    : 'Click to load on globe (replaces overlapping raster)'
                                   : isPng
                                     ? 'Click to preview image'
                                     : filename
@@ -1046,14 +1562,24 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                                   <Loader2 className="h-3 w-3 animate-spin text-teal-400" />
                                 )}
                                 {mountedLayer && (
-                                  <button
-                                    type="button"
-                                    onClick={() => zoomToExtent(mountedLayer.bbox)}
-                                    title="Zoom to raster bounds"
-                                    className="text-teal-400 hover:text-sky-400 p-0.5 transition-colors"
-                                  >
-                                    <Search className="h-3 w-3" />
-                                  </button>
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => zoomToExtent(mountedLayer.bbox)}
+                                      title="Zoom to raster bounds"
+                                      className="text-teal-400 hover:text-sky-400 p-0.5 transition-colors"
+                                    >
+                                      <Search className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => removeGeoTiffOverlay(mountedLayer.id)}
+                                      title="Deselect & remove from globe"
+                                      className="text-muted-foreground hover:text-rose-400 p-0.5 transition-colors"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  </>
                                 )}
                                 {isPng && onPreviewArtifact && (
                                   <button
@@ -1099,6 +1625,35 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                 </>
               )}
             </div>
+          )}
+
+          {/* Dynamic Scientific Controls Panel directly below Analysis Overlays */}
+          {activeLayers.length > 0 && (
+            <GlobeControlPanel
+              hudData={hudData}
+              loading={hudLoading}
+              activeCmap={rasterCmap}
+              useCustomPalette={customPaletteActive}
+              hiddenClasses={hiddenClasses}
+              onToggleClass={handleToggleClass}
+              maskBelow={maskBelow}
+              maskAbove={maskAbove}
+              onMaskRangeChange={handleMaskRangeChange}
+              activeBand={activeBand}
+              onBandChange={handleBandChange}
+              activeVectorIds={activeVectorIds}
+              onToggleVector={handleToggleVector}
+              highlightNodata={highlightNodata}
+              onToggleHighlightNodata={handleToggleHighlightNodata}
+              explainMode={explainMode}
+              onToggleExplainMode={() => {
+                setExplainMode((prev) => {
+                  if (prev) setExplainedPixel(null);
+                  return !prev;
+                });
+              }}
+              onResetControls={handleResetControls}
+            />
           )}
         </div>
       )}

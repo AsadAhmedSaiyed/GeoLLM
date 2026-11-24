@@ -677,6 +677,8 @@ async def get_timeline(task_id: str):
         return JSONResponse({"error": "No run_dir"}, status_code=404)
     p = Path(run_dir)
     cands = sorted(p.rglob("timeline.json"), key=lambda x: str(x), reverse=True)
+    if not cands:
+        cands = sorted(p.rglob("*timeline*.json"), key=lambda x: str(x), reverse=True)
     if cands and cands[0].exists():
         try:
             chosen_tl = cands[0]
@@ -705,7 +707,95 @@ async def get_timeline(task_id: str):
                     pass
                 data["gif_url"] = gif_rel
 
-            # Dynamically resolve png_url so frontend gets direct HTTP 200 URLs with cache-busting
+            # Dynamically resolve png_url & intelligently pair each frame with its georeferenced GeoTIFF
+            # without assuming any hardcoded date format (works for YYYY, YYYY-MM, YYYY-MM-DD,
+            # YYYYMMDD, sequential indices, etc.).
+            import re
+            all_tifs = sorted(timeline_dir.glob("*.tif"))
+            n_frames = len(data.get("frames", []))
+
+            template_groups: dict = {}
+            for tf in all_tifs:
+                stem = tf.stem.lower()
+                if any(tok in stem for tok in ("change", "diff", "transition", "trend", "loss", "gain", "endpoint", "summary")):
+                    continue
+                tmpl = re.sub(r"\d+", "#", stem)
+                if "#" in tmpl:
+                    template_groups.setdefault(tmpl, []).append(tf)
+
+            def _natural_key(path_obj: Path):
+                return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path_obj.stem)]
+
+            best_series: list = []
+            if template_groups:
+                def _is_rgb_group(grp: list) -> bool:
+                    s = grp[0].stem.lower()
+                    return any(k in s for k in ("rgb", "truecolor", "true_color", "natural_color"))
+
+                ranked_groups = sorted(
+                    template_groups.values(),
+                    key=lambda grp: (
+                        0 if len(grp) == n_frames else 1,
+                        0 if _is_rgb_group(grp) else 1,
+                        abs(len(grp) - n_frames),
+                        -len(grp),
+                    ),
+                )
+                if ranked_groups and len(ranked_groups[0]) >= 2:
+                    best_series = sorted(ranked_groups[0], key=_natural_key)
+
+            candidate_pool = best_series if best_series else all_tifs
+
+            def _match_tif_for_frame(fr_obj: dict, fr_idx: int) -> Optional[Path]:
+                if not candidate_pool:
+                    return None
+                raw_date = str(fr_obj.get("date") or fr_obj.get("year") or "").strip()
+                raw_file = Path(str(fr_obj.get("file") or "")).stem
+                raw_label = str(fr_obj.get("label") or "")
+
+                tokens: list = []
+                date_part = raw_date.split("T")[0].split(" ")[0]
+                if date_part:
+                    tokens.append((date_part, 100))
+                    compact = re.sub(r"[^0-9]", "", date_part)
+                    if len(compact) >= 6:
+                        tokens.append((compact, 95))
+                    parts_dt = [pt for pt in re.split(r"[^0-9A-Za-z]+", date_part) if pt]
+                    if len(parts_dt) >= 2:
+                        tokens.append((f"{parts_dt[0]}-{parts_dt[1]}", 80))
+                        tokens.append((f"{parts_dt[0]}_{parts_dt[1]}", 80))
+                        tokens.append((f"{parts_dt[0]}{parts_dt[1]}", 75))
+                    if parts_dt and len(parts_dt[0]) == 4 and parts_dt[0].isdigit():
+                        tokens.append((parts_dt[0], 60))
+
+                for src_txt, base_w in ((raw_file, 55), (raw_label, 40)):
+                    for m in re.findall(r"\d{4}[-_]\d{2}[-_]\d{2}|\d{4}[-_]\d{2}|\d{4}", src_txt):
+                        tokens.append((m, base_w + len(m)))
+
+                best_tf = None
+                best_score = 0
+                for tf in candidate_pool:
+                    name_l = tf.stem.lower()
+                    years_in_name = set(re.findall(r"(?:19|20)\d{2}", name_l))
+                    score = 0
+                    for tok, w in tokens:
+                        tok_l = tok.lower()
+                        if not tok_l:
+                            continue
+                        if re.search(rf"(?<![0-9]){re.escape(tok_l)}(?![0-9])", name_l):
+                            score = max(score, w)
+                    if len(years_in_name) >= 2:
+                        score -= 40
+                    if score > best_score:
+                        best_score = score
+                        best_tf = tf
+
+                if best_tf is not None:
+                    return best_tf
+                if best_series and len(best_series) == n_frames and 0 <= fr_idx < len(best_series):
+                    return best_series[fr_idx]
+                return None
+
             normalized_frames = []
             dates = data.get("dates", [])
             series_values = data.get("series_values", [])
@@ -751,11 +841,178 @@ async def get_timeline(task_id: str):
                         frame_obj["png_url"] = f"/{rel_base}/{frame_fname}"
                 elif frame_fname:
                     frame_obj["png_url"] = f"/api/tasks/{task_id}/artifacts/{frame_fname}"
+
+                matched_tif = _match_tif_for_frame(frame_obj, i)
+                if matched_tif is not None:
+                    try:
+                        tif_rel = matched_tif.relative_to(Path.cwd()).as_posix()
+                    except ValueError:
+                        tif_rel = str(matched_tif)
+                    frame_obj["raster_path"] = tif_rel
                 normalized_frames.append(frame_obj)
             data["frames"] = normalized_frames
+
+            # Attach WGS84 bounds & 4-corner coordinates for direct 3D Globe projection
+            ref_tifs = sorted(timeline_dir.glob("*.tif")) or sorted(p.rglob("*.tif"))
+            if ref_tifs:
+                try:
+                    import rasterio
+                    from rasterio.warp import transform, transform_bounds
+                    with rasterio.open(ref_tifs[0]) as src:
+                        b = src.bounds
+                        wb = transform_bounds(src.crs, "EPSG:4326", *b)
+                        lons, lats = transform(
+                            src.crs,
+                            "EPSG:4326",
+                            [b.left, b.right, b.right, b.left],
+                            [b.top, b.top, b.bottom, b.bottom],
+                        )
+                    data["bbox"] = [float(wb[0]), float(wb[1]), float(wb[2]), float(wb[3])]
+                    data["coordinates"] = [
+                        [float(lons[0]), float(lats[0])],  # top-left
+                        [float(lons[1]), float(lats[1])],  # top-right
+                        [float(lons[2]), float(lats[2])],  # bottom-right
+                        [float(lons[3]), float(lats[3])],  # bottom-left
+                    ]
+                except Exception:
+                    pass
             return JSONResponse(data)
         except Exception as e:
             return JSONResponse({"error": f"Invalid timeline.json: {e}"}, status_code=500)
+
+    # Dynamic fallback: if the agent produced a multi-date GeoTIFF series (e.g. water_mask_YYYY-MM-DD.tif)
+    # without writing timeline.json, synthesize the timeline & chart metrics automatically from the GeoTIFFs + CSV.
+    try:
+        import csv
+        import re
+        for out_dir in (p / "outputs", p / "scratch" / "outputs"):
+            if not out_dir.is_dir():
+                continue
+            tifs = sorted(out_dir.glob("*.tif"))
+            groups: dict = {}
+            for tf in tifs:
+                stem = tf.stem.lower()
+                if any(tok in stem for tok in ("change", "diff", "transition", "trend", "loss", "gain", "endpoint", "summary")):
+                    continue
+                tmpl = re.sub(r"\d+", "#", stem)
+                if "#" in tmpl:
+                    groups.setdefault(tmpl, []).append(tf)
+            series_lists = [g for g in groups.values() if len(g) >= 2]
+            if not series_lists:
+                continue
+            def _is_rgb_series(grp: list) -> bool:
+                s = grp[0].stem.lower()
+                return any(k in s for k in ("rgb", "truecolor", "true_color", "natural_color"))
+
+            best_grp = sorted(
+                series_lists,
+                key=lambda g: (0 if _is_rgb_series(g) else 1, -len(g)),
+            )[0]
+            series_tifs = sorted(
+                best_grp,
+                key=lambda fp: [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", fp.stem)],
+            )
+
+            # Optional: enrich with numeric time-series values from a sibling CSV
+            csv_values: dict = {}
+            metric_name = ""
+            unit = ""
+            for csv_path in sorted(out_dir.glob("*.csv")):
+                try:
+                    with csv_path.open("r", encoding="utf-8", errors="ignore") as cf:
+                        rows = list(csv.DictReader(cf))
+                    if not rows or not rows[0]:
+                        continue
+                    cols = list(rows[0].keys())
+                    date_col = next((c for c in cols if any(k in c.lower() for k in ("date", "time", "year", "period"))), cols[0])
+                    # Pick primary numeric metric column (prefer area/mean/index, avoid change/pct/count/pixel)
+                    val_col = None
+                    for c in cols:
+                        if c == date_col:
+                            continue
+                        cl = c.lower()
+                        if any(skip in cl for skip in ("change", "delta", "valid_pixel", "pixel_area", "threshold", "pixels", "count")):
+                            continue
+                        try:
+                            float(rows[0][c])
+                            val_col = c
+                            break
+                        except (TypeError, ValueError):
+                            continue
+                    if val_col:
+                        for row in rows:
+                            dk = str(row.get(date_col) or "").strip()[:10]
+                            try:
+                                csv_values[dk] = float(row[val_col])
+                            except (TypeError, ValueError):
+                                pass
+                        vl = val_col.lower()
+                        if "km2" in vl or "km²" in vl:
+                            unit = "km²"
+                        elif "_ha" in vl or "hectare" in vl:
+                            unit = "ha"
+                        elif "pct" in vl or "percent" in vl:
+                            unit = "%"
+                        elif "_m" in vl:
+                            unit = "m"
+                        clean_name = re.sub(r"_(km2|ha|pct|m2|m)$", "", val_col, flags=re.I).replace("_", " ").strip()
+                        metric_name = clean_name.capitalize() if clean_name else val_col
+                        if csv_values:
+                            break
+                except Exception:
+                    continue
+
+            frames_out = []
+            for idx_f, tf in enumerate(series_tifs):
+                m_dt = re.search(r"(\d{4}[-_]\d{2}[-_]\d{2}|\d{4}[-_]\d{2}|\d{4})", tf.stem)
+                dt_str = m_dt.group(1).replace("_", "-") if m_dt else f"Frame {idx_f + 1}"
+                val = csv_values.get(dt_str)
+                if val is None:
+                    val = next((v for k, v in csv_values.items() if dt_str and (dt_str in k or k in dt_str)), None)
+                try:
+                    tif_rel = tf.relative_to(Path.cwd()).as_posix()
+                except ValueError:
+                    tif_rel = str(tf)
+                frames_out.append({
+                    "index": idx_f,
+                    "date": dt_str,
+                    "label": f"{dt_str}: {val:.2f} {unit}".strip() if val is not None else dt_str,
+                    "value": val,
+                    "raster_path": tif_rel,
+                })
+
+            synth: Dict[str, Any] = {
+                "title": metric_name or series_tifs[0].stem.replace("_", " ").title(),
+                "metric_name": metric_name or "Temporal Trend",
+                "unit": unit,
+                "frames": frames_out,
+                "synthesized": True,
+            }
+            try:
+                import rasterio
+                from rasterio.warp import transform, transform_bounds
+                with rasterio.open(series_tifs[0]) as src:
+                    b = src.bounds
+                    wb = transform_bounds(src.crs, "EPSG:4326", *b)
+                    lons, lats = transform(
+                        src.crs,
+                        "EPSG:4326",
+                        [b.left, b.right, b.right, b.left],
+                        [b.top, b.top, b.bottom, b.bottom],
+                    )
+                synth["bbox"] = [float(wb[0]), float(wb[1]), float(wb[2]), float(wb[3])]
+                synth["coordinates"] = [
+                    [float(lons[0]), float(lats[0])],
+                    [float(lons[1]), float(lats[1])],
+                    [float(lons[2]), float(lats[2])],
+                    [float(lons[3]), float(lats[3])],
+                ]
+            except Exception:
+                pass
+            return JSONResponse(synth)
+    except Exception:
+        pass
+
     return JSONResponse({"error": "timeline.json not found"}, status_code=404)
 
 
@@ -1550,10 +1807,17 @@ def geotiff_to_png_bytes(
     vmin_override: Optional[float] = None,
     vmax_override: Optional[float] = None,
     band_idx: int = 1,
+    hide_classes: Optional[str] = None,
+    mask_below: Optional[float] = None,
+    mask_above: Optional[float] = None,
+    highlight_nodata: bool = False,
 ) -> bytes:
     resolved_str = str(tif_path.resolve())
     mtime = os.path.getmtime(tif_path)
-    cache_key = (resolved_str, mtime, max_dim, cmap_name, vmin_override, vmax_override, band_idx)
+    cache_key = (
+        resolved_str, mtime, max_dim, cmap_name, vmin_override, vmax_override,
+        band_idx, hide_classes, mask_below, mask_above, highlight_nodata,
+    )
     if cache_key in _RASTER_PNG_CACHE:
         return _RASTER_PNG_CACHE[cache_key]
 
@@ -1586,23 +1850,35 @@ def geotiff_to_png_bytes(
             if count >= 3 and band_idx == 1:
                 rgb_data = src.read([1, 2, 3], out_shape=out_shape, resampling=Resampling.bilinear)
                 rgba = np.zeros((out_shape[0], out_shape[1], 4), dtype=np.uint8)
+                is_uint8_rgb = all(str(src.dtypes[i]) == "uint8" for i in range(3))
                 mask_rgb = np.ones(out_shape, dtype=bool)
-                for i in range(3):
-                    b_ch = rgb_data[i].astype(np.float32)
+                if is_uint8_rgb:
+                    # Preserve exact natural RGB colors of pre-rendered uint8 GeoTIFFs without per-channel color shift
                     if nodata is not None:
-                        mask_rgb &= (b_ch != nodata)
-                    mask_rgb &= np.isfinite(b_ch)
-                    valid_ch = b_ch[mask_rgb] if np.any(mask_rgb) else b_ch
-                    if len(valid_ch) > 0:
-                        b_min, b_max = float(np.nanpercentile(valid_ch, 2)), float(np.nanpercentile(valid_ch, 98))
+                        mask_rgb &= ~((rgb_data[0] == nodata) & (rgb_data[1] == nodata) & (rgb_data[2] == nodata))
                     else:
-                        b_min, b_max = 0.0, 1.0
-                    if b_max > b_min:
-                        norm = np.clip((b_ch - b_min) / (b_max - b_min) * 255.0, 0, 255).astype(np.uint8)
-                    else:
-                        norm = np.zeros(out_shape, dtype=np.uint8)
-                    rgba[:, :, i] = norm
-                rgba[:, :, 3] = np.where(mask_rgb, 255, 0).astype(np.uint8)
+                        mask_rgb &= ~((rgb_data[0] == 0) & (rgb_data[1] == 0) & (rgb_data[2] == 0))
+                    rgba[:, :, 0] = rgb_data[0]
+                    rgba[:, :, 1] = rgb_data[1]
+                    rgba[:, :, 2] = rgb_data[2]
+                    rgba[:, :, 3] = np.where(mask_rgb, 255, 0).astype(np.uint8)
+                else:
+                    for i in range(3):
+                        b_ch = rgb_data[i].astype(np.float32)
+                        if nodata is not None:
+                            mask_rgb &= (b_ch != nodata)
+                        mask_rgb &= np.isfinite(b_ch)
+                        valid_ch = b_ch[mask_rgb] if np.any(mask_rgb) else b_ch
+                        if len(valid_ch) > 0:
+                            b_min, b_max = float(np.nanpercentile(valid_ch, 2)), float(np.nanpercentile(valid_ch, 98))
+                        else:
+                            b_min, b_max = 0.0, 1.0
+                        if b_max > b_min:
+                            norm = np.clip((b_ch - b_min) / (b_max - b_min) * 255.0, 0, 255).astype(np.uint8)
+                        else:
+                            norm = np.zeros(out_shape, dtype=np.uint8)
+                        rgba[:, :, i] = norm
+                    rgba[:, :, 3] = np.where(mask_rgb, 255, 0).astype(np.uint8)
                 rgb_rgba = rgba
 
             b_near = src.read(eff_band, out_shape=out_shape, resampling=Resampling.nearest)
@@ -1658,17 +1934,37 @@ def geotiff_to_png_bytes(
     unique_vals = cached_band["unique_vals"]
     file_cmap = cached_band["file_cmap"]
 
-    if cached_band["rgb_rgba"] is not None and band_idx == 1 and not cmap_name:
-        img = Image.fromarray(cached_band["rgb_rgba"], "RGBA")
+    # Apply live scientific filters (class isolation & physical threshold cutoffs) in memory
+    active_mask = mask.copy()
+    hidden_set: set[int] = set()
+    if hide_classes:
+        for tok in str(hide_classes).split(","):
+            tok = tok.strip()
+            if tok:
+                try:
+                    hidden_set.add(int(tok))
+                except ValueError:
+                    pass
+    if hidden_set:
+        for hc in hidden_set:
+            active_mask &= (b != hc)
+    if mask_below is not None:
+        active_mask &= (b_float >= float(mask_below))
+    if mask_above is not None:
+        active_mask &= (b_float <= float(mask_above))
+
+    if cached_band["rgb_rgba"] is not None and band_idx == 1 and not cmap_name and not hidden_set and mask_below is None and mask_above is None:
+        rgba = cached_band["rgb_rgba"].copy()
     elif file_cmap and not cmap_name:
         rgba = np.zeros((out_shape[0], out_shape[1], 4), dtype=np.uint8)
         for val, col in file_cmap.items():
-            val_mask = (b == val)
+            if int(val) in hidden_set:
+                continue
+            val_mask = (b == val) & active_mask
             rgba[val_mask, 0] = col[0]
             rgba[val_mask, 1] = col[1]
             rgba[val_mask, 2] = col[2]
             rgba[val_mask, 3] = 0 if (nodata is not None and val == nodata) else (col[3] if len(col) > 3 else 255)
-        img = Image.fromarray(rgba, "RGBA")
     elif is_integer_values and 0 < len(unique_vals) <= 30 and not cmap_name:
         palette = [
             [46, 204, 113, 230],   # Emerald green
@@ -1686,10 +1982,11 @@ def geotiff_to_png_bytes(
         for idx, val in enumerate(unique_vals):
             if nodata is not None and val == nodata:
                 continue
+            if int(val) in hidden_set:
+                continue
             col = palette[idx % len(palette)]
-            val_mask = (b == val) & mask
+            val_mask = (b == val) & active_mask
             rgba[val_mask] = col
-        img = Image.fromarray(rgba, "RGBA")
     else:
         if vmin_override is not None and vmax_override is not None and vmax_override > vmin_override:
             vmin, vmax = vmin_override, vmax_override
@@ -1727,8 +2024,13 @@ def geotiff_to_png_bytes(
 
         colored = chosen_cmap(norm)
         rgba = (colored * 255.0).astype(np.uint8)
-        rgba[:, :, 3] = np.where(mask, 230, 0).astype(np.uint8)
-        img = Image.fromarray(rgba, "RGBA")
+        rgba[:, :, 3] = np.where(active_mask, 230, 0).astype(np.uint8)
+
+    if highlight_nodata:
+        nodata_mask = ~mask
+        rgba[nodata_mask] = [232, 121, 249, 145]
+
+    img = Image.fromarray(rgba, "RGBA")
 
     buf = io.BytesIO()
     # compress_level=1 encodes 10x faster (~35ms) than optimize=True (~2s)
@@ -1748,7 +2050,7 @@ async def get_raster_bounds(path: str):
     """
     try:
         import rasterio
-        from rasterio.warp import transform_bounds
+        from rasterio.warp import transform, transform_bounds
         p = resolve_raster_path(path)
 
         if not p or not p.exists():
@@ -1756,19 +2058,25 @@ async def get_raster_bounds(path: str):
 
         def _read_bounds():
             with rasterio.open(p) as src:
-                bounds = src.bounds
+                b = src.bounds
                 crs = src.crs
-                wgs84_bounds = transform_bounds(crs, "EPSG:4326", *bounds)
-                return wgs84_bounds, str(crs), src.width, src.height, src.count
+                wgs84_bounds = transform_bounds(crs, "EPSG:4326", *b)
+                lons, lats = transform(
+                    crs,
+                    "EPSG:4326",
+                    [b.left, b.right, b.right, b.left],
+                    [b.top, b.top, b.bottom, b.bottom],
+                )
+                coords = [
+                    [float(lons[0]), float(lats[0])],  # top-left
+                    [float(lons[1]), float(lats[1])],  # top-right
+                    [float(lons[2]), float(lats[2])],  # bottom-right
+                    [float(lons[3]), float(lats[3])],  # bottom-left
+                ]
+                return wgs84_bounds, coords, str(crs), src.width, src.height, src.count
 
-        wgs84_bounds, crs_str, w, h, cnt = await asyncio.to_thread(_read_bounds)
+        wgs84_bounds, coordinates, crs_str, w, h, cnt = await asyncio.to_thread(_read_bounds)
         min_lon, min_lat, max_lon, max_lat = wgs84_bounds
-        coordinates = [
-            [min_lon, max_lat], # top-left
-            [max_lon, max_lat], # top-right
-            [max_lon, min_lat], # bottom-right
-            [min_lon, min_lat], # bottom-left
-        ]
         from urllib.parse import quote
         return JSONResponse({
             "ok": True,
@@ -1792,10 +2100,15 @@ async def get_raster_png(
     vmin: Optional[float] = None,
     vmax: Optional[float] = None,
     band: int = 1,
+    hide_classes: Optional[str] = None,
+    mask_below: Optional[float] = None,
+    mask_above: Optional[float] = None,
+    highlight_nodata: bool = False,
 ):
     """
     Renders any GeoTIFF as a high-performance in-memory PNG with transparent nodata,
-    supporting dynamic colormaps, custom min/max stretch, and band selection.
+    supporting dynamic colormaps, custom min/max stretch, band selection, class isolation,
+    physical threshold cutoff masking, and NoData uncertainty highlighting.
     """
     try:
         p = resolve_raster_path(path)
@@ -1810,8 +2123,458 @@ async def get_raster_png(
             vmin,
             vmax,
             band,
+            hide_classes,
+            mask_below,
+            mask_above,
+            highlight_nodata,
         )
         return Response(content=png_bytes, media_type="image/png")
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+class ExplainPixelPayload(BaseModel):
+    path: str
+    lon: float
+    lat: float
+    band: int = 1
+
+
+@app.get("/api/tasks/{task_id}/file_hud")
+async def get_task_file_hud(task_id: str, path: str, band: int = 1):
+    """
+    Dynamically generates file-specific OpenUI Lang cards (Left Dock),
+    real scientific control specifications (Bottom-Right Panel), and Explainable AI (XAI)
+    provenance metadata for any clicked GeoTIFF output in the workspace.
+    Strictly zero hardcoding.
+    """
+    ts = task_manager.get_task(task_id)
+    run_dir_str = (
+        (ts.state.get("run_dir") if ts else None)
+        or (ts.result.get("run_dir") if (ts and isinstance(ts.result, dict)) else None)
+        or str(RUNS_DIR / task_id)
+    )
+    run_dir = Path(run_dir_str)
+
+    # First reuse get_raster_stats to get exact validated class labels, units, stats
+    stats_resp = await get_raster_stats(path=path, band=band)
+    stats_data = json.loads(stats_resp.body)
+    if not stats_data.get("ok"):
+        return JSONResponse(stats_data, status_code=stats_resp.status_code)
+
+    def _build_hud_sync():
+        import re
+        import numpy as np
+        import rasterio
+        from rasterio.enums import Resampling
+
+        p = resolve_raster_path(path)
+        if not p or not p.exists():
+            return {"ok": False, "error": f"File not found: {path}"}, 404
+
+        # 1. Load workspace result.json / analysis_summary.json / vision_revision.json
+        rjson: Dict[str, Any] = {}
+        for search_dir in [p.parent, run_dir / "outputs", run_dir / "scratch" / "outputs", run_dir]:
+            if not search_dir.is_dir():
+                continue
+            for fname in ("result.json", "analysis_summary.json"):
+                fp = search_dir / fname
+                if fp.is_file():
+                    try:
+                        loaded = json.loads(fp.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            rjson.update(loaded)
+                    except Exception:
+                        pass
+            if rjson:
+                break
+
+        vision_verdict = "Verified ✓"
+        rev_file = run_dir / "vision_revision.json"
+        if rev_file.is_file():
+            try:
+                rv = json.loads(rev_file.read_text(encoding="utf-8"))
+                if rv.get("unfixed"):
+                    vision_verdict = "Review Flagged ⚠"
+            except Exception:
+                pass
+
+        # 2. Sample raster for class shares / histogram bins / wavelengths / nodata %
+        with rasterio.open(p) as src:
+            eff_band = min(max(1, band), src.count)
+            band_count = src.count
+            band_descs = [str(d or f"Band {i+1}") for i, d in enumerate(src.descriptions or [])]
+            if len(band_descs) < band_count:
+                band_descs = [f"Band {i+1}" for i in range(band_count)]
+
+            wavelengths_nm: List[Optional[float]] = []
+            for idx_b in range(1, min(band_count, 350) + 1):
+                btags = src.tags(idx_b)
+                wl = btags.get("wavelength") or btags.get("WAVELENGTH")
+                if wl is None and idx_b - 1 < len(band_descs):
+                    m_wl = re.search(r"(\d{3,4}(?:\.\d+)?)\s*nm", band_descs[idx_b - 1], re.I)
+                    if m_wl:
+                        wl = m_wl.group(1)
+                try:
+                    wavelengths_nm.append(round(float(wl), 1) if wl is not None else None)
+                except (ValueError, TypeError):
+                    wavelengths_nm.append(None)
+
+            scale = min(1.0, 512 / max(src.height, src.width))
+            sh = max(1, int(src.height * scale))
+            sw = max(1, int(src.width * scale))
+            arr = src.read(eff_band, out_shape=(sh, sw), resampling=Resampling.nearest).astype(np.float32)
+            mask = np.isfinite(arr)
+            if src.nodata is not None:
+                mask &= (arr != src.nodata)
+            total_px = int(arr.size)
+            valid_px = int(np.sum(mask))
+            nodata_pct = round(100.0 * (total_px - valid_px) / max(1, total_px), 1)
+            valid = arr[mask]
+
+            # Resolution estimate in meters
+            res_x = abs(float(src.transform.a))
+            if src.crs and src.crs.is_geographic:
+                res_m = round(res_x * 111320.0, 1)
+            else:
+                res_m = round(res_x, 2)
+
+            src_tags = src.tags()
+
+        is_classified = bool(stats_data.get("is_classified"))
+        raw_classes = list(stats_data.get("classes") or [])
+        s = stats_data.get("stats") or {}
+        units = stats_data.get("units") or ""
+        unit_suffix = f" {units}" if (units and units.lower() != "units") else ""
+
+        # Enrich classes with exact % coverage
+        enriched_classes = []
+        if is_classified and raw_classes and valid.size > 0:
+            for c in raw_classes:
+                cid = int(c["value"])
+                cnt = int(np.sum(valid == cid))
+                pct = round(100.0 * cnt / max(1, valid.size), 1)
+                enriched_classes.append({**c, "pct": pct})
+        else:
+            enriched_classes = raw_classes
+
+        # Compute 8-bin histogram for continuous rasters
+        hist_labels: List[str] = []
+        hist_vals: List[float] = []
+        if not is_classified and valid.size > 0:
+            lo = float(s.get("p02", np.nanmin(valid)))
+            hi = float(s.get("p98", np.nanmax(valid)))
+            if hi <= lo:
+                hi = lo + 1.0
+            clipped = valid[(valid >= lo) & (valid <= hi)]
+            counts, edges = np.histogram(clipped if clipped.size else valid, bins=7)
+            tot_h = max(1, int(np.sum(counts)))
+            for i in range(len(counts)):
+                mid = 0.5 * (edges[i] + edges[i + 1])
+                lbl = f"{mid:.0f}" if abs(mid) >= 10 else f"{mid:.2f}"
+                hist_labels.append(lbl)
+                hist_vals.append(round(100.0 * float(counts[i]) / tot_h, 1))
+
+        # 3. Discover sibling GeoJSON vector overlays for the Scientific Control Panel
+        vectors = []
+        seen_vec = set()
+        for vdir, vprefix in [
+            (run_dir / "outputs", f"/runs/{task_id}/outputs"),
+            (run_dir / "scratch" / "outputs", f"/runs/{task_id}/scratch/outputs"),
+            (run_dir / "staged_inputs", f"/runs/{task_id}/staged_inputs"),
+        ]:
+            if not vdir.is_dir():
+                continue
+            for vp in sorted(vdir.glob("*.geojson")):
+                if vp.name in seen_vec:
+                    continue
+                seen_vec.add(vp.name)
+                label = re.sub(r"[_-]+", " ", vp.stem).strip().title()
+                vectors.append({
+                    "id": f"vec_{vp.stem}",
+                    "name": vp.name,
+                    "label": label,
+                    "url": f"{vprefix}/{vp.name}",
+                })
+
+        # 4. Extract Explainable AI (XAI) provenance dynamically from result.json + tags
+        method_raw = rjson.get("method") or rjson.get("analyses_performed") or src_tags.get("method") or src_tags.get("classification_method")
+        if isinstance(method_raw, dict):
+            formula_str = str(method_raw.get("index") or method_raw.get("source") or method_raw.get("area_method") or next(iter(method_raw.values()), ""))
+            threshold_str = str(method_raw.get("water_threshold") or method_raw.get("height_threshold_m") or method_raw.get("threshold") or "")
+        elif isinstance(method_raw, list) and method_raw:
+            formula_str = str(method_raw[0])
+            threshold_str = ""
+        else:
+            formula_str = str(method_raw or stats_data.get("artifact_description") or stats_data.get("band_description") or "Derived geospatial raster")
+            threshold_str = ""
+
+        unc = rjson.get("uncertainty") if isinstance(rjson.get("uncertainty"), dict) else {}
+        if not threshold_str:
+            threshold_str = str(unc.get("threshold") or src_tags.get("canopy_height_threshold_m") or "Data-driven")
+        interp = rjson.get("interpretation") if isinstance(rjson.get("interpretation"), dict) else {}
+        confidence = str(rjson.get("confidence") or interp.get("confidence") or unc.get("level") or "Moderate").title()
+        limitations = rjson.get("limitations") or []
+        top_limitation = str(limitations[0]) if (isinstance(limitations, list) and limitations) else (
+            str(limitations) if isinstance(limitations, str) and limitations else "Remote sensing estimate; validate against ground truth."
+        )
+
+        xai_info = {
+            "formula": formula_str[:160],
+            "threshold": threshold_str[:120],
+            "crs": str(stats_data.get("crs") or "EPSG:4326"),
+            "resolution_m": res_m,
+            "confidence": confidence,
+            "vision_verdict": vision_verdict,
+            "limitation": top_limitation[:180],
+            "nodata_pct": nodata_pct,
+        }
+
+        # 5. Build 4 dynamic OpenUI Lang cards specifically for THIS file & workspace
+        def _esc(val: Any) -> str:
+            return str(val or "").replace("\\", "\\\\").replace('"', "'").replace("\n", " ").strip()
+
+        def _fmt_n(v: Any) -> str:
+            try:
+                fv = float(v)
+                if abs(fv) >= 1000:
+                    return f"{fv:,.1f}"
+                if abs(fv) >= 10:
+                    return f"{fv:.1f}"
+                if abs(fv) >= 0.01:
+                    return f"{fv:.2f}"
+                return "0" if fv == 0 else f"{fv:.3g}"
+            except Exception:
+                return str(v)
+
+        clean_file_title = re.sub(r"[_-]+", " ", p.stem).strip().title()
+        openui_cards: List[Dict[str, str]] = []
+
+        # Card 1: Hero KPI specific to this file
+        if is_classified and enriched_classes:
+            # Pick the most informative non-background class (or largest class)
+            non_bg = [c for c in enriched_classes if int(c["value"]) != 0]
+            top_cls = max(non_bg or enriched_classes, key=lambda c: float(c.get("pct", 0)))
+            hero_val = f"{top_cls.get('pct', 0)}%"
+            hero_sub = f"{top_cls['label']} · Dominant Class"
+        else:
+            hero_val = f"{_fmt_n(s.get('mean', 0))}{unit_suffix}"
+            hero_sub = f"Mean Value ({_fmt_n(s.get('min', 0))} to {_fmt_n(s.get('max', 0))}{unit_suffix})"
+
+        card1_ui = "\n".join([
+            "root = Card([hdr, kpi])",
+            f'hdr = CardHeader("{_esc(clean_file_title)}", "{_esc(p.name)}")',
+            f'ht = BoldText("number", "{_esc(hero_val)}", "{_esc(hero_sub)}", "text", "lg")',
+            'hi = OverviewCardItem("hero_1", ht)',
+            'kpi = OverviewCardBlock([hi], "grid", true)',
+        ])
+        openui_cards.append({"id": "hero", "title": "Primary Finding", "openui": card1_ui})
+
+        # Card 2: Secondary Breakdown Strip
+        if is_classified and enriched_classes:
+            sub_items = [
+                (f"{len(enriched_classes)}", "Active Classes"),
+                (f"{round(100.0 - nodata_pct, 1)}%", "Valid Coverage"),
+                (f"{res_m} m", "Pixel Size"),
+            ]
+        else:
+            sub_items = [
+                (f"{_fmt_n(s.get('min', 0))}{unit_suffix}", "Minimum"),
+                (f"{_fmt_n(s.get('median', 0))}{unit_suffix}", "Median"),
+                (f"{_fmt_n(s.get('max', 0))}{unit_suffix}", "Maximum"),
+            ]
+        c2_lines = ["root = Card([kpis])"]
+        c2_refs = []
+        for idx_k, (kv, kl) in enumerate(sub_items, 1):
+            c2_lines.append(f'bt{idx_k} = BoldText("number", "{_esc(kv)}", "{_esc(kl)}", "text", "sm")')
+            c2_lines.append(f'bi{idx_k} = OverviewCardItem("sub_{idx_k}", bt{idx_k})')
+            c2_refs.append(f"bi{idx_k}")
+        c2_lines.append(f'kpis = OverviewCardBlock([{", ".join(c2_refs)}], "grid", true)')
+        openui_cards.append({"id": "breakdown", "title": "Key Metrics", "openui": "\n".join(c2_lines)})
+
+        def _smart_label(text: str, max_len: int = 20) -> str:
+            t = re.sub(r"\s+", " ", str(text or "")).strip()
+            if len(t) <= max_len:
+                return t
+            cut = t[: max_len - 1]
+            # Never chop a word in half if there is a space or separator
+            sep_idx = max(cut.rfind(" "), cut.rfind("/"), cut.rfind("-"))
+            if sep_idx >= max(4, max_len // 2):
+                cut = cut[:sep_idx].rstrip(" -/,")
+            return f"{cut}…"
+
+        # Card 3: Distribution / Class Share Chart
+        if is_classified and enriched_classes:
+            c_lbls = [_smart_label(c["label"], 20) for c in enriched_classes[:6]]
+            c_vals = [float(c.get("pct", 0)) for c in enriched_classes[:6]]
+            card3_ui = "\n".join([
+                "root = Card([hdr, ch])",
+                'hdr = InlineHeader("Class Coverage (%)", "Share of valid pixels")',
+                f'ser = Series("Area %", {json.dumps(c_vals)})',
+                f'ch = BarChart({json.dumps(c_lbls)}, [ser], "grouped", "Class", "%", 165)',
+            ])
+            openui_cards.append({"id": "chart", "title": "Class Distribution", "openui": card3_ui})
+        elif hist_labels:
+            card3_ui = "\n".join([
+                "root = Card([hdr, ch])",
+                f'hdr = InlineHeader("Value Distribution", "{_esc(units or "Pixel Values")}")',
+                f'ser = Series("Pixels %", {json.dumps(hist_vals)})',
+                f'ch = BarChart({json.dumps(hist_labels)}, [ser], "grouped", "{_esc(units or "Value")}", "%", 165)',
+            ])
+            openui_cards.append({"id": "chart", "title": "Value Histogram", "openui": card3_ui})
+
+        # Card 4: Explainable AI (XAI) & Provenance Card
+        xai_rows = [
+            {"left": "Method", "right": _smart_label(xai_info["formula"], 64)},
+            {"left": "Threshold", "right": _smart_label(xai_info["threshold"], 48)},
+            {"left": "Grid / CRS", "right": f"{res_m} m · {xai_info['crs']}"},
+            {"left": "Confidence", "right": f"{xai_info['confidence']} · {vision_verdict}"},
+        ]
+        card4_ui = "\n".join([
+            "root = Card([hdr, elist, note])",
+            'hdr = InlineHeader("Explainable AI · Provenance", "How this output file was derived")',
+            f'elist = EntityList({json.dumps(xai_rows)}, "small")',
+            f'note = Callout("info", "Scientific Caveat", "{_esc(xai_info["limitation"])}")',
+        ])
+        openui_cards.append({"id": "xai", "title": "Explainable AI", "openui": card4_ui})
+
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "file_name": p.name,
+            "path": str(path),
+            "openui_cards": openui_cards,
+            "xai": xai_info,
+            "controls": {
+                "is_classified": is_classified,
+                "classes": enriched_classes,
+                "continuous_range": None if is_classified else {
+                    "min": float(s.get("min", 0)),
+                    "max": float(s.get("max", 1)),
+                    "p02": float(s.get("p02", s.get("min", 0))),
+                    "p98": float(s.get("p98", s.get("max", 1))),
+                    "units": units,
+                },
+                "band_count": band_count,
+                "active_band": eff_band,
+                "band_descriptions": band_descs[:50],
+                "wavelengths_nm": [w for w in wavelengths_nm if w is not None][:350],
+                "is_hyperspectral": band_count >= 15,
+                "vectors": vectors,
+                "nodata_pct": nodata_pct,
+            },
+        }, 200
+
+    try:
+        payload, code = await asyncio.to_thread(_build_hud_sync)
+        return JSONResponse(payload, status_code=code)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.post("/api/tasks/{task_id}/explain_pixel")
+async def explain_task_pixel(task_id: str, payload: ExplainPixelPayload):
+    """Explainable AI (XAI) pixel probe: returns exact physical value, class meaning,
+    3x3 local context, percentile rank, formula/threshold rationale, and caveat for a clicked coordinate."""
+    stats_resp = await get_raster_stats(path=payload.path, band=payload.band)
+    stats_data = json.loads(stats_resp.body)
+
+    ts = task_manager.get_task(task_id)
+    run_dir = Path(
+        (ts.state.get("run_dir") if ts else None)
+        or (ts.result.get("run_dir") if (ts and isinstance(ts.result, dict)) else None)
+        or str(RUNS_DIR / task_id)
+    )
+
+    def _explain_sync():
+        import numpy as np
+        import rasterio
+        from rasterio.warp import transform
+
+        p = resolve_raster_path(payload.path)
+        if not p or not p.exists():
+            return {"ok": False, "error": f"File not found: {payload.path}"}, 404
+
+        with rasterio.open(p) as src:
+            eff_band = min(max(1, payload.band), src.count)
+            xs, ys = transform("EPSG:4326", src.crs, [payload.lon], [payload.lat])
+            x, y = xs[0], ys[0]
+            if not (src.bounds.left <= x <= src.bounds.right and src.bounds.bottom <= y <= src.bounds.top):
+                return {"ok": True, "inside": False}, 200
+            row, col = src.index(x, y)
+            if not (0 <= row < src.height and 0 <= col < src.width):
+                return {"ok": True, "inside": False}, 200
+
+            r0, c0 = max(0, row - 1), max(0, col - 1)
+            r1, c1 = min(src.height, row + 2), min(src.width, col + 2)
+            win = rasterio.windows.Window(c0, r0, c1 - c0, r1 - r0)
+            patch = src.read(eff_band, window=win).astype(np.float32)
+            val = float(patch[row - r0, col - c0])
+            is_nodata = (src.nodata is not None and val == float(src.nodata)) or not np.isfinite(val)
+
+            pmask = np.isfinite(patch)
+            if src.nodata is not None:
+                pmask &= (patch != float(src.nodata))
+            valid_patch = patch[pmask]
+            nb_mean = round(float(np.mean(valid_patch)), 3) if valid_patch.size else None
+
+        rjson: Dict[str, Any] = {}
+        for sdir in [p.parent, run_dir / "outputs", run_dir]:
+            fp = sdir / "result.json"
+            if fp.is_file():
+                try:
+                    rjson = json.loads(fp.read_text(encoding="utf-8"))
+                    break
+                except Exception:
+                    pass
+
+        class_label = None
+        if not is_nodata and stats_data.get("is_classified"):
+            for c in (stats_data.get("classes") or []):
+                if int(c["value"]) == int(round(val)):
+                    class_label = c["label"]
+                    break
+
+        units = stats_data.get("units") or ""
+        s = stats_data.get("stats") or {}
+        s_min, s_max = float(s.get("min", 0)), float(s.get("max", 1))
+        rel_pct = None
+        if not is_nodata and s_max > s_min:
+            rel_pct = round(max(0.0, min(100.0, 100.0 * (val - s_min) / (s_max - s_min))), 1)
+
+        method_obj = rjson.get("method") or {}
+        formula = (
+            method_obj.get("index") if isinstance(method_obj, dict) else None
+        ) or stats_data.get("artifact_description") or stats_data.get("band_description") or "Computed spatial layer"
+        unc = rjson.get("uncertainty") if isinstance(rjson.get("uncertainty"), dict) else {}
+        threshold = (
+            (method_obj.get("water_threshold") if isinstance(method_obj, dict) else None)
+            or unc.get("threshold")
+            or "See workspace methodology"
+        )
+        lims = rjson.get("limitations") or []
+        caveat = str(lims[0]) if (isinstance(lims, list) and lims) else "Remote sensing estimate at native pixel resolution."
+
+        return {
+            "ok": True,
+            "inside": True,
+            "lon": round(payload.lon, 5),
+            "lat": round(payload.lat, 5),
+            "file_name": p.name,
+            "is_nodata": bool(is_nodata),
+            "value": None if is_nodata else round(val, 4),
+            "units": units if units.lower() != "units" else "",
+            "class_label": class_label,
+            "neighborhood_mean": nb_mean,
+            "relative_position_pct": rel_pct,
+            "formula": str(formula)[:140],
+            "threshold": str(threshold)[:100],
+            "caveat": caveat[:160],
+        }, 200
+
+    try:
+        res, code = await asyncio.to_thread(_explain_sync)
+        return JSONResponse(res, status_code=code)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 

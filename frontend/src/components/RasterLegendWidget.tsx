@@ -45,7 +45,7 @@ const COLORMAP_STOPS: Record<string, [number, number, number][]> = {
   grayscale: [[0, 0, 0], [128, 128, 128], [255, 255, 255]],
 };
 
-function sampleColormapHex(cmapId: string, value: number, vmin: number, vmax: number): string {
+export function sampleColormapHex(cmapId: string, value: number, vmin: number, vmax: number): string {
   const stops = COLORMAP_STOPS[cmapId.toLowerCase()] || COLORMAP_STOPS.viridis;
   const t = vmax > vmin ? Math.max(0, Math.min(1, (value - vmin) / (vmax - vmin))) : 0;
   const scaled = t * (stops.length - 1);

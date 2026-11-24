@@ -67,7 +67,7 @@ export function App() {
 
   // 2. Selected input files & modal states
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submittingBySlot, setSubmittingBySlot] = useState<Record<string, boolean>>({});
   const [stacModalOpen, setStacModalOpen] = useState(false);
   const [stacInitialBbox, setStacInitialBbox] = useState<number[] | null>(null);
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
@@ -137,6 +137,7 @@ export function App() {
     stopSlotStream,
     resetSlotState,
   } = useMultiTaskStreams({
+    activeTaskId: activeContainerId,
     onTaskResumed: handleTaskResumed,
   });
 
@@ -343,7 +344,7 @@ export function App() {
     }
 
     const targetContainerId = targetSlotId || activeWorkspace.containerId;
-    setIsSubmitting(true);
+    setSubmittingBySlot((prev) => ({ ...prev, [targetContainerId]: true }));
 
     // Optimistically record user turn in local state (seconds to match backend time.time())
     setWorkspaceTurns((prev) => ({
@@ -405,7 +406,9 @@ export function App() {
             elapsed: 0,
           },
         }));
-        startSlotStream(targetContainerId, 0);
+        if (!isQueued) {
+          startSlotStream(targetContainerId, 0);
+        }
       } else if (res.type === 'workspace_busy') {
         toast.warning(res.reply || 'Workspace is currently busy');
         setWorkspaceTurns((prev) => ({
@@ -503,7 +506,7 @@ export function App() {
         ],
       }));
     } finally {
-      setIsSubmitting(false);
+      setSubmittingBySlot((prev) => ({ ...prev, [targetContainerId]: false }));
     }
   };
 
@@ -640,6 +643,11 @@ export function App() {
                   tasks={tasks}
                   activeTaskId={activeContainerId}
                   activeWorkspaceName={activeWorkspace?.name || activeContainerId}
+                  isConsoleOpen={!isCollapsed}
+                  onAskAboutFile={(prompt) => {
+                    setIsCollapsed(false);
+                    setInjectedPrompt(prompt);
+                  }}
                   onOpenStacSearchWithAoi={(bbox) => {
                     setStacInitialBbox(bbox);
                     setStacModalOpen(true);
@@ -665,7 +673,7 @@ export function App() {
                   width: isCollapsed ? 48 : panelWidth,
                   transition: isDragging ? 'none' : 'width 240ms cubic-bezier(0.16, 1, 0.3, 1)',
                 }}
-                className="absolute top-0 bottom-0 left-0 z-20 flex bg-card/95 backdrop-blur-md border-r border-border shadow-[12px_0_36px_rgba(0,0,0,0.65)] overflow-hidden"
+                className="absolute top-0 bottom-0 left-0 z-20 flex bg-card border-r border-border shadow-[12px_0_36px_rgba(0,0,0,0.65)] overflow-hidden"
               >
                 {/* When Collapsed: Compact Vertical Status Bar */}
                 {isCollapsed ? (
@@ -728,6 +736,10 @@ export function App() {
                             }
                           }}
                           onSeeOutputs={() => setFocusOutputsNonce((n) => n + 1)}
+                          onAnimateOnGlobe={() => {
+                            setIsCollapsed(true);
+                            setFocusOutputsNonce((n) => n + 1);
+                          }}
                           onOpenTerrain3D={(info) => {
                             setTerrain3DModal({
                               isOpen: true,
@@ -765,8 +777,8 @@ export function App() {
                       onUploadFiles={handleUploadFiles}
                       onPreviewFile={openArtifactPreview}
                       onSubmit={handleSubmitTask}
-                      isSubmitting={isSubmitting}
-                      isRunning={activeTask.status === 'running'}
+                      isSubmitting={Boolean(submittingBySlot[activeContainerId])}
+                      isRunning={activeTask.status === 'running' || activeTask.status === 'queued'}
                       hasActiveWorkspace={Boolean(activeWorkspace)}
                       injectedPrompt={injectedPrompt}
                       onInjectedPromptConsumed={() => setInjectedPrompt(null)}

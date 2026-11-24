@@ -104,6 +104,10 @@ If no local input files are supplied (`files` is `[]`), you must autonomously di
        2. Call `geollm_lib.viz_ts.generate_downsampled_frame(src_tif, frame_png, date_text=..., title=..., cmap=..., metric_label=...)` to create a full colored map with burned-in date banner and legend.
        3. Assemble all per-date PNGs into an animated GIF using `geollm_lib.viz_ts.make_animated_gif(frame_pngs, 'animation.gif')`.
        4. Export `timeline.json` using `geollm_lib.viz_ts.make_timeline_json(dates, frame_pngs, series_values, metric_name=..., unit=...)`! This activates the user's interactive time slider, play/pause controls, and synchronized sparkline graph in the web interface.
+     - REALISTIC BASE-MAP ANIMATIONS (WHEN USER ASKS FOR ANIMATION ON A BASE MAP / SATELLITE IMAGERY):
+       - Build **realistic True-Color RGB frames** (B04/B03/B02 for Sentinel-2 or Red/Green/Blue for Landsat) using consistent cross-date radiometric scaling across ALL dates.
+       - CRITICAL SENTINEL-2 OFFSET: For every Sentinel-2 scene dated `>= 2022-01-25` (or with `BOA_ADD_OFFSET=-1000` / `s2_processing_baseline >= 4.0`), ALWAYS subtract `1000` (`np.clip((band - 1000.0) / 10000.0, 0, 1)`) BEFORE computing RGB composites or spectral indices so post-2022 frames NEVER blow out to white/grey compared to pre-2022 frames!
+       - Link the realistic RGB frames (with subtle, natural translucent highlights rather than opaque garish colormaps) into `timeline.json`, AND save matching borderless georeferenced 3-band uint8 RGB GeoTIFFs (`rgb_frame_<date>.tif`) in `/workspace/output/` so both the Chat panel and 3D Globe display the exact same realistic satellite animation without white borders.
      - TRUE TIME-LAPSE FRAMES: Each animation frame must show the full-screen satellite image or index map for that specific date (Frame 0 = Date 1, Frame 1 = Date 2, etc.), so the user sees the landscape physically transform over time. Never create a static multi-panel storyboard where only text labels or arrows change.
   Only once all deliverables are verified should you output your final textual response.
 
