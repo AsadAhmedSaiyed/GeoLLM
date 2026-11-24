@@ -328,6 +328,12 @@ export interface SSEFinishEvent extends BaseSSEEvent {
   error?: string | null;
 }
 
+export interface SSECustomAGUIEvent extends BaseSSEEvent {
+  type: 'CUSTOM';
+  name: string;
+  value?: Record<string, unknown>;
+}
+
 export type GeoLLMSSEEvent =
   | SSEStartEvent
   | SSEStatusEvent
@@ -354,5 +360,6 @@ export type GeoLLMSSEEvent =
   | SSEVisionFeedbackEvent
   | SSEVisionConsensusDoneEvent
   | SSEArtifactsEvent
-  | SSEFinishEvent;
+  | SSEFinishEvent
+  | SSECustomAGUIEvent;
 

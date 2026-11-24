@@ -850,10 +850,26 @@ class TaskManager:
                 if scratch_out.is_dir():
                     promote_outputs(task_id, scratch_out, self.runs_dir)
 
-            # Emit deliverables and finish
+            # Emit deliverables, AG-UI surface invalidation, and finish
             arts = find_artifacts(rd) if rd else []
             if arts:
                 self._on_step(task_id, {"type": "artifacts", "task_id": task_id, "artifacts": arts}, run_id)
+                try:
+                    from ag_ui.core import CustomEvent, EventType
+                    ag_evt = CustomEvent(
+                        type=EventType.CUSTOM,
+                        name="a2ui_surface_invalidate",
+                        value={"task_id": task_id, "artifact_version": int(time.time() * 1000)},
+                    ).model_dump(mode="json")
+                    ag_evt["task_id"] = task_id
+                except Exception:
+                    ag_evt = {
+                        "type": "CUSTOM",
+                        "name": "a2ui_surface_invalidate",
+                        "task_id": task_id,
+                        "value": {"task_id": task_id, "artifact_version": int(time.time() * 1000)},
+                    }
+                self._on_step(task_id, ag_evt, run_id)
             self._on_step(task_id, {"type": "finish", "task_id": task_id, "status": ts.status, "ok": ts.status in ("done", "partial"), "error": ts.error}, run_id)
 
         except Exception as e:

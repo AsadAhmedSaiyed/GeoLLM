@@ -2140,6 +2140,146 @@ class ExplainPixelPayload(BaseModel):
     band: int = 1
 
 
+class AgUiHudRequest(BaseModel):
+    task_id: str
+    path: str
+    band: int = 1
+    vw: int = 1440
+    vh: int = 900
+    force_refresh: bool = False
+
+
+@app.post("/api/ag-ui/hud")
+async def stream_ag_ui_hud(req: AgUiHudRequest):
+    """
+    Official AG-UI Protocol SSE endpoint (`ag-ui-protocol` EventEncoder) streaming
+    dynamically LLM-authored A2UI v0.9 wire messages (`a2ui-agent-sdk`) for the
+    3 perimeter Bento zones around the 3D Globe (`globe_left`, `globe_bottom`, `globe_right`).
+    """
+    import uuid
+    from ag_ui.core import (
+        CustomEvent,
+        EventType,
+        RunErrorEvent,
+        RunFinishedEvent,
+        RunStartedEvent,
+        StateSnapshotEvent,
+    )
+    from ag_ui.encoder import EventEncoder
+    from harness.a2ui_engine import generate_a2ui_hud
+
+    encoder = EventEncoder()
+    run_id = f"hud_{uuid.uuid4().hex[:10]}"
+    thread_id = req.task_id
+
+    async def event_stream():
+        yield encoder.encode(
+            RunStartedEvent(
+                type=EventType.RUN_STARTED,
+                thread_id=thread_id,
+                run_id=run_id,
+            )
+        )
+        try:
+            ts = task_manager.get_task(req.task_id)
+            run_dir_str = (
+                (ts.state.get("run_dir") if ts else None)
+                or (ts.result.get("run_dir") if (ts and isinstance(ts.result, dict)) else None)
+                or str(RUNS_DIR / req.task_id)
+            )
+            run_dir = Path(run_dir_str)
+            user_question = (
+                (getattr(ts, "question", "") if ts else "")
+                or (ts.state.get("question") if ts else "")
+                or ""
+            )
+            conv_turns = (
+                (getattr(ts, "chat_messages", None) if ts else None)
+                or (ts.state.get("conversation_turns") if ts else None)
+                or []
+            )
+
+            stats_resp = await get_raster_stats(path=req.path, band=req.band)
+            stats_data = json.loads(stats_resp.body)
+            if not stats_data.get("ok"):
+                yield encoder.encode(
+                    RunErrorEvent(
+                        type=EventType.RUN_ERROR,
+                        message=str(stats_data.get("error") or "Failed to read raster stats"),
+                    )
+                )
+                return
+
+            p = resolve_raster_path(req.path)
+            if not p or not p.exists():
+                yield encoder.encode(
+                    RunErrorEvent(
+                        type=EventType.RUN_ERROR,
+                        message=f"Raster file not found: {req.path}",
+                    )
+                )
+                return
+
+            hud = await asyncio.to_thread(
+                generate_a2ui_hud,
+                req.task_id,
+                run_dir,
+                p,
+                req.path,
+                stats_data,
+                req.band,
+                req.vw,
+                req.vh,
+                user_question,
+                conv_turns,
+                req.force_refresh,
+            )
+
+            # 1. Official AG-UI StateSnapshotEvent carrying live data model
+            yield encoder.encode(
+                StateSnapshotEvent(
+                    type=EventType.STATE_SNAPSHOT,
+                    snapshot=hud["data_model"],
+                )
+            )
+            # 2. Official AG-UI CustomEvent carrying A2UI v0.9 wire messages
+            yield encoder.encode(
+                CustomEvent(
+                    type=EventType.CUSTOM,
+                    name="a2ui_messages",
+                    value={
+                        "catalogId": hud["catalogId"],
+                        "messages": hud["wire_messages"],
+                        "meta": hud["meta"],
+                    },
+                )
+            )
+            yield encoder.encode(
+                RunFinishedEvent(
+                    type=EventType.RUN_FINISHED,
+                    thread_id=thread_id,
+                    run_id=run_id,
+                )
+            )
+        except Exception as e:
+            yield encoder.encode(
+                RunErrorEvent(
+                    type=EventType.RUN_ERROR,
+                    message=str(e),
+                )
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.get("/api/tasks/{task_id}/file_hud")
 async def get_task_file_hud(task_id: str, path: str, band: int = 1):
     """
@@ -2547,11 +2687,19 @@ async def explain_task_pixel(task_id: str, payload: ExplainPixelPayload):
             method_obj.get("index") if isinstance(method_obj, dict) else None
         ) or stats_data.get("artifact_description") or stats_data.get("band_description") or "Computed spatial layer"
         unc = rjson.get("uncertainty") if isinstance(rjson.get("uncertainty"), dict) else {}
-        threshold = (
+        raw_thresh = (
             (method_obj.get("water_threshold") if isinstance(method_obj, dict) else None)
+            or (method_obj.get("height_threshold_m") if isinstance(method_obj, dict) else None)
+            or (method_obj.get("threshold") if isinstance(method_obj, dict) else None)
             or unc.get("threshold")
-            or "See workspace methodology"
+            or rjson.get("thresholds")
         )
+        if isinstance(raw_thresh, dict):
+            threshold = ", ".join(f"{k}: {v}" for k, v in list(raw_thresh.items())[:3])
+        elif raw_thresh is not None:
+            threshold = str(raw_thresh)
+        else:
+            threshold = ""
         lims = rjson.get("limitations") or []
         caveat = str(lims[0]) if (isinstance(lims, list) and lims) else "Remote sensing estimate at native pixel resolution."
 

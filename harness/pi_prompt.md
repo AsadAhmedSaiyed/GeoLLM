@@ -87,6 +87,7 @@ If no local input files are supplied (`files` is `[]`), you must autonomously di
 1. When you receive approval, write and run your complete analysis script using `run_geospatial_code`.
 2. Generate all requested GeoTIFF (.tif) and visualization map (.png) deliverables.
 3. Save result.json with statistics and narrative summary.
+4. **Optional Dynamic HUD Authoring (`a2ui-hud` skill)**: You may optionally author `/workspace/output/ui_hud.a2ui` following `harness/skills/a2ui_hud/SKILL.md` (`<a2ui surface="globe_left">`, `<a2ui surface="globe_bottom">`, `<a2ui surface="globe_right">`) to design custom interactive scientific widgets around the 3D Globe. Only include a Time-Series player if the user explicitly requested a time-series or animation.
 
 
 * CRITICAL: Each sandbox execution runs in a fresh, isolated container. Files from previous tool calls do NOT persist across tool calls.

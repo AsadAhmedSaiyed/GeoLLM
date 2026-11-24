@@ -9,18 +9,13 @@ if (typeof maplibregl.setWorkerUrl === 'function') {
 import { TaskState } from '@/types/task';
 import { ArtifactItem } from '@/types/sse';
 import {
-  RasterPixelResponse,
-  FileHudResponse,
   FileHudVectorOption,
   ExplainPixelResponse,
-  TimelinePayload,
   TimelineFrame,
 } from '@/types/geospatial';
 import { api } from '@/services/api';
-import { RasterLegendWidget } from '@/components/RasterLegendWidget';
-import { GlobeHudDock } from '@/components/GlobeHudDock';
-import { GlobeTimelineBar } from '@/components/GlobeTimelineBar';
-import { GlobeControlPanel } from '@/components/GlobeControlPanel';
+import { A2UIBentoHost } from '@/components/a2ui/A2UIBentoHost';
+import type { GeoHudAction } from '@/components/a2ui/geollmCatalog';
 import {
   SquareDashedMousePointer,
   Satellite,
@@ -145,15 +140,9 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   const [overlayLoadingId, setOverlayLoadingId] = useState<string | null>(null);
   const [overlayError, setOverlayError] = useState<string | null>(null);
   const [rasterCmap, setRasterCmap] = useState<string>('viridis');
-  const [customPaletteActive, setCustomPaletteActive] = useState<boolean>(false);
   const [rasterStretch, setRasterStretch] = useState<{ vmin?: number; vmax?: number }>({});
-  const [isInspectMode, setIsInspectMode] = useState<boolean>(false);
-  const [inspectedPixel, setInspectedPixel] = useState<RasterPixelResponse | null>(null);
 
-  // Mission Control HUD state (dynamic per clicked GeoTIFF & workspace)
-  const [hudData, setHudData] = useState<FileHudResponse | null>(null);
-  const [hudLoading, setHudLoading] = useState<boolean>(false);
-  const [timelineData, setTimelineData] = useState<TimelinePayload | null>(null);
+  const [fileTab, setFileTab] = useState<'all' | 'rasters' | 'images' | 'data'>('all');
   const [hiddenClasses, setHiddenClasses] = useState<number[]>([]);
   const [maskBelow, setMaskBelow] = useState<number | null>(null);
   const [maskAbove, setMaskAbove] = useState<number | null>(null);
@@ -422,9 +411,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     requestSeqRef.current += 1;
     setOverlayLoadingId(null);
     setOverlayError(null);
-    setHudData(null);
-    setHudLoading(false);
-    setTimelineData(null);
+    setFileTab('all');
     setHiddenClasses([]);
     setMaskBelow(null);
     setMaskAbove(null);
@@ -613,57 +600,13 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     setHiddenClasses([]);
     setMaskBelow(null);
     setMaskAbove(null);
+    setRasterStretch({});
     setActiveBand(1);
     setHighlightNodata(false);
     setExplainedPixel(null);
-    setCustomPaletteActive(false);
   }, [primaryLayerPath]);
 
-  // Fetch dynamic Generative UI (OpenUI) + Scientific Control spec for the clicked GeoTIFF
-  useEffect(() => {
-    if (!primaryLayerPath) {
-      setHudData(null);
-      setHudLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setHudLoading(true);
-    api
-      .getTaskFileHud(activeTaskId, primaryLayerPath, activeBand)
-      .then((res) => {
-        if (!cancelled) setHudData(res);
-      })
-      .catch((err) => {
-        if (!cancelled) console.warn('Could not load file HUD:', err);
-      })
-      .finally(() => {
-        if (!cancelled) setHudLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTaskId, primaryLayerPath, activeBand]);
-
-  // Fetch workspace timeline.json for on-globe playback (quietly ignored if workspace has no time series)
-  const artifactCount = currentTaskState?.artifacts?.length || 0;
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .getTimeline(activeTaskId)
-      .then((res) => {
-        if (!cancelled && res && Array.isArray(res.frames) && res.frames.length > 1) {
-          setTimelineData(res);
-        } else if (!cancelled) {
-          setTimelineData(null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setTimelineData(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTaskId, artifactCount]);
+  const surfaceVersion = currentTaskState?.surfaceVersion || 0;
 
   const updateActiveRasterImage = useCallback(
     (overrides?: {
@@ -713,7 +656,6 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
 
   const handleColormapChange = (cmap: string) => {
     setRasterCmap(cmap);
-    setCustomPaletteActive(true);
     updateActiveRasterImage({ cmap });
   };
 
@@ -830,14 +772,14 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     }
   };
 
-  // On-globe Time-Series Frame Animation
+  // On-globe Time-Series Frame Animation (driven by dynamic A2UI Time-Series widget when requested)
   const handleTimelineFrameChange = useCallback(
-    (frame: TimelineFrame) => {
+    (frame: TimelineFrame, _idx?: number, timeline?: any) => {
       const map = mapInstanceRef.current;
       if (!map) return;
 
       const coords =
-        timelineData?.coordinates ||
+        timeline?.coordinates ||
         (activeLayersRef.current[0]?.bbox
           ? ([
               [activeLayersRef.current[0].bbox[0], activeLayersRef.current[0].bbox[3]],
@@ -883,11 +825,11 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
             'raster-fade-duration': 0,
           },
         });
-        if (timelineData?.bbox && activeLayersRef.current.length === 0) {
+        if (timeline?.bbox && activeLayersRef.current.length === 0) {
           map.fitBounds(
             [
-              [timelineData.bbox[0], timelineData.bbox[1]],
-              [timelineData.bbox[2], timelineData.bbox[3]],
+              [timeline.bbox[0], timeline.bbox[1]],
+              [timeline.bbox[2], timeline.bbox[3]],
             ],
             { padding: 80, duration: 900 }
           );
@@ -928,7 +870,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         });
       }
     },
-    [timelineData]
+    []
   );
 
   // Explainable AI: Click-to-Explain Pixel on the 3D Globe
@@ -958,55 +900,11 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     map.on('click', onClickExplain);
     return () => {
       map.off('click', onClickExplain);
-      if (map.getCanvas() && !isInspectMode && !aoiMode) {
+      if (map.getCanvas() && !aoiMode) {
         map.getCanvas().style.cursor = '';
       }
     };
-  }, [explainMode, activeTaskId, activeBand, aoiMode, isInspectMode]);
-
-  // Live Pixel Inspection on Hover / Click
-  useEffect(() => {
-    const map = mapInstanceRef.current;
-    if (!map) return;
-
-    if (isInspectMode) {
-      map.getCanvas().style.cursor = 'crosshair';
-    } else {
-      map.getCanvas().style.cursor = '';
-      setInspectedPixel(null);
-    }
-
-    let timeoutId: any = null;
-    const handleMove = (e: maplibregl.MapMouseEvent) => {
-      if (!isInspectMode || activeLayersRef.current.length === 0) return;
-      const active = activeLayersRef.current[0];
-      const rasterPath = active.fullPath;
-      if (!rasterPath) return;
-
-      const lon = e.lngLat.lng;
-      const lat = e.lngLat.lat;
-
-      clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
-        api
-          .getRasterPixel(rasterPath, lon, lat)
-          .then((res) => {
-            setInspectedPixel(res);
-          })
-          .catch(() => {});
-      }, 60);
-    };
-
-    map.on('mousemove', handleMove);
-    map.on('click', handleMove);
-
-    return () => {
-      clearTimeout(timeoutId);
-      map.off('mousemove', handleMove);
-      map.off('click', handleMove);
-      if (map.getCanvas()) map.getCanvas().style.cursor = '';
-    };
-  }, [isInspectMode]);
+  }, [explainMode, activeTaskId, activeBand, aoiMode]);
 
   // Handle explicit artifact overlay request (e.g. from TiffPreviewModal "Overlay on Globe")
   useEffect(() => {
@@ -1194,27 +1092,6 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         </button>
       </div>
 
-      {/* Left Floating Generative UI (OpenUI) File Insights Dock */}
-      <GlobeHudDock
-        hudData={hudData}
-        loading={hudLoading}
-        visible={!isConsoleOpen && Boolean(primaryLayerPath)}
-        onAskAboutFile={onAskAboutFile}
-      />
-
-      {/* Bottom-Center Floating Time-Series / Wavelength Scrubber Bar */}
-      <GlobeTimelineBar
-        timeline={timelineData}
-        stopPlaybackNonce={stopPlaybackNonce}
-        activeBand={activeBand}
-        bandCount={hudData?.controls?.band_count || 1}
-        wavelengthsNm={hudData?.controls?.wavelengths_nm}
-        bandDescriptions={hudData?.controls?.band_descriptions}
-        isHyperspectral={hudData?.controls?.is_hyperspectral}
-        onTimelineFrameChange={handleTimelineFrameChange}
-        onBandChange={handleBandChange}
-      />
-
       {/* Explainable AI Pixel Explanation Floating Card */}
       {(explainLoading || explainedPixel) && (
         <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-[19] w-[340px] max-w-[90vw] bg-card border border-sky-400/50 rounded-lg p-3 shadow-2xl pointer-events-auto text-[11px]">
@@ -1293,370 +1170,464 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         </div>
       )}
 
-      {/* Right-Hand Floating Stack below Top Toolbar */}
-      {(showInspector || activeLayers.length > 0 || workspaceOutputs.length > 0 || overlayError) && (
-        <div className="absolute top-[64px] right-5 z-[18] flex flex-col items-end gap-4 max-h-[calc(100%-84px)] overflow-y-auto no-scrollbar pointer-events-none pb-4">
-          {/* Floating Metadata Inspector Card */}
-          {showInspector && (
-            <div className="w-[280px] bg-card border border-border rounded-lg p-3.5 text-[11.5px] text-muted-foreground shadow-2xl pointer-events-auto shrink-0">
-              <div className="flex items-center justify-between mb-2.5 border-b border-border pb-1.5">
-                <span className="font-bold text-foreground text-xs">Metadata Inspector</span>
-                <button
-                  type="button"
-                  onClick={() => setShowInspector(false)}
-                  className="text-muted-foreground hover:text-foreground px-1"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
-              {currentBbox ? (
-                <>
-                  {/* Geometry Section */}
-                  <div className="mb-3">
-                    <div className="font-bold text-sky-400 text-[10.5px] uppercase tracking-wider mb-1.5">
-                      Geometry
-                    </div>
-                    <div className="flex flex-col gap-1 font-mono text-[10px]">
-                      <div className="flex justify-between">
-                        <span className="text-muted-foreground">Footprint</span>
-                        <span
-                          className="text-foreground max-w-[160px] truncate"
-                          title={footprintStr || ''}
-                        >
-                          {footprintStr}
-                        </span>
-                      </div>
-                      {aoiAreaKm2 && (
-                        <div className="flex justify-between">
-                          <span className="text-muted-foreground">Area</span>
-                          <span className="text-foreground">{aoiAreaKm2} km²</span>
-                        </div>
-                      )}
-                      {centreStr && (
-                        <div className="flex justify-between">
-                          <span className="text-muted-foreground">Centre</span>
-                          <span className="text-foreground">{centreStr}</span>
-                        </div>
-                      )}
-                      {activeCrs && (
-                        <div className="flex justify-between">
-                          <span className="text-muted-foreground">CRS</span>
-                          <span className="text-teal-400">{activeCrs}</span>
-                        </div>
-                      )}
-                      {Boolean(activeScene?.native_resolution_m) && (
-                        <div className="flex justify-between">
-                          <span className="text-muted-foreground">Pixel size</span>
-                          <span className="text-foreground">
-                            {String(activeScene?.native_resolution_m)} m
-                          </span>
-                        </div>
-                      )}
-                    </div>
+      {/* True LLM-Driven A2UI v0.9 + AG-UI 3-Zone Dynamic Bento Grid around the 3D Globe */}
+      <A2UIBentoHost
+        taskId={activeTaskId}
+        rasterPath={primaryLayerPath}
+        band={activeBand}
+        refreshNonce={surfaceVersion}
+        showLeftZone={!isConsoleOpen && Boolean(primaryLayerPath)}
+        activeCmap={rasterCmap}
+        rasterStretch={rasterStretch}
+        maskRange={{
+          min: maskBelow ?? undefined,
+          max: maskAbove ?? undefined,
+        }}
+        hiddenClasses={hiddenClasses}
+        activeVectors={activeVectorIds}
+        highlightNoData={highlightNodata}
+        explainMode={explainMode}
+        stopPlaybackNonce={stopPlaybackNonce}
+        onTimelineFrameChange={handleTimelineFrameChange}
+        onAction={(action: GeoHudAction, dataModel: Record<string, any>) => {
+          const ctx = action.context || {};
+          switch (action.name) {
+            case 'toggle_class':
+              if (typeof ctx.classId === 'number') handleToggleClass(ctx.classId);
+              break;
+            case 'isolate_changes': {
+              const unchangedIds = (dataModel?.classes || [])
+                .filter((c: any) => c.group === 'unchanged' || /unchanged/i.test(String(c.label || '')))
+                .map((c: any) => Number(c.id))
+                .filter((n: number) => !Number.isNaN(n));
+              setHiddenClasses(unchangedIds);
+              updateActiveRasterImage({ hideClasses: unchangedIds });
+              break;
+            }
+            case 'set_mask_below':
+              handleMaskRangeChange(Number(ctx.value), maskAbove);
+              break;
+            case 'set_mask_above':
+              handleMaskRangeChange(maskBelow, Number(ctx.value));
+              break;
+            case 'set_cmap':
+              if (typeof ctx.cmap === 'string') handleColormapChange(ctx.cmap);
+              break;
+            case 'set_stretch_min':
+              handleStretchChange(
+                Number(ctx.value),
+                rasterStretch.vmax ?? Number(dataModel?.raster?.p98 ?? dataModel?.raster?.max ?? 1)
+              );
+              break;
+            case 'set_stretch_max':
+              handleStretchChange(
+                rasterStretch.vmin ?? Number(dataModel?.raster?.p2 ?? dataModel?.raster?.min ?? 0),
+                Number(ctx.value)
+              );
+              break;
+            case 'set_band':
+              if (typeof ctx.band === 'number') handleBandChange(ctx.band);
+              break;
+            case 'toggle_vector': {
+              const path = String(ctx.path || '');
+              if (path) {
+                const vecName = String(ctx.label || path.split('/').pop() || 'Vector');
+                const vecObj: FileHudVectorOption = {
+                  id: path,
+                  name: vecName,
+                  label: vecName,
+                  url: `/api/artifact?path=${encodeURIComponent(path)}`,
+                };
+                void handleToggleVector(vecObj);
+              }
+              break;
+            }
+            case 'toggle_nodata':
+              handleToggleHighlightNodata();
+              break;
+            case 'toggle_explain':
+              setExplainMode((prev) => {
+                if (prev) setExplainedPixel(null);
+                return !prev;
+              });
+              break;
+            case 'reset_filters':
+              handleResetControls();
+              break;
+            case 'ask_ai':
+              if (typeof ctx.prompt === 'string') onAskAboutFile?.(ctx.prompt);
+              break;
+          }
+        }}
+        rightTopContent={
+          showInspector || activeLayers.length > 0 || workspaceOutputs.length > 0 || overlayError ? (
+            <>
+              {/* Floating Metadata Inspector Card */}
+              {showInspector && (
+                <div className="w-full bg-card border border-border rounded-lg p-3 text-[11px] text-muted-foreground shadow-2xl pointer-events-auto shrink-0">
+                  <div className="flex items-center justify-between mb-2 border-b border-border pb-1.5">
+                    <span className="font-semibold text-foreground text-[11.5px]">
+                      Metadata Inspector
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowInspector(false)}
+                      className="text-muted-foreground hover:text-foreground px-1"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
                   </div>
 
-                  {/* Acquisition Section */}
-                  {activeScene && (
-                    <div>
-                      <div className="font-bold text-sky-400 text-[10.5px] uppercase tracking-wider mb-1.5">
-                        Acquisition
-                      </div>
-                      <div className="flex flex-col gap-1 font-mono text-[10px]">
-                        {activeScene.datetime && (
+                  {currentBbox ? (
+                    <>
+                      <div className="mb-2.5">
+                        <div className="font-bold text-sky-400 text-[10px] uppercase tracking-wider mb-1">
+                          Geometry
+                        </div>
+                        <div className="flex flex-col gap-1 font-mono text-[10px]">
                           <div className="flex justify-between">
-                            <span className="text-muted-foreground">Captured</span>
-                            <span className="text-foreground">
-                              {activeScene.datetime.slice(0, 10)}
-                            </span>
-                          </div>
-                        )}
-                        {activeScene.collection && (
-                          <div className="flex justify-between">
-                            <span className="text-muted-foreground">Platform</span>
-                            <span className="text-foreground">{activeScene.collection}</span>
-                          </div>
-                        )}
-                        {activeScene.cloud_cover != null && (
-                          <div className="flex justify-between">
-                            <span className="text-muted-foreground">Cloud cover</span>
-                            <span className="text-foreground">{activeScene.cloud_cover}%</span>
-                          </div>
-                        )}
-                        {activeScene.aoi_coverage_pct != null && (
-                          <div className="flex justify-between">
-                            <span className="text-muted-foreground">AOI Coverage</span>
-                            <span className="text-foreground">
-                              {activeScene.aoi_coverage_pct}%
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="py-4 px-1 text-center text-muted-foreground text-[11px]">
-                  No active selection. Draw a bounding box on the globe to inspect coordinates.
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Workspace Outputs & Analysis Overlays */}
-          {(workspaceOutputs.length > 0 || activeLayers.length > 0 || overlayError) && (
-            <div className="w-[300px] bg-card border border-border rounded-lg p-3.5 shadow-2xl pointer-events-auto flex flex-col shrink-0">
-              <div
-                onClick={() => setOverlaysCollapsed((prev) => !prev)}
-                className={`flex justify-between items-center cursor-pointer select-none ${
-                  overlaysCollapsed ? '' : 'mb-2'
-                }`}
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <Layers className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-                  <span className="font-semibold text-[11.5px] text-foreground truncate">
-                    Analysis Overlays
-                  </span>
-                  {activeWorkspaceName && (
-                    <span
-                      title={activeWorkspaceName}
-                      className="font-mono text-[9.5px] text-muted-foreground truncate max-w-[80px]"
-                    >
-                      · {activeWorkspaceName}
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="font-mono text-[10px] text-sky-400 bg-sky-400/15 px-1.5 py-0.5 rounded-lg">
-                    {workspaceOutputs.length}
-                  </span>
-                  {overlaysCollapsed ? (
-                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                  ) : (
-                    <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
-                  )}
-                </div>
-              </div>
-
-              {!overlaysCollapsed && (
-                <>
-                  {overlayError && (
-                    <div className="mb-2 flex items-start justify-between gap-1.5 bg-red-500/10 border border-red-500/30 px-2 py-1.5 text-[10px] text-red-400">
-                      <span className="inline-flex items-start gap-1 leading-tight">
-                        <AlertTriangle className="h-3 w-3 shrink-0 mt-0.5" />
-                        <span>{overlayError}</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setOverlayError(null)}
-                        className="text-red-400/80 hover:text-red-300 shrink-0"
-                        title="Dismiss"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  )}
-
-                  {activeLayers.length > 0 && (
-                    <div className="mb-2">
-                      <label className="text-[10px] text-muted-foreground flex justify-between mb-1">
-                        <span>Overlay Opacity</span>
-                        <span>{Math.round(layerOpacity * 100)}%</span>
-                      </label>
-                      <input
-                        type="range"
-                        min="0"
-                        max="1"
-                        step="0.05"
-                        value={layerOpacity}
-                        onChange={(e) => {
-                          const val = parseFloat(e.target.value);
-                          setLayerOpacity(val);
-                          const map = mapInstanceRef.current;
-                            if (map) {
-                              activeLayers.forEach((l) => {
-                                if (map.getLayer(l.id)) {
-                                  map.setPaintProperty(l.id, 'raster-opacity', val);
-                                }
-                              });
-                              if (map.getLayer('timeline-anim-layer')) {
-                                map.setPaintProperty(
-                                  'timeline-anim-layer',
-                                  'raster-opacity',
-                                  val
-                                );
-                              }
-                            }
-                        }}
-                        className="w-full accent-teal-500 cursor-pointer"
-                      />
-                    </div>
-                  )}
-
-                  <div className="flex flex-col gap-1.5 max-h-[300px] overflow-y-auto no-scrollbar">
-                    {workspaceOutputs.length === 0 ? (
-                      <div className="py-2 text-center text-[10.5px] text-muted-foreground">
-                        No output files in this workspace yet.
-                      </div>
-                    ) : (
-                      workspaceOutputs.map((art, idx) => {
-                        const { filename, isTiff, isPng, downloadUrl } = getArtifactMeta(
-                          art,
-                          activeTaskId
-                        );
-                        const layerId = `overlay-${activeTaskId}-${filename.replace(
-                          /[^a-zA-Z0-9]/g,
-                          '_'
-                        )}`;
-                        const mountedLayer = activeLayers.find((l) => l.id === layerId);
-                        const isLoading = overlayLoadingId === layerId;
-                        const isInteractive = isTiff || (isPng && Boolean(onPreviewArtifact));
-
-                        return (
-                          <React.Fragment key={`${activeTaskId}-${filename}-${idx}`}>
-                            <div
-                              onClick={() => {
-                                if (isTiff) {
-                                  if (mountedLayer) {
-                                    removeGeoTiffOverlay(layerId);
-                                  } else {
-                                    void loadGeoTiffOverlay(art);
-                                  }
-                                } else if (isPng && onPreviewArtifact) {
-                                  onPreviewArtifact(art);
-                                }
-                              }}
-                              title={
-                                isTiff
-                                  ? mountedLayer
-                                    ? 'Click to deselect and remove from globe'
-                                    : 'Click to load on globe (replaces overlapping raster)'
-                                  : isPng
-                                    ? 'Click to preview image'
-                                    : filename
-                              }
-                              className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg border transition-colors ${
-                                mountedLayer
-                                  ? 'bg-teal-500/15 border-teal-500/40'
-                                  : 'bg-muted border-border'
-                              } ${isInteractive ? 'cursor-pointer hover:border-sky-400/50' : ''}`}
+                            <span className="text-muted-foreground">Footprint</span>
+                            <span
+                              className="text-foreground max-w-[175px] truncate"
+                              title={footprintStr || ''}
                             >
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                {isTiff ? (
-                                  <MapIcon className="h-3 w-3 shrink-0 text-teal-400" />
-                                ) : isPng ? (
-                                  <ImageIcon className="h-3 w-3 shrink-0 text-sky-400" />
-                                ) : (
-                                  <FileText className="h-3 w-3 shrink-0 text-muted-foreground" />
-                                )}
-                                <span className="font-mono text-[10px] text-foreground truncate">
-                                  {filename}
+                              {footprintStr}
+                            </span>
+                          </div>
+                          {aoiAreaKm2 && (
+                            <div className="flex justify-between">
+                              <span className="text-muted-foreground">Area</span>
+                              <span className="text-foreground">{aoiAreaKm2} km²</span>
+                            </div>
+                          )}
+                          {centreStr && (
+                            <div className="flex justify-between">
+                              <span className="text-muted-foreground">Centre</span>
+                              <span className="text-foreground">{centreStr}</span>
+                            </div>
+                          )}
+                          {activeCrs && (
+                            <div className="flex justify-between">
+                              <span className="text-muted-foreground">CRS</span>
+                              <span className="text-teal-400">{activeCrs}</span>
+                            </div>
+                          )}
+                          {Boolean(activeScene?.native_resolution_m) && (
+                            <div className="flex justify-between">
+                              <span className="text-muted-foreground">Pixel size</span>
+                              <span className="text-foreground">
+                                {String(activeScene?.native_resolution_m)} m
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {activeScene && (
+                        <div>
+                          <div className="font-bold text-sky-400 text-[10px] uppercase tracking-wider mb-1">
+                            Acquisition
+                          </div>
+                          <div className="flex flex-col gap-1 font-mono text-[10px]">
+                            {activeScene.datetime && (
+                              <div className="flex justify-between">
+                                <span className="text-muted-foreground">Captured</span>
+                                <span className="text-foreground">
+                                  {activeScene.datetime.slice(0, 10)}
                                 </span>
                               </div>
-
-                              <div
-                                className="flex items-center gap-1 shrink-0"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                {isLoading && (
-                                  <Loader2 className="h-3 w-3 animate-spin text-teal-400" />
-                                )}
-                                {mountedLayer && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => zoomToExtent(mountedLayer.bbox)}
-                                      title="Zoom to raster bounds"
-                                      className="text-teal-400 hover:text-sky-400 p-0.5 transition-colors"
-                                    >
-                                      <Search className="h-3 w-3" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => removeGeoTiffOverlay(mountedLayer.id)}
-                                      title="Deselect & remove from globe"
-                                      className="text-muted-foreground hover:text-rose-400 p-0.5 transition-colors"
-                                    >
-                                      <X className="h-3 w-3" />
-                                    </button>
-                                  </>
-                                )}
-                                {isPng && onPreviewArtifact && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onPreviewArtifact(art)}
-                                    title="Preview image"
-                                    className="text-muted-foreground hover:text-sky-400 p-0.5 transition-colors"
-                                  >
-                                    <Eye className="h-3 w-3" />
-                                  </button>
-                                )}
-                                <a
-                                  href={downloadUrl}
-                                  download={filename}
-                                  title={`Download ${filename}`}
-                                  className="text-muted-foreground hover:text-foreground p-0.5 transition-colors"
-                                >
-                                  <Download className="h-3 w-3" />
-                                </a>
-                              </div>
-                            </div>
-
-                            {/* Dynamic GeoTIFF Legend & Color Controls Embedded Right Below the Selected File */}
-                            {mountedLayer && isTiff && mountedLayer.fullPath && (
-                              <div className="mt-1 mb-1.5 p-2 rounded-lg bg-background/80 border border-teal-500/30 text-xs shadow-inner">
-                                <RasterLegendWidget
-                                  rasterPath={mountedLayer.fullPath}
-                                  activeCmap={rasterCmap}
-                                  onColormapChange={handleColormapChange}
-                                  onStretchChange={handleStretchChange}
-                                  hoverPixel={inspectedPixel}
-                                  isInspectMode={isInspectMode}
-                                  onToggleInspectMode={() => setIsInspectMode((p) => !p)}
-                                  embedded={true}
-                                />
+                            )}
+                            {activeScene.collection && (
+                              <div className="flex justify-between">
+                                <span className="text-muted-foreground">Platform</span>
+                                <span className="text-foreground">{activeScene.collection}</span>
                               </div>
                             )}
-                          </React.Fragment>
-                        );
-                      })
-                    )}
-                  </div>
-                </>
+                            {activeScene.cloud_cover != null && (
+                              <div className="flex justify-between">
+                                <span className="text-muted-foreground">Cloud cover</span>
+                                <span className="text-foreground">{activeScene.cloud_cover}%</span>
+                              </div>
+                            )}
+                            {activeScene.aoi_coverage_pct != null && (
+                              <div className="flex justify-between">
+                                <span className="text-muted-foreground">AOI Coverage</span>
+                                <span className="text-foreground">
+                                  {activeScene.aoi_coverage_pct}%
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="py-3 px-1 text-center text-muted-foreground text-[11px]">
+                      No active selection. Draw a bounding box on the globe to inspect coordinates.
+                    </div>
+                  )}
+                </div>
               )}
-            </div>
-          )}
 
-          {/* Dynamic Scientific Controls Panel directly below Analysis Overlays */}
-          {activeLayers.length > 0 && (
-            <GlobeControlPanel
-              hudData={hudData}
-              loading={hudLoading}
-              activeCmap={rasterCmap}
-              useCustomPalette={customPaletteActive}
-              hiddenClasses={hiddenClasses}
-              onToggleClass={handleToggleClass}
-              maskBelow={maskBelow}
-              maskAbove={maskAbove}
-              onMaskRangeChange={handleMaskRangeChange}
-              activeBand={activeBand}
-              onBandChange={handleBandChange}
-              activeVectorIds={activeVectorIds}
-              onToggleVector={handleToggleVector}
-              highlightNodata={highlightNodata}
-              onToggleHighlightNodata={handleToggleHighlightNodata}
-              explainMode={explainMode}
-              onToggleExplainMode={() => {
-                setExplainMode((prev) => {
-                  if (prev) setExplainedPixel(null);
-                  return !prev;
-                });
-              }}
-              onResetControls={handleResetControls}
-            />
-          )}
-        </div>
-      )}
+              {/* Clean Analysis Overlays File Picker (All | Rasters | Images | Data) */}
+              {(workspaceOutputs.length > 0 || activeLayers.length > 0 || overlayError) && (
+                <div className="w-full bg-card border border-border rounded-lg p-3 shadow-2xl pointer-events-auto flex flex-col shrink-0">
+                  <div
+                    onClick={() => setOverlaysCollapsed((prev) => !prev)}
+                    className={`flex justify-between items-center cursor-pointer select-none ${
+                      overlaysCollapsed ? '' : 'mb-2'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Layers className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                      <span className="font-semibold text-[11.5px] text-foreground truncate">
+                        Analysis Overlays
+                      </span>
+                      {activeWorkspaceName && (
+                        <span
+                          title={activeWorkspaceName}
+                          className="font-mono text-[9.5px] text-muted-foreground truncate max-w-[85px]"
+                        >
+                          · {activeWorkspaceName}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="font-mono text-[10px] text-sky-400 bg-sky-400/15 px-1.5 py-0.5 rounded-md">
+                        {workspaceOutputs.length}
+                      </span>
+                      {overlaysCollapsed ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
+                      )}
+                    </div>
+                  </div>
+
+                  {!overlaysCollapsed &&
+                    (() => {
+                      const categorized = workspaceOutputs.map((art) => {
+                        const meta = getArtifactMeta(art, activeTaskId);
+                        const kind: 'rasters' | 'images' | 'data' = meta.isTiff
+                          ? 'rasters'
+                          : meta.isPng
+                            ? 'images'
+                            : 'data';
+                        return { art, meta, kind };
+                      });
+                      const rasterCount = categorized.filter((x) => x.kind === 'rasters').length;
+                      const imageCount = categorized.filter((x) => x.kind === 'images').length;
+                      const dataCount = categorized.filter((x) => x.kind === 'data').length;
+                      const visibleFiles =
+                        fileTab === 'all'
+                          ? categorized
+                          : categorized.filter((x) => x.kind === fileTab);
+
+                      return (
+                        <>
+                          {overlayError && (
+                            <div className="mb-2 flex items-start justify-between gap-1.5 bg-red-500/10 border border-red-500/30 rounded px-2 py-1.5 text-[10px] text-red-400">
+                              <span className="inline-flex items-start gap-1 leading-tight">
+                                <AlertTriangle className="h-3 w-3 shrink-0 mt-0.5" />
+                                <span>{overlayError}</span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setOverlayError(null)}
+                                className="text-red-400/80 hover:text-red-300 shrink-0"
+                                title="Dismiss"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          )}
+
+                          {activeLayers.length > 0 && (
+                            <div className="mb-2">
+                              <label className="text-[10px] text-muted-foreground font-mono flex justify-between mb-1">
+                                <span className="font-sans">Overlay Opacity</span>
+                                <span className="text-foreground">
+                                  {Math.round(layerOpacity * 100)}%
+                                </span>
+                              </label>
+                              <input
+                                type="range"
+                                min="0"
+                                max="1"
+                                step="0.05"
+                                value={layerOpacity}
+                                onChange={(e) => {
+                                  const val = parseFloat(e.target.value);
+                                  setLayerOpacity(val);
+                                  const map = mapInstanceRef.current;
+                                  if (map) {
+                                    activeLayers.forEach((l) => {
+                                      if (map.getLayer(l.id)) {
+                                        map.setPaintProperty(l.id, 'raster-opacity', val);
+                                      }
+                                    });
+                                    if (map.getLayer('timeline-anim-layer')) {
+                                      map.setPaintProperty(
+                                        'timeline-anim-layer',
+                                        'raster-opacity',
+                                        val
+                                      );
+                                    }
+                                  }
+                                }}
+                                className="w-full accent-teal-500 cursor-pointer h-1.5"
+                              />
+                            </div>
+                          )}
+
+                          {/* Accurate File-Type Filter Tabs: All | Rasters | Images | Data */}
+                          {workspaceOutputs.length > 4 && (
+                            <div className="grid grid-cols-4 gap-1 p-0.5 mb-2 rounded-md bg-muted border border-border text-[10px]">
+                              {(
+                                [
+                                  { id: 'all', label: `All (${workspaceOutputs.length})` },
+                                  { id: 'rasters', label: `Rasters (${rasterCount})` },
+                                  { id: 'images', label: `Images (${imageCount})` },
+                                  { id: 'data', label: `Data (${dataCount})` },
+                                ] as const
+                              ).map((t) => (
+                                <button
+                                  key={t.id}
+                                  type="button"
+                                  onClick={() => setFileTab(t.id)}
+                                  className={`py-1 px-1 rounded font-medium truncate transition-colors ${
+                                    fileTab === t.id
+                                      ? 'bg-card text-sky-400 shadow-sm'
+                                      : 'text-muted-foreground hover:text-foreground'
+                                  }`}
+                                >
+                                  {t.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="flex flex-col gap-1.5 max-h-[210px] overflow-y-auto no-scrollbar">
+                            {visibleFiles.length === 0 ? (
+                              <div className="py-2 text-center text-[10.5px] text-muted-foreground">
+                                No files in this category.
+                              </div>
+                            ) : (
+                              visibleFiles.map(({ art, meta }, idx) => {
+                                const { filename, isTiff, isPng, downloadUrl } = meta;
+                                const layerId = `overlay-${activeTaskId}-${filename.replace(
+                                  /[^a-zA-Z0-9]/g,
+                                  '_'
+                                )}`;
+                                const mountedLayer = activeLayers.find((l) => l.id === layerId);
+                                const isLoading = overlayLoadingId === layerId;
+                                const isInteractive =
+                                  isTiff || (isPng && Boolean(onPreviewArtifact));
+
+                                return (
+                                  <div
+                                    key={`${activeTaskId}-${filename}-${idx}`}
+                                    onClick={() => {
+                                      if (isTiff) {
+                                        if (mountedLayer) {
+                                          removeGeoTiffOverlay(layerId);
+                                        } else {
+                                          void loadGeoTiffOverlay(art);
+                                        }
+                                      } else if (isPng && onPreviewArtifact) {
+                                        onPreviewArtifact(art);
+                                      }
+                                    }}
+                                    title={
+                                      isTiff
+                                        ? mountedLayer
+                                          ? 'Click to deselect and remove from globe'
+                                          : 'Click to load on globe'
+                                        : isPng
+                                          ? 'Click to preview image'
+                                          : filename
+                                    }
+                                    className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-md border transition-colors ${
+                                      mountedLayer
+                                        ? 'bg-teal-500/15 border-teal-500/40'
+                                        : 'bg-muted/80 border-border'
+                                    } ${
+                                      isInteractive ? 'cursor-pointer hover:border-sky-400/50' : ''
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      {isTiff ? (
+                                        <MapIcon className="h-3 w-3 shrink-0 text-teal-400" />
+                                      ) : isPng ? (
+                                        <ImageIcon className="h-3 w-3 shrink-0 text-sky-400" />
+                                      ) : (
+                                        <FileText className="h-3 w-3 shrink-0 text-muted-foreground" />
+                                      )}
+                                      <span className="font-mono text-[10.5px] text-foreground truncate">
+                                        {filename}
+                                      </span>
+                                    </div>
+
+                                    <div
+                                      className="flex items-center gap-1 shrink-0"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      {isLoading && (
+                                        <Loader2 className="h-3 w-3 animate-spin text-teal-400" />
+                                      )}
+                                      {mountedLayer && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => zoomToExtent(mountedLayer.bbox)}
+                                            title="Zoom to raster bounds"
+                                            className="text-teal-400 hover:text-sky-400 p-0.5 transition-colors"
+                                          >
+                                            <Search className="h-3 w-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => removeGeoTiffOverlay(mountedLayer.id)}
+                                            title="Deselect & remove from globe"
+                                            className="text-muted-foreground hover:text-rose-400 p-0.5 transition-colors"
+                                          >
+                                            <X className="h-3 w-3" />
+                                          </button>
+                                        </>
+                                      )}
+                                      {isPng && onPreviewArtifact && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onPreviewArtifact(art)}
+                                          title="Preview image"
+                                          className="text-muted-foreground hover:text-sky-400 p-0.5 transition-colors"
+                                        >
+                                          <Eye className="h-3 w-3" />
+                                        </button>
+                                      )}
+                                      <a
+                                        href={downloadUrl}
+                                        download={filename}
+                                        title={`Download ${filename}`}
+                                        className="text-muted-foreground hover:text-foreground p-0.5 transition-colors"
+                                      >
+                                        <Download className="h-3 w-3" />
+                                      </a>
+                                    </div>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </>
+                      );
+                    })()}
+                </div>
+              )}
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 });

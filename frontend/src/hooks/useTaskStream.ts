@@ -439,6 +439,17 @@ export function reduceTaskSSEEvent(
     };
   }
 
+  // 14b. AG-UI CUSTOM surface invalidation event (live Bento Grid sync on follow-ups)
+  if (eventType === 'CUSTOM') {
+    if ('name' in msg && msg.name === 'a2ui_surface_invalidate') {
+      return {
+        ...prev,
+        surfaceVersion: (prev.surfaceVersion || 0) + 1,
+      };
+    }
+    return prev;
+  }
+
   // 15. All other vision_* events and generic fallback
   const internalEventTypes = new Set([
     'message_update',
@@ -616,6 +627,7 @@ export function useMultiTaskStreams(options?: {
             artifacts: data.artifacts,
             timelineFrames: data.timeline_frames ?? prev[taskId]?.timelineFrames,
             answer: data.answer || prev[taskId]?.answer || null,
+            surfaceVersion: (prev[taskId]?.surfaceVersion || 0) + 1,
           },
         }));
       }

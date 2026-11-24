@@ -101,6 +101,7 @@ export interface TaskState {
   error?: string | null;
   files?: string[];
   run_dir?: string;
+  surfaceVersion?: number;
 }
 
 export interface TaskSummary {

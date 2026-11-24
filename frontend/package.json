@@ -11,6 +11,11 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@a2ui/react": "^0.16.1",
+    "@a2ui/web_core": "^0.16.1",
+    "@ag-ui/client": "^1.0.5",
+    "@ag-ui/core": "^1.0.5",
+    "@openuidev/react-headless": "^0.18.12",
     "@openuidev/react-lang": "^1.1.1",
     "@openuidev/react-ui": "^0.18.9",
     "autoprefixer": "^10.4.20",
@@ -25,7 +30,9 @@
     "sonner": "^1.7.1",
     "tailwind-merge": "^2.6.0",
     "tailwindcss": "^3.4.17",
-    "three": "^0.187.0"
+    "three": "^0.187.0",
+    "zod": "^3.25.76",
+    "zustand": "^5.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",
