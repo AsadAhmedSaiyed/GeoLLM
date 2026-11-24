@@ -521,6 +521,7 @@ export function useTaskStream(taskId: string, initialTask?: Partial<TaskState>) 
           ...prev,
           artifacts: data.artifacts,
           timelineFrames: data.timeline_frames ?? prev.timelineFrames,
+          has3dTerrain: data.has_3d_terrain ?? prev.has3dTerrain,
           answer: data.answer || prev.answer,
         }));
       }
@@ -620,16 +621,27 @@ export function useMultiTaskStreams(options?: {
     try {
       const data = await api.getArtifacts(taskId);
       if (data.artifacts) {
-        setTasks((prev) => ({
-          ...prev,
-          [taskId]: {
-            ...(prev[taskId] || DEFAULT_TASK_STATE),
-            artifacts: data.artifacts,
-            timelineFrames: data.timeline_frames ?? prev[taskId]?.timelineFrames,
-            answer: data.answer || prev[taskId]?.answer || null,
-            surfaceVersion: (prev[taskId]?.surfaceVersion || 0) + 1,
-          },
-        }));
+        setTasks((prev) => {
+          const cur = prev[taskId] || DEFAULT_TASK_STATE;
+          const prevArtNames = (cur.artifacts || [])
+            .map((a) => (typeof a === 'string' ? a : a.name || a.path || ''))
+            .join('|');
+          const nextArtNames = (data.artifacts || [])
+            .map((a) => (typeof a === 'string' ? a : a.name || a.path || ''))
+            .join('|');
+          const artifactsChanged = prevArtNames !== nextArtNames;
+          return {
+            ...prev,
+            [taskId]: {
+              ...cur,
+              artifacts: data.artifacts,
+              timelineFrames: data.timeline_frames ?? cur.timelineFrames,
+              has3dTerrain: data.has_3d_terrain ?? cur.has3dTerrain,
+              answer: data.answer || cur.answer || null,
+              surfaceVersion: artifactsChanged ? (cur.surfaceVersion || 0) + 1 : cur.surfaceVersion || 0,
+            },
+          };
+        });
       }
     } catch {
       // ignore

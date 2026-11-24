@@ -15,6 +15,7 @@ import {
   RotateCcw,
   Layers,
   Search,
+  Mountain,
 } from 'lucide-react';
 
 const COLORMAP_STOPS: Record<string, string[]> = {
@@ -129,7 +130,7 @@ const CardImpl = createBinderlessComponentImplementation(
     const childId = typeof p.child === 'string' ? p.child : undefined;
     const childIds = childId ? [childId] : extractChildIds(p.children);
     return (
-      <div className="pointer-events-auto shrink-0 rounded-xl bg-card border border-border shadow-xl p-3 text-foreground">
+      <div className="pointer-events-auto shrink-0 h-full flex flex-col justify-between rounded-lg bg-card border border-border shadow-2xl p-3 text-foreground">
         {childIds.map((id) => (
           <React.Fragment key={id}>{buildChild(id)}</React.Fragment>
         ))}
@@ -186,7 +187,7 @@ const GridImpl = createBinderlessComponentImplementation(
         ? 'grid-cols-3'
         : 'grid-cols-4';
     return (
-      <div className={`grid ${gridCls} gap-2 items-end min-w-0`}>
+      <div className={`grid ${gridCls} gap-2 items-stretch min-w-0`}>
         {ids.map((id) => (
           <React.Fragment key={id}>{buildChild(id)}</React.Fragment>
         ))}
@@ -198,7 +199,7 @@ const GridImpl = createBinderlessComponentImplementation(
 // 5. Divider
 const DividerImpl = createBinderlessComponentImplementation(
   { name: 'Divider', schema: anySchema },
-  () => <div className="h-px w-full bg-border/80 my-0.5" />
+  () => <div className="h-px w-full bg-border my-0.5" />
 );
 
 // 6. Text
@@ -244,7 +245,7 @@ const BadgeImpl = createBinderlessComponentImplementation(
       teal: 'bg-teal-500/15 text-teal-300 border-teal-500/30',
       amber: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
       rose: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
-      neutral: 'bg-secondary/70 text-muted-foreground border-border',
+      neutral: 'bg-muted text-muted-foreground border-border',
     };
     return (
       <span
@@ -276,12 +277,12 @@ const MetricImpl = createBinderlessComponentImplementation(
       default: 'text-foreground',
     };
     return (
-      <div className="rounded-lg bg-secondary/45 border border-border/80 px-2.5 py-1.5 min-w-0">
+      <div className="rounded-md bg-muted border border-border px-2.5 py-1.5 min-w-0">
         <div className="text-[10px] text-muted-foreground truncate">{label}</div>
         <div className={`text-[13px] font-mono font-semibold truncate mt-0.5 ${valCls[tone] || valCls.sky}`}>
           {value}
         </div>
-        {sub && <div className="text-[9.5px] font-mono text-muted-foreground/80 truncate mt-0.5">{sub}</div>}
+        {sub && <div className="text-[9.5px] font-mono text-muted-foreground truncate mt-0.5">{sub}</div>}
       </div>
     );
   }
@@ -333,12 +334,12 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter..."
-            className="w-full h-6 pl-6 pr-2 rounded-md bg-secondary/60 border border-border text-[10.5px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-teal-500/60"
+            className="w-full h-6 pl-6 pr-2 rounded-md bg-muted border border-border text-[10.5px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-teal-500/60"
           />
         </div>
       )}
 
-      <div className="flex flex-col gap-1 max-h-[148px] overflow-y-auto no-scrollbar">
+      <div className={`flex flex-col gap-1 ${expanded ? 'max-h-[210px] overflow-y-auto no-scrollbar' : ''}`}>
         {visible.map((item: any, idx: number) => {
           const val = Number(item?.value) || 0;
           const pctWidth = Math.max(2, Math.min(100, (Math.abs(val) / maxVal) * 100));
@@ -359,7 +360,7 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
             } else if (isVector) {
               hud.dispatch({
                 name: 'toggle_vector',
-                context: { path: String(item?.path || item?.id), label: item?.label },
+                context: { path: String(item?.path || item?.id), label: item?.label, url: item?.url },
               });
             }
           };
@@ -370,14 +371,14 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
               key={String(item?.id ?? idx)}
               type="button"
               onClick={interactive ? handleClick : undefined}
-              className={`w-full text-left rounded-md px-2 py-1 border transition-colors ${
-                interactive ? 'cursor-pointer hover:bg-secondary/70' : 'cursor-default'
+              className={`w-full text-left rounded-md px-2.5 py-1.5 border transition-colors ${
+                interactive ? 'cursor-pointer hover:border-sky-400/50' : 'cursor-default'
               } ${
                 isClass && isHiddenClass
-                  ? 'opacity-40 bg-secondary/20 border-border/40'
+                  ? 'opacity-40 bg-muted border-border'
                   : isVector && isVectorOn
                   ? 'bg-teal-500/15 border-teal-500/40'
-                  : 'bg-secondary/35 border-border/60'
+                  : 'bg-muted border-border'
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-[10.5px]">
@@ -387,7 +388,7 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
                       className={`w-2.5 h-2.5 rounded-sm border shrink-0 flex items-center justify-center ${
                         (isClass && !isHiddenClass) || (isVector && isVectorOn)
                           ? 'border-teal-400 bg-teal-500/30'
-                          : 'border-muted-foreground/50 bg-transparent'
+                          : 'border-muted-foreground bg-transparent'
                       }`}
                     />
                   )}
@@ -451,7 +452,7 @@ const HistogramImpl = createBinderlessComponentImplementation(
     const maskMax = hud.maskRange.max;
 
     return (
-      <div className="rounded-lg bg-secondary/40 border border-border/70 p-2">
+      <div className="rounded-md bg-muted border border-border p-2">
         <div className="flex items-end gap-1 h-[54px]">
           {bins.map((b, i) => {
             const h = Math.max(6, Math.round(((Number(b.pct) || 0) / maxPct) * 100));
@@ -463,7 +464,7 @@ const HistogramImpl = createBinderlessComponentImplementation(
                 key={i}
                 title={`${b.min}–${b.max} ${unit} (${b.pct}%)`}
                 className={`flex-1 rounded-t-sm transition-opacity ${
-                  dimmed ? 'bg-muted-foreground/25 opacity-35' : 'bg-sky-400/85 hover:bg-teal-400'
+                  dimmed ? 'bg-secondary opacity-35' : 'bg-sky-400/85 hover:bg-teal-400'
                 }`}
                 style={{ height: `${h}%` }}
               />
@@ -528,7 +529,7 @@ const SparkChartImpl = createBinderlessComponentImplementation(
     const activePt = pts[activeIdx];
 
     return (
-      <div className="rounded-lg bg-secondary/40 border border-border/70 p-2">
+      <div className="rounded-md bg-muted border border-border p-2">
         <div className="flex items-center justify-between text-[10px] font-mono mb-1">
           <span className="text-muted-foreground truncate">{title || 'Series'}</span>
           <span className="text-teal-300 font-semibold">
@@ -574,12 +575,12 @@ const CalloutImpl = createBinderlessComponentImplementation(
     const tone = p.tone || 'info';
     const cls =
       tone === 'warn'
-        ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+        ? 'bg-muted border-amber-500/40 text-amber-200'
         : tone === 'neutral'
-        ? 'bg-secondary/45 border-border text-muted-foreground'
-        : 'bg-sky-500/10 border-sky-500/30 text-sky-200';
+        ? 'bg-muted border-border text-muted-foreground'
+        : 'bg-muted border-sky-500/40 text-sky-200';
     return (
-      <div className={`rounded-lg border px-2.5 py-1.5 text-[10.5px] leading-snug ${cls}`}>
+      <div className={`rounded-md border px-2.5 py-1.5 text-[10.5px] leading-snug ${cls}`}>
         <div className="flex items-start gap-1.5">
           {tone === 'warn' ? (
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
@@ -621,6 +622,8 @@ const ButtonImpl = createBinderlessComponentImplementation(
         )
       ) : action?.name === 'reset_filters' ? (
         <RotateCcw className="w-3 h-3 shrink-0" />
+      ) : action?.name === 'open_3d' ? (
+        <Mountain className="w-3 h-3 shrink-0" />
       ) : action?.name === 'ask_ai' ? (
         <Sparkles className="w-3 h-3 shrink-0" />
       ) : null;
@@ -632,9 +635,11 @@ const ButtonImpl = createBinderlessComponentImplementation(
         className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium border transition-colors cursor-pointer ${
           isActive
             ? 'bg-teal-500/25 border-teal-400/60 text-teal-200'
+            : action?.name === 'open_3d'
+            ? 'bg-teal-500/15 border-teal-500/40 text-teal-200 hover:bg-teal-500/25'
             : action?.name === 'ask_ai'
             ? 'bg-sky-500/15 border-sky-500/35 text-sky-200 hover:bg-sky-500/25'
-            : 'bg-secondary/65 border-border text-foreground hover:bg-secondary'
+            : 'bg-muted border-border text-foreground hover:bg-secondary'
         }`}
       >
         {icon}
@@ -751,7 +756,7 @@ const ChoicePickerImpl = createBinderlessComponentImplementation(
 
     if (isSpeed) {
       return (
-        <div className="inline-flex items-center gap-1 rounded-lg bg-secondary/60 border border-border p-0.5">
+        <div className="inline-flex items-center gap-1 rounded-md bg-muted border border-border p-0.5">
           {options.map((opt) => (
             <button
               key={opt.value}
@@ -788,7 +793,7 @@ const ChoicePickerImpl = createBinderlessComponentImplementation(
         </div>
         {isCmap && COLORMAP_GRADIENTS[currentValue] && (
           <div
-            className="h-2 w-full rounded-full border border-border/70 shadow-inner"
+            className="h-2 w-full rounded-full border border-border shadow-inner"
             style={{ background: COLORMAP_GRADIENTS[currentValue] }}
           />
         )}

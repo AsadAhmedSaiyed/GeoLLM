@@ -49,22 +49,17 @@ def _groq(messages, retry=True):
               "max_tokens": 2048, "reasoning_effort": "low"},
         timeout=60,
     )
-    if r.status_code == 429:
-        raise RuntimeError("Groq rate limit reached (429). Wait a moment and try again.")
-    if r.status_code == 400 and "tool_use_failed" in r.text and retry:
-        patched = [dict(m) for m in messages]
-        patched[0]["content"] += _NO_TOOLS
-        return _groq(patched, retry=False)
-    if r.status_code == 413 and retry:
-        # Payload exceeded Groq TPM limit; keep system prompt + last user message only and retry
-        sys_msg = [m for m in messages if m.get("role") == "system"][:1]
-        last_user = [m for m in messages if m.get("role") == "user"][-1:]
-        if sys_msg and last_user:
-            return _groq(sys_msg + last_user, retry=False)
     if r.status_code != 200:
-        # Automatic fallback to OpenRouter if Groq key is rejected or service errors
+        # Automatic fallback to OpenRouter if Groq rate-limits (429), key is rejected, or service errors
         if os.environ.get("OPENROUTER_API_KEY"):
-            return llm._openrouter(messages, show=False, stream=False)
+            ui_model = (
+                os.environ.get("GEOLLM_UI_MODEL")
+                or os.environ.get("GEOLLM_VISION_MODEL")
+                or "google/gemini-2.5-flash"
+            )
+            return llm._openrouter(messages, show=False, model=ui_model, stream=False)
+        if r.status_code == 429:
+            raise RuntimeError("Groq rate limit reached (429). Wait a moment and try again.")
         raise RuntimeError(f"Groq error {r.status_code}: {r.text[:300]}")
     text = (r.json()["choices"][0]["message"].get("content") or "").strip()
     if not text:

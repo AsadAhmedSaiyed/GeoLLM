@@ -622,7 +622,10 @@ export function App() {
         capacity={containerCapacity}
         onSelectWorkspace={(id) => {
           setActiveWorkspaceId(id);
-          setIsCollapsed(false);
+          const ws = workspaces.find((w) => w.id === id);
+          const cid = ws ? ws.containerId : 'task_1';
+          const hasOutputs = (tasks[cid]?.artifacts || []).length > 0;
+          setIsCollapsed(hasOutputs);
         }}
         onCreateWorkspace={handleCreateWorkspace}
         onDeleteWorkspace={handleDeleteWorkspace}
@@ -664,6 +667,15 @@ export function App() {
                   onPreviewArtifact={openArtifactPreview}
                   focusOutputsNonce={focusOutputsNonce}
                   flyToBbox={globeFlyToBbox}
+                  onOpenTerrain3D={(tid) => {
+                    setTerrain3DModal({
+                      isOpen: true,
+                      taskId: tid,
+                      payloadUrl: `/api/runs/${encodeURIComponent(tid)}/terrain_3d.json`,
+                      availableTextures: [],
+                      title: `3D Terrain · ${activeWorkspace?.name || tid}`,
+                    });
+                  }}
                 />
               </div>
 

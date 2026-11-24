@@ -49,6 +49,7 @@ export interface GlobeViewProps {
   onPreviewArtifact?: (artifact: string | ArtifactItem) => void;
   focusOutputsNonce?: number;
   flyToBbox?: number[] | null;
+  onOpenTerrain3D?: (taskId: string) => void;
 }
 
 interface ActiveOverlayLayer {
@@ -125,6 +126,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   onPreviewArtifact,
   focusOutputsNonce = 0,
   flyToBbox = null,
+  onOpenTerrain3D,
 }) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<maplibregl.Map | null>(null);
@@ -592,6 +594,28 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     },
     [activeTaskId]
   );
+
+  // Auto-load the primary thematic GeoTIFF when switching to or finishing a workspace with outputs
+  const autoMountedTaskRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (activeLayers.length > 0) return;
+    if (autoMountedTaskRef.current === `${activeTaskId}:${workspaceOutputs.length}`) return;
+
+    const tiffItems = workspaceOutputs.filter((art) => getArtifactMeta(art, activeTaskId).isTiff);
+    if (tiffItems.length === 0) return;
+
+    // Prefer thematic outputs (change, transition, landcover, accumulation, corridor, index) over raw rgb_frame base maps
+    const primaryTiff =
+      tiffItems.find((art) => {
+        const fn = getArtifactMeta(art, activeTaskId).filename.toLowerCase();
+        return !fn.includes('rgb_frame') && !fn.includes('truecolor_frame');
+      }) || tiffItems[0];
+
+    if (primaryTiff) {
+      autoMountedTaskRef.current = `${activeTaskId}:${workspaceOutputs.length}`;
+      void loadGeoTiffOverlay(primaryTiff);
+    }
+  }, [activeTaskId, workspaceOutputs, activeLayers.length, loadGeoTiffOverlay]);
 
   const primaryLayerPath = activeLayers[0]?.fullPath || null;
 
@@ -1173,10 +1197,12 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
       {/* True LLM-Driven A2UI v0.9 + AG-UI 3-Zone Dynamic Bento Grid around the 3D Globe */}
       <A2UIBentoHost
         taskId={activeTaskId}
+        workspaceName={activeWorkspaceName || activeTaskId}
+        hasWorkspaceOutputs={workspaceOutputs.length > 0 || Boolean(primaryLayerPath)}
         rasterPath={primaryLayerPath}
         band={activeBand}
         refreshNonce={surfaceVersion}
-        showLeftZone={!isConsoleOpen && Boolean(primaryLayerPath)}
+        showLeftZone={!isConsoleOpen}
         activeCmap={rasterCmap}
         rasterStretch={rasterStretch}
         maskRange={{
@@ -1236,7 +1262,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                   id: path,
                   name: vecName,
                   label: vecName,
-                  url: `/api/artifact?path=${encodeURIComponent(path)}`,
+                  url: typeof ctx.url === 'string' && ctx.url ? ctx.url : `/${path.replace(/^\/+/, '')}`,
                 };
                 void handleToggleVector(vecObj);
               }
@@ -1256,6 +1282,9 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
               break;
             case 'ask_ai':
               if (typeof ctx.prompt === 'string') onAskAboutFile?.(ctx.prompt);
+              break;
+            case 'open_3d':
+              onOpenTerrain3D?.(activeTaskId);
               break;
           }
         }}

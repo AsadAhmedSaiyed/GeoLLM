@@ -17,6 +17,8 @@ import { TimelineFrame } from '@/types/geospatial';
 
 export interface A2UIBentoHostProps {
   taskId: string | null;
+  workspaceName?: string;
+  hasWorkspaceOutputs?: boolean;
   rasterPath: string | null;
   band: number;
   refreshNonce: number;
@@ -39,6 +41,8 @@ export interface A2UIBentoHostProps {
 
 export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
   taskId,
+  workspaceName,
+  hasWorkspaceOutputs = false,
   rasterPath,
   band,
   refreshNonce,
@@ -63,6 +67,28 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
   const [surfaces, setSurfaces] = useState<Record<string, SurfaceModel<ReactCatalogComponent>>>({});
   const [surfaceVersion, setSurfaceVersion] = useState(0);
   const [forceRefreshCount, setForceRefreshCount] = useState(0);
+  const [viewportBucket, setViewportBucket] = useState(() =>
+    typeof window !== 'undefined'
+      ? `${Math.floor(window.innerWidth / 180)}x${Math.floor(window.innerHeight / 140)}`
+      : '8x6'
+  );
+
+  // Re-layout responsively when viewport bucket changes
+  useEffect(() => {
+    let t: number | undefined;
+    const onResize = () => {
+      window.clearTimeout(t);
+      t = window.setTimeout(() => {
+        const next = `${Math.floor(window.innerWidth / 180)}x${Math.floor(window.innerHeight / 140)}`;
+        setViewportBucket((prev) => (prev === next ? prev : next));
+      }, 250);
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.clearTimeout(t);
+      window.removeEventListener('resize', onResize);
+    };
+  }, []);
 
   // Dynamic Time-Series playback state (ONLY active when LLM generated a time-series card)
   const [timelinePlaying, setTimelinePlaying] = useState(false);
@@ -98,7 +124,7 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
 
   // Stream official AG-UI SSE events from POST /api/ag-ui/hud -> feed A2UI v0.9 MessageProcessor
   useEffect(() => {
-    if (!taskId || !rasterPath) {
+    if (!taskId || (!rasterPath && !hasWorkspaceOutputs)) {
       setSurfaces({});
       setDataModel({});
       setMeta({});
@@ -137,7 +163,7 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
           headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
           body: JSON.stringify({
             task_id: taskId,
-            path: rasterPath,
+            path: rasterPath || '',
             band,
             vw: window.innerWidth || 1440,
             vh: window.innerHeight || 900,
@@ -213,7 +239,7 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
       controller.abort();
       sub.unsubscribe();
     };
-  }, [taskId, rasterPath, band, refreshNonce, forceRefreshCount]);
+  }, [taskId, rasterPath, hasWorkspaceOutputs, band, refreshNonce, forceRefreshCount, viewportBucket]);
 
   const dispatch = useMemo(
     () => (action: GeoHudAction) => {
@@ -285,25 +311,37 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
   const leftSurface = surfaces['globe_left'];
   const bottomSurface = surfaces['globe_bottom'];
   const rightSurface = surfaces['globe_right'];
-  const hasActiveRaster = Boolean(taskId && rasterPath);
+  const hasActiveDashboard = Boolean(
+    taskId && (rasterPath || hasWorkspaceOutputs || leftSurface || bottomSurface || rightSurface)
+  );
 
   return (
     <GeoHudContext.Provider value={hudLiveState}>
-      {/* 1. LEFT PERIMETER ZONE (`globe_left`) */}
-      {showLeftZone && hasActiveRaster && (
+      {/* 1. LEFT SEMANTIC ZONE (`globe_left`: metrics, analysis, findings) */}
+      {showLeftZone && hasActiveDashboard && (
         <div
-          className={`fixed left-[64px] top-[58px] bottom-3 z-20 pointer-events-none flex flex-col gap-2 transition-all duration-200 ${
-            leftCollapsed ? 'w-[42px]' : 'w-[316px]'
+          className={`fixed left-[60px] top-[58px] bottom-3 z-20 pointer-events-none flex flex-col gap-2 transition-all duration-200 ${
+            leftCollapsed ? 'w-[42px]' : 'w-[clamp(276px,21vw,332px)]'
           }`}
         >
-          {/* Compact header bar */}
-          <div className="pointer-events-auto flex items-center justify-between rounded-xl bg-card border border-border px-2.5 py-1.5 shadow-lg">
+          {/* Compact workspace-level header bar */}
+          <div className="pointer-events-auto flex items-center justify-between rounded-lg bg-card border border-border px-3 py-2 shadow-2xl shrink-0">
             {!leftCollapsed && (
               <div className="flex items-center gap-1.5 min-w-0">
                 <Sparkles className="w-3.5 h-3.5 text-teal-400 shrink-0" />
-                <span className="text-[11px] font-mono text-foreground truncate">
-                  A2UI · {meta.file_name || rasterPath?.split('/').pop()}
+                <span className="text-[11px] font-semibold text-foreground truncate">
+                  {workspaceName || taskId}
                 </span>
+                {(meta.raster_title || meta.file_name) && (
+                  <span className="text-[10px] font-mono text-sky-400 truncate">
+                    · {meta.raster_title || meta.file_name}
+                  </span>
+                )}
+                {meta.zone_counts?.total ? (
+                  <span className="text-[9.5px] font-mono text-muted-foreground shrink-0">
+                    ({meta.zone_counts.total}w)
+                  </span>
+                ) : null}
               </div>
             )}
             <div className="flex items-center gap-1 shrink-0">
@@ -339,13 +377,13 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
           {!leftCollapsed && (
             <div className="flex-1 overflow-y-auto no-scrollbar space-y-2 pb-1">
               {loading && !leftSurface && (
-                <div className="pointer-events-auto rounded-xl bg-card border border-border p-3 flex items-center gap-2 text-[11px] text-muted-foreground">
+                <div className="pointer-events-auto rounded-lg bg-card border border-border shadow-2xl p-3 flex items-center gap-2 text-[11px] text-muted-foreground">
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-400" />
-                  <span>Composing dynamic A2UI widgets...</span>
+                  <span>Composing scientific widgets...</span>
                 </div>
               )}
               {error && (
-                <div className="pointer-events-auto rounded-xl bg-card border border-rose-500/40 p-2.5 text-[11px] text-rose-300">
+                <div className="pointer-events-auto rounded-lg bg-card border border-rose-500/40 shadow-2xl p-2.5 text-[11px] text-rose-300">
                   {error}
                 </div>
               )}
@@ -355,21 +393,26 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
         </div>
       )}
 
-      {/* 2. LOWER-MIDDLE HORIZONTAL SHELF (`globe_bottom`) — Sleek single-row shelf */}
-      {hasActiveRaster && bottomSurface && (
+      {/* 2. BOTTOM SEMANTIC ZONE (`globe_bottom`: temporal, comparison, wide visualizations — NO clipped scrollbox!) */}
+      {hasActiveDashboard && bottomSurface && (
         <div
-          className={`fixed bottom-3 z-20 pointer-events-none transition-all duration-200 ${
-            showLeftZone && !leftCollapsed ? 'left-[392px]' : 'left-[80px]'
-          } right-[344px] max-h-[205px] overflow-y-auto no-scrollbar`}
+          style={{
+            left:
+              showLeftZone && !leftCollapsed
+                ? 'calc(60px + clamp(276px, 21vw, 332px) + 12px)'
+                : '76px',
+            right: 'calc(16px + clamp(276px, 21vw, 332px) + 12px)',
+          }}
+          className="fixed bottom-3 z-20 pointer-events-none transition-all duration-200"
         >
           <A2uiSurface key={`bottom_${surfaceVersion}`} surface={bottomSurface} />
         </div>
       )}
 
-      {/* 3. RIGHT PERIMETER ZONE (Analysis Overlays + `globe_right`) */}
-      <div className="fixed top-[58px] right-4 bottom-3 w-[316px] z-20 pointer-events-none flex flex-col gap-2 overflow-y-auto no-scrollbar pb-1">
+      {/* 3. RIGHT SEMANTIC ZONE (Analysis Overlays + `globe_right`: legends, controls, metadata) */}
+      <div className="fixed top-[58px] right-4 bottom-3 w-[clamp(276px,21vw,332px)] z-20 pointer-events-none flex flex-col gap-2 overflow-y-auto no-scrollbar pb-1">
         {rightTopContent}
-        {hasActiveRaster && rightSurface && (
+        {hasActiveDashboard && rightSurface && (
           <div className="shrink-0">
             <A2uiSurface key={`right_${surfaceVersion}`} surface={rightSurface} />
           </div>

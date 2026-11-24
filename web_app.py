@@ -472,6 +472,7 @@ async def list_tasks():
             "task_id": tid,
             "status": ts.status,
             "question": ts.question,
+            "files": list(ts.files or []),
             "step": ts.step,
             "error": ts.error,
             "elapsed": round((ts.ended or time.time()) - ts.started, 1) if ts.started else 0,
@@ -640,7 +641,12 @@ async def reset_task(task_id: str):
                 events_file.unlink()
             except Exception:
                 pass
-        # Ensure 3D visualization caches are purged on slot reset
+        # Ensure 3D visualization and dynamic A2UI HUD caches are purged on slot reset
+        try:
+            from harness.a2ui_engine import clear_workspace_hud_cache
+            clear_workspace_hud_cache(task_id)
+        except Exception:
+            pass
         for fname in ("terrain_3d.json", "lidar_3d.json", "orthophoto.png"):
             for f in ws_path.rglob(fname):
                 if f.is_file():
@@ -669,350 +675,19 @@ async def reset_task(task_id: str):
 
 @app.get("/api/runs/{task_id}/timeline.json")
 async def get_timeline(task_id: str):
+    """Serve enriched timeline.json (or synthesized multi-date GeoTIFF sequence) via shared timeline_service."""
+    from harness.timeline_service import load_enriched_timeline
+
     ts = task_manager.get_task(task_id)
     if not ts:
         return JSONResponse({"error": "Task not found"}, status_code=404)
     run_dir = ts.state.get("run_dir") or (ts.result.get("run_dir") if ts.result else None) or str(RUNS_DIR / task_id)
     if not run_dir:
         return JSONResponse({"error": "No run_dir"}, status_code=404)
-    p = Path(run_dir)
-    cands = sorted(p.rglob("timeline.json"), key=lambda x: str(x), reverse=True)
-    if not cands:
-        cands = sorted(p.rglob("*timeline*.json"), key=lambda x: str(x), reverse=True)
-    if cands and cands[0].exists():
-        try:
-            chosen_tl = cands[0]
-            data = json.loads(chosen_tl.read_text(encoding="utf-8"))
-            timeline_dir = chosen_tl.parent
-            try:
-                rel_base = timeline_dir.relative_to(Path.cwd()).as_posix()
-            except ValueError:
-                parts = timeline_dir.parts
-                idx = parts.index("runs") if "runs" in parts else 0
-                rel_base = "/".join(parts[idx:])
 
-            # Check if there is an animated .gif in the attempt outputs or run directory
-            gif_cands = sorted(timeline_dir.glob("*.gif")) or sorted(p.rglob("*.gif"), key=lambda x: str(x), reverse=True)
-            gif_stem = gif_cands[0].stem if gif_cands else "animation"
-            if gif_cands:
-                try:
-                    gif_rel = "/" + gif_cands[0].relative_to(Path.cwd()).as_posix()
-                except ValueError:
-                    parts = gif_cands[0].parts
-                    idx = parts.index("runs") if "runs" in parts else 0
-                    gif_rel = "/" + "/".join(parts[idx:])
-                try:
-                    gif_rel = f"{gif_rel}?v={int(gif_cands[0].stat().st_mtime_ns)}"
-                except Exception:
-                    pass
-                data["gif_url"] = gif_rel
-
-            # Dynamically resolve png_url & intelligently pair each frame with its georeferenced GeoTIFF
-            # without assuming any hardcoded date format (works for YYYY, YYYY-MM, YYYY-MM-DD,
-            # YYYYMMDD, sequential indices, etc.).
-            import re
-            all_tifs = sorted(timeline_dir.glob("*.tif"))
-            n_frames = len(data.get("frames", []))
-
-            template_groups: dict = {}
-            for tf in all_tifs:
-                stem = tf.stem.lower()
-                if any(tok in stem for tok in ("change", "diff", "transition", "trend", "loss", "gain", "endpoint", "summary")):
-                    continue
-                tmpl = re.sub(r"\d+", "#", stem)
-                if "#" in tmpl:
-                    template_groups.setdefault(tmpl, []).append(tf)
-
-            def _natural_key(path_obj: Path):
-                return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path_obj.stem)]
-
-            best_series: list = []
-            if template_groups:
-                def _is_rgb_group(grp: list) -> bool:
-                    s = grp[0].stem.lower()
-                    return any(k in s for k in ("rgb", "truecolor", "true_color", "natural_color"))
-
-                ranked_groups = sorted(
-                    template_groups.values(),
-                    key=lambda grp: (
-                        0 if len(grp) == n_frames else 1,
-                        0 if _is_rgb_group(grp) else 1,
-                        abs(len(grp) - n_frames),
-                        -len(grp),
-                    ),
-                )
-                if ranked_groups and len(ranked_groups[0]) >= 2:
-                    best_series = sorted(ranked_groups[0], key=_natural_key)
-
-            candidate_pool = best_series if best_series else all_tifs
-
-            def _match_tif_for_frame(fr_obj: dict, fr_idx: int) -> Optional[Path]:
-                if not candidate_pool:
-                    return None
-                raw_date = str(fr_obj.get("date") or fr_obj.get("year") or "").strip()
-                raw_file = Path(str(fr_obj.get("file") or "")).stem
-                raw_label = str(fr_obj.get("label") or "")
-
-                tokens: list = []
-                date_part = raw_date.split("T")[0].split(" ")[0]
-                if date_part:
-                    tokens.append((date_part, 100))
-                    compact = re.sub(r"[^0-9]", "", date_part)
-                    if len(compact) >= 6:
-                        tokens.append((compact, 95))
-                    parts_dt = [pt for pt in re.split(r"[^0-9A-Za-z]+", date_part) if pt]
-                    if len(parts_dt) >= 2:
-                        tokens.append((f"{parts_dt[0]}-{parts_dt[1]}", 80))
-                        tokens.append((f"{parts_dt[0]}_{parts_dt[1]}", 80))
-                        tokens.append((f"{parts_dt[0]}{parts_dt[1]}", 75))
-                    if parts_dt and len(parts_dt[0]) == 4 and parts_dt[0].isdigit():
-                        tokens.append((parts_dt[0], 60))
-
-                for src_txt, base_w in ((raw_file, 55), (raw_label, 40)):
-                    for m in re.findall(r"\d{4}[-_]\d{2}[-_]\d{2}|\d{4}[-_]\d{2}|\d{4}", src_txt):
-                        tokens.append((m, base_w + len(m)))
-
-                best_tf = None
-                best_score = 0
-                for tf in candidate_pool:
-                    name_l = tf.stem.lower()
-                    years_in_name = set(re.findall(r"(?:19|20)\d{2}", name_l))
-                    score = 0
-                    for tok, w in tokens:
-                        tok_l = tok.lower()
-                        if not tok_l:
-                            continue
-                        if re.search(rf"(?<![0-9]){re.escape(tok_l)}(?![0-9])", name_l):
-                            score = max(score, w)
-                    if len(years_in_name) >= 2:
-                        score -= 40
-                    if score > best_score:
-                        best_score = score
-                        best_tf = tf
-
-                if best_tf is not None:
-                    return best_tf
-                if best_series and len(best_series) == n_frames and 0 <= fr_idx < len(best_series):
-                    return best_series[fr_idx]
-                return None
-
-            normalized_frames = []
-            dates = data.get("dates", [])
-            series_values = data.get("series_values", [])
-            for i, frame in enumerate(data.get("frames", [])):
-                if isinstance(frame, str):
-                    fname = Path(frame).name
-                    frame_obj = {
-                        "index": i,
-                        "file": fname,
-                        "date": dates[i] if i < len(dates) else None,
-                        "value": series_values[i] if i < len(series_values) else None,
-                        "label": f"{dates[i] if i < len(dates) else fname}: {series_values[i] if i < len(series_values) else ''}".strip(),
-                    }
-                elif isinstance(frame, dict):
-                    frame_obj = dict(frame)
-                    fname = frame_obj.get("file") or ""
-                else:
-                    continue
-
-                # If no file was explicitly specified in frame dict (e.g. Gaza Task 3),
-                # synthesize or discover the frame PNG
-                if not fname:
-                    frame_date = str(frame_obj.get("date") or frame_obj.get("year") or "")[:10]
-                    matched_png = None
-                    if frame_date:
-                        date_candidates = [
-                            f.name for f in timeline_dir.glob("*.png")
-                            if frame_date in f.name
-                        ]
-                        if date_candidates:
-                            matched_png = date_candidates[0]
-                    if not matched_png and gif_cands:
-                        matched_png = f"{gif_stem}_frame_{i}.png"
-                    fname = matched_png or f"frame_{i}.png"
-                    frame_obj["file"] = fname
-
-                frame_fname = Path(fname).name if fname else ""
-                if frame_fname and (timeline_dir / frame_fname).exists():
-                    try:
-                        mtime_ns = int((timeline_dir / frame_fname).stat().st_mtime_ns)
-                        frame_obj["png_url"] = f"/{rel_base}/{frame_fname}?v={mtime_ns}"
-                    except Exception:
-                        frame_obj["png_url"] = f"/{rel_base}/{frame_fname}"
-                elif frame_fname:
-                    frame_obj["png_url"] = f"/api/tasks/{task_id}/artifacts/{frame_fname}"
-
-                matched_tif = _match_tif_for_frame(frame_obj, i)
-                if matched_tif is not None:
-                    try:
-                        tif_rel = matched_tif.relative_to(Path.cwd()).as_posix()
-                    except ValueError:
-                        tif_rel = str(matched_tif)
-                    frame_obj["raster_path"] = tif_rel
-                normalized_frames.append(frame_obj)
-            data["frames"] = normalized_frames
-
-            # Attach WGS84 bounds & 4-corner coordinates for direct 3D Globe projection
-            ref_tifs = sorted(timeline_dir.glob("*.tif")) or sorted(p.rglob("*.tif"))
-            if ref_tifs:
-                try:
-                    import rasterio
-                    from rasterio.warp import transform, transform_bounds
-                    with rasterio.open(ref_tifs[0]) as src:
-                        b = src.bounds
-                        wb = transform_bounds(src.crs, "EPSG:4326", *b)
-                        lons, lats = transform(
-                            src.crs,
-                            "EPSG:4326",
-                            [b.left, b.right, b.right, b.left],
-                            [b.top, b.top, b.bottom, b.bottom],
-                        )
-                    data["bbox"] = [float(wb[0]), float(wb[1]), float(wb[2]), float(wb[3])]
-                    data["coordinates"] = [
-                        [float(lons[0]), float(lats[0])],  # top-left
-                        [float(lons[1]), float(lats[1])],  # top-right
-                        [float(lons[2]), float(lats[2])],  # bottom-right
-                        [float(lons[3]), float(lats[3])],  # bottom-left
-                    ]
-                except Exception:
-                    pass
-            return JSONResponse(data)
-        except Exception as e:
-            return JSONResponse({"error": f"Invalid timeline.json: {e}"}, status_code=500)
-
-    # Dynamic fallback: if the agent produced a multi-date GeoTIFF series (e.g. water_mask_YYYY-MM-DD.tif)
-    # without writing timeline.json, synthesize the timeline & chart metrics automatically from the GeoTIFFs + CSV.
-    try:
-        import csv
-        import re
-        for out_dir in (p / "outputs", p / "scratch" / "outputs"):
-            if not out_dir.is_dir():
-                continue
-            tifs = sorted(out_dir.glob("*.tif"))
-            groups: dict = {}
-            for tf in tifs:
-                stem = tf.stem.lower()
-                if any(tok in stem for tok in ("change", "diff", "transition", "trend", "loss", "gain", "endpoint", "summary")):
-                    continue
-                tmpl = re.sub(r"\d+", "#", stem)
-                if "#" in tmpl:
-                    groups.setdefault(tmpl, []).append(tf)
-            series_lists = [g for g in groups.values() if len(g) >= 2]
-            if not series_lists:
-                continue
-            def _is_rgb_series(grp: list) -> bool:
-                s = grp[0].stem.lower()
-                return any(k in s for k in ("rgb", "truecolor", "true_color", "natural_color"))
-
-            best_grp = sorted(
-                series_lists,
-                key=lambda g: (0 if _is_rgb_series(g) else 1, -len(g)),
-            )[0]
-            series_tifs = sorted(
-                best_grp,
-                key=lambda fp: [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", fp.stem)],
-            )
-
-            # Optional: enrich with numeric time-series values from a sibling CSV
-            csv_values: dict = {}
-            metric_name = ""
-            unit = ""
-            for csv_path in sorted(out_dir.glob("*.csv")):
-                try:
-                    with csv_path.open("r", encoding="utf-8", errors="ignore") as cf:
-                        rows = list(csv.DictReader(cf))
-                    if not rows or not rows[0]:
-                        continue
-                    cols = list(rows[0].keys())
-                    date_col = next((c for c in cols if any(k in c.lower() for k in ("date", "time", "year", "period"))), cols[0])
-                    # Pick primary numeric metric column (prefer area/mean/index, avoid change/pct/count/pixel)
-                    val_col = None
-                    for c in cols:
-                        if c == date_col:
-                            continue
-                        cl = c.lower()
-                        if any(skip in cl for skip in ("change", "delta", "valid_pixel", "pixel_area", "threshold", "pixels", "count")):
-                            continue
-                        try:
-                            float(rows[0][c])
-                            val_col = c
-                            break
-                        except (TypeError, ValueError):
-                            continue
-                    if val_col:
-                        for row in rows:
-                            dk = str(row.get(date_col) or "").strip()[:10]
-                            try:
-                                csv_values[dk] = float(row[val_col])
-                            except (TypeError, ValueError):
-                                pass
-                        vl = val_col.lower()
-                        if "km2" in vl or "km²" in vl:
-                            unit = "km²"
-                        elif "_ha" in vl or "hectare" in vl:
-                            unit = "ha"
-                        elif "pct" in vl or "percent" in vl:
-                            unit = "%"
-                        elif "_m" in vl:
-                            unit = "m"
-                        clean_name = re.sub(r"_(km2|ha|pct|m2|m)$", "", val_col, flags=re.I).replace("_", " ").strip()
-                        metric_name = clean_name.capitalize() if clean_name else val_col
-                        if csv_values:
-                            break
-                except Exception:
-                    continue
-
-            frames_out = []
-            for idx_f, tf in enumerate(series_tifs):
-                m_dt = re.search(r"(\d{4}[-_]\d{2}[-_]\d{2}|\d{4}[-_]\d{2}|\d{4})", tf.stem)
-                dt_str = m_dt.group(1).replace("_", "-") if m_dt else f"Frame {idx_f + 1}"
-                val = csv_values.get(dt_str)
-                if val is None:
-                    val = next((v for k, v in csv_values.items() if dt_str and (dt_str in k or k in dt_str)), None)
-                try:
-                    tif_rel = tf.relative_to(Path.cwd()).as_posix()
-                except ValueError:
-                    tif_rel = str(tf)
-                frames_out.append({
-                    "index": idx_f,
-                    "date": dt_str,
-                    "label": f"{dt_str}: {val:.2f} {unit}".strip() if val is not None else dt_str,
-                    "value": val,
-                    "raster_path": tif_rel,
-                })
-
-            synth: Dict[str, Any] = {
-                "title": metric_name or series_tifs[0].stem.replace("_", " ").title(),
-                "metric_name": metric_name or "Temporal Trend",
-                "unit": unit,
-                "frames": frames_out,
-                "synthesized": True,
-            }
-            try:
-                import rasterio
-                from rasterio.warp import transform, transform_bounds
-                with rasterio.open(series_tifs[0]) as src:
-                    b = src.bounds
-                    wb = transform_bounds(src.crs, "EPSG:4326", *b)
-                    lons, lats = transform(
-                        src.crs,
-                        "EPSG:4326",
-                        [b.left, b.right, b.right, b.left],
-                        [b.top, b.top, b.bottom, b.bottom],
-                    )
-                synth["bbox"] = [float(wb[0]), float(wb[1]), float(wb[2]), float(wb[3])]
-                synth["coordinates"] = [
-                    [float(lons[0]), float(lats[0])],
-                    [float(lons[1]), float(lats[1])],
-                    [float(lons[2]), float(lats[2])],
-                    [float(lons[3]), float(lats[3])],
-                ]
-            except Exception:
-                pass
-            return JSONResponse(synth)
-    except Exception:
-        pass
-
+    payload = await asyncio.to_thread(load_enriched_timeline, task_id, Path(run_dir))
+    if payload:
+        return JSONResponse(payload)
     return JSONResponse({"error": "timeline.json not found"}, status_code=404)
 
 
@@ -1236,83 +911,25 @@ async def get_terrain_3d(task_id: str):
         except Exception:
             pass
 
-    # Dynamic on-the-fly generation if an elevation or LiDAR GeoTIFF exists in run outputs or input files
+    # Dynamic on-the-fly generation via metadata-driven elevation/LiDAR discovery
     def _build_terrain_3d_sync() -> Optional[dict]:
         from geollm_lib.lidar import generate_lidar_3d_payload
         from geollm_lib.terrain import generate_terrain_3d_payload
+        from harness.dem_discovery import discover_3d_rasters
 
-        all_tifs = list(p.rglob("*.tif"))
-        if ts.files:
-            for f in ts.files:
-                pf = Path(f)
-                if pf.exists() and pf.suffix.lower() == ".tif" and pf not in all_tifs:
-                    all_tifs.append(pf)
-
-        # Strictly exclude categorical/class/mask/exposure/risk/slope/direction rasters from 3D heightmaps
-        def _is_non_elevation(name: str) -> bool:
-            n = name.lower()
-            return any(k in n for k in (
-                "class", "mask", "exposure", "risk", "label", "cluster", "rgb", "preview",
-                "direction", "zone", "water_loss", "water_mask", "suitab", "slope", "accumulation",
-                "tree_canopy", "tree_height", "building_height", "buildings_only", "trees_only",
-            ))
-
-        chm_cands = [
-            f for f in all_tifs
-            if any(k in f.name.lower() for k in ["chm", "ndsm", "canopy_height", "above_ground", "canopy"])
-            and "bare_ground" not in f.name.lower()
-            and not _is_non_elevation(f.name)
-        ]
-        chm_cands.sort(key=lambda f: (
-            0 if "chm" in f.name.lower() or "ndsm" in f.name.lower() else
-            1 if "above_ground" in f.name.lower() else
-            2 if "canopy_height" in f.name.lower() else
-            3 if "canopy" in f.name.lower() else 4
-        ))
-
-        dsm_cands = [f for f in all_tifs if "dsm" in f.name.lower() and not _is_non_elevation(f.name)]
-        dtm_cands = [f for f in all_tifs if ("dtm" in f.name.lower() or "bare_ground" in f.name.lower()) and not _is_non_elevation(f.name)]
-        if not dtm_cands and dsm_cands:
-            for dsm in dsm_cands:
-                dtm_guess = Path("data") / dsm.name.replace("dsm", "dtm")
-                if dtm_guess.exists():
-                    dtm_cands.append(dtm_guess)
-                    break
-
-        dem_cands = [
-            f for f in all_tifs
-            if (
-                any(k in f.name.lower() for k in ["dem", "cop-dem"])
-                or ("elevation" in f.name.lower() and "bare_ground" not in f.name.lower())
-            )
-            and not _is_non_elevation(f.name)
-        ]
-        # Prefer original/filled continuous DEM over derived rasters
-        dem_cands.sort(key=lambda f: (0 if "dem" in f.name.lower() else 1, len(f.name)))
+        disc = discover_3d_rasters(p, list(ts.files or []))
+        mode = disc.get("mode")
+        primary = disc.get("primary")
+        dtm = disc.get("dtm")
+        if not mode or primary is None:
+            return None
 
         out_json = p / "terrain_3d.json"
-        if chm_cands:
-            try:
-                return generate_lidar_3d_payload(chm_cands[0], out_json_path=out_json, max_dim=320)
-            except Exception:
-                pass
-        if dsm_cands and dtm_cands:
-            try:
-                return generate_lidar_3d_payload(dsm_cands[0], dtm_path=dtm_cands[0], out_json_path=out_json, max_dim=320)
-            except Exception:
-                pass
-        if dsm_cands:
-            try:
-                return generate_terrain_3d_payload(dsm_cands[0], out_json, max_dim=320)
-            except Exception:
-                pass
-        if dem_cands:
-            return generate_terrain_3d_payload(dem_cands[0], out_json, max_dim=320)
-
-        valid_elevation_tifs = [f for f in all_tifs if not _is_non_elevation(f.name)]
-        if valid_elevation_tifs:
-            return generate_terrain_3d_payload(valid_elevation_tifs[0], out_json, max_dim=320)
-        return None
+        if mode == "lidar_chm":
+            return generate_lidar_3d_payload(primary, out_json_path=out_json, max_dim=320)
+        if mode == "lidar_dsm_dtm" and dtm is not None:
+            return generate_lidar_3d_payload(primary, dtm_path=dtm, out_json_path=out_json, max_dim=320)
+        return generate_terrain_3d_payload(primary, out_json, max_dim=320)
 
     try:
         payload = await asyncio.to_thread(_build_terrain_3d_sync)
@@ -1368,17 +985,22 @@ async def get_task_orthophoto(task_id: str):
             pass
 
     if wgs84_bounds is None:
-        all_tifs = list(p.rglob("*.tif"))
-        if ts.files:
-            for f in ts.files:
-                pf = Path(f)
-                if pf.exists() and pf.suffix.lower() == ".tif" and pf not in all_tifs:
-                    all_tifs.append(pf)
-        if not all_tifs:
+        from harness.dem_discovery import discover_3d_rasters
+        disc = await asyncio.to_thread(discover_3d_rasters, p, list(ts.files or []))
+        ref_tif = disc.get("primary")
+        if ref_tif is None:
+            all_tifs = list(p.rglob("*.tif"))
+            if ts.files:
+                for f in ts.files:
+                    pf = Path(f)
+                    if pf.exists() and pf.suffix.lower() == ".tif" and pf not in all_tifs:
+                        all_tifs.append(pf)
+            ref_tif = all_tifs[0] if all_tifs else None
+        if ref_tif is None:
             return JSONResponse({"error": "No raster found"}, status_code=404)
         import rasterio
         from rasterio.warp import transform_bounds
-        with rasterio.open(all_tifs[0]) as src:
+        with rasterio.open(ref_tif) as src:
             wgs84_bounds = transform_bounds(src.crs, "EPSG:4326", *src.bounds)
 
     from geollm_lib.terrain import fetch_orthophoto_for_bounds
@@ -1544,8 +1166,14 @@ async def get_task_artifacts(task_id: str):
     ans = ts.result.get("answer") if isinstance(ts.result, dict) else None
     ans = _enrich_answer_with_openui(run_dir, ans, ts.question or "")
     timeline_frames: List[str] = []
+    has_3d = False
     if run_dir:
         rd = Path(run_dir)
+        try:
+            from harness.dem_discovery import has_3d_capability
+            has_3d = await asyncio.to_thread(has_3d_capability, rd, list(ts.files or []))
+        except Exception:
+            has_3d = False
         for tl_path in sorted(rd.rglob("timeline.json"), key=lambda p: str(p), reverse=True):
             try:
                 tl_data = json.loads(tl_path.read_text(encoding="utf-8"))
@@ -1557,7 +1185,12 @@ async def get_task_artifacts(task_id: str):
                     break
             except Exception:
                 pass
-    return JSONResponse({"artifacts": find_artifacts(run_dir), "answer": ans, "timeline_frames": timeline_frames})
+    return JSONResponse({
+        "artifacts": find_artifacts(run_dir),
+        "answer": ans,
+        "timeline_frames": timeline_frames,
+        "has_3d_terrain": has_3d,
+    })
 
 
 @app.get("/api/tasks/{task_id}/artifacts/{artifact_path:path}")
@@ -2142,7 +1775,7 @@ class ExplainPixelPayload(BaseModel):
 
 class AgUiHudRequest(BaseModel):
     task_id: str
-    path: str
+    path: Optional[str] = ""
     band: int = 1
     vw: int = 1440
     vh: int = 900
@@ -2167,6 +1800,8 @@ async def stream_ag_ui_hud(req: AgUiHudRequest):
     )
     from ag_ui.encoder import EventEncoder
     from harness.a2ui_engine import generate_a2ui_hud
+    from harness.evidence_collector import resolve_primary_workspace_raster
+    from harness.workspace import load_conversation
 
     encoder = EventEncoder()
     run_id = f"hud_{uuid.uuid4().hex[:10]}"
@@ -2196,10 +1831,30 @@ async def stream_ag_ui_hud(req: AgUiHudRequest):
             conv_turns = (
                 (getattr(ts, "chat_messages", None) if ts else None)
                 or (ts.state.get("conversation_turns") if ts else None)
+                or load_conversation(req.task_id, runs_dir=RUNS_DIR)
                 or []
             )
 
-            stats_resp = await get_raster_stats(path=req.path, band=req.band)
+            eff_path = (req.path or "").strip()
+            p = resolve_raster_path(eff_path) if eff_path else None
+            if not p or not p.exists():
+                p = await asyncio.to_thread(resolve_primary_workspace_raster, run_dir)
+                if p and p.exists():
+                    try:
+                        eff_path = p.relative_to(APP_DIR).as_posix()
+                    except ValueError:
+                        eff_path = str(p)
+
+            if not p or not p.exists():
+                yield encoder.encode(
+                    RunErrorEvent(
+                        type=EventType.RUN_ERROR,
+                        message=f"No geospatial raster outputs available yet in workspace {req.task_id}",
+                    )
+                )
+                return
+
+            stats_resp = await get_raster_stats(path=eff_path, band=req.band)
             stats_data = json.loads(stats_resp.body)
             if not stats_data.get("ok"):
                 yield encoder.encode(
@@ -2210,22 +1865,12 @@ async def stream_ag_ui_hud(req: AgUiHudRequest):
                 )
                 return
 
-            p = resolve_raster_path(req.path)
-            if not p or not p.exists():
-                yield encoder.encode(
-                    RunErrorEvent(
-                        type=EventType.RUN_ERROR,
-                        message=f"Raster file not found: {req.path}",
-                    )
-                )
-                return
-
             hud = await asyncio.to_thread(
                 generate_a2ui_hud,
                 req.task_id,
                 run_dir,
                 p,
-                req.path,
+                eff_path,
                 stats_data,
                 req.band,
                 req.vw,
@@ -2233,6 +1878,7 @@ async def stream_ag_ui_hud(req: AgUiHudRequest):
                 user_question,
                 conv_turns,
                 req.force_refresh,
+                list(ts.files or []) if ts else None,
             )
 
             # 1. Official AG-UI StateSnapshotEvent carrying live data model
@@ -2905,6 +2551,17 @@ async def get_raster_stats(path: str, band: int = 1):
 
                     unique_int_set = {int(u) for u in uniques}
 
+                    # Auto-expand 2-digit transition codes (from*10 + to) when base classes (1..9) are defined in class_map
+                    base_single_digits = {c: lbl for c, lbl in class_map.items() if 1 <= c <= 9}
+                    if len(base_single_digits) >= 2 and any(11 <= u <= 99 for u in unique_int_set):
+                        for u in unique_int_set:
+                            if 11 <= u <= 99 and u not in class_map:
+                                f_c, t_c = u // 10, u % 10
+                                if f_c in base_single_digits and t_c in base_single_digits:
+                                    fl = _re.sub(r"\s+proxy$", "", base_single_digits[f_c], flags=_re.I).strip()
+                                    tl = _re.sub(r"\s+proxy$", "", base_single_digits[t_c], flags=_re.I).strip()
+                                    class_map[u] = f"{fl} → {tl}"
+
                     # Standard ESRI D8 power-of-2 flow direction codes (0, 1, 2, 4, 8, 16, 32, 64, 128)
                     _D8_MAP = {
                         0: "Sink / Outlet",
@@ -2984,6 +2641,21 @@ async def get_raster_stats(path: str, band: int = 1):
                                         mk = _re.match(r"^(?:class[_-]?|label[_-]?|val[_-]?)?(-?\d+)$", str(k).strip(), _re.I)
                                         if mk:
                                             int_str_map[int(mk.group(1))] = v.strip()[0].upper() + v.strip()[1:]
+                                    elif isinstance(v, dict):
+                                        # Transition code keys like "1:Green -> 3:Bare" or "1_to_3" (from*10+to = 13)
+                                        m_tr1 = _re.match(r"^(\d+)\s*:\s*(.+?)\s*->\s*(\d+)\s*:\s*(.+)$", str(k).strip())
+                                        if m_tr1:
+                                            tc = int(m_tr1.group(1)) * 10 + int(m_tr1.group(3))
+                                            fl = _re.sub(r"\s+proxy$", "", m_tr1.group(2).strip(), flags=_re.I)
+                                            tl = _re.sub(r"\s+proxy$", "", m_tr1.group(4).strip(), flags=_re.I)
+                                            int_str_map[tc] = f"{fl} → {tl}"
+                                        else:
+                                            m_tr2 = _re.match(r"^(\d+)_to_(\d+)$", str(k).strip())
+                                            if m_tr2 and ("from" in v or "to" in v):
+                                                tc = int(m_tr2.group(1)) * 10 + int(m_tr2.group(2))
+                                                fl = str(v.get("from", m_tr2.group(1))).split("(")[0].strip()
+                                                tl = str(v.get("to", m_tr2.group(2))).split("(")[0].strip()
+                                                int_str_map[tc] = f"{fl} → {tl}"
                                 if len(int_str_map) >= 2:
                                     overlap = len(unique_int_set & int_str_map.keys())
                                     if overlap > 0:

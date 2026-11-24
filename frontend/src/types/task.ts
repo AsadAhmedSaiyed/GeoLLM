@@ -100,6 +100,7 @@ export interface TaskState {
   answer?: string | null;
   error?: string | null;
   files?: string[];
+  has3dTerrain?: boolean;
   run_dir?: string;
   surfaceVersion?: number;
 }
@@ -108,6 +109,7 @@ export interface TaskSummary {
   task_id: string;
   status: TaskStatus;
   question?: string;
+  files?: string[];
   step?: string;
   error?: string | null;
   elapsed?: number;

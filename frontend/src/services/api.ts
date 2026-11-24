@@ -41,6 +41,7 @@ export interface ArtifactsResponse {
   artifacts: Array<string | ArtifactItem>;
   answer?: string | null;
   timeline_frames?: string[];
+  has_3d_terrain?: boolean;
 }
 
 export class ApiError extends Error {

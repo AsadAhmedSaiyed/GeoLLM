@@ -253,6 +253,9 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
   });
 
   const hasLidarInput = (task.files || []).some((f) => lidarPattern.test(f || ''));
+  const hasTerrainInput = (task.files || []).some(
+    (f) => isTiffName(f || '') && terrainPattern.test(f || '')
+  );
 
   const isLidar =
     (terrain3dArt &&
@@ -265,7 +268,12 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
     hasLidarInput ||
     /\b(lidar|canopy height|point cloud)\b/i.test(task.question || '');
 
-  const canShow3D = Boolean(terrain3dArt) || has3dRaster || hasLidarInput;
+  const canShow3D =
+    Boolean(terrain3dArt) ||
+    Boolean(task.has3dTerrain) ||
+    has3dRaster ||
+    hasLidarInput ||
+    hasTerrainInput;
 
   const profileSvgArt = artifacts.find((a) => {
     const name = typeof a === 'string' ? a : a.name || '';
