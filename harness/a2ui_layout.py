@@ -47,32 +47,36 @@ def estimate_widget_height_px(components: List[Dict[str, Any]]) -> int:
     """Estimate rendered vertical height of a compiled A2UI card from its atomic nodes."""
     h = 44  # base Card padding + header
     metric_count = 0
+    button_count = 0
     for c in components:
         ctype = c.get("component")
         if ctype == "Metric":
             metric_count += 1
         elif ctype == "BarList":
             max_vis = int(c.get("maxVisible") or 5)
-            h += min(max_vis, 6) * 26 + 16
+            h += min(max_vis, 6) * 28 + 20
         elif ctype == "Histogram":
-            h += 82
+            h += 86
         elif ctype == "SparkChart":
-            h += 88
+            h += 92
         elif ctype == "Slider":
-            h += 38
+            h += 40
         elif ctype == "ChoicePicker":
-            h += 44
+            h += 46
         elif ctype == "Callout":
-            h += 54
+            h += 82
         elif ctype == "Button":
-            h += 14
+            button_count += 1
         elif ctype == "Text":
             if c.get("variant") not in ("h1", "h2", "h3", "h4"):
-                h += 18
+                text_val = str(c.get("text") or "")
+                h += max(22, min(96, 18 + (len(text_val) // 48) * 14))
+    if button_count:
+        h += ((button_count + 2) // 3) * 34
     if metric_count:
         rows = (metric_count + 1) // 2
-        h += rows * 54
-    return max(92, min(h, 340))
+        h += rows * 58
+    return max(92, min(h, 480))
 
 
 def _namespace_widget_components(
@@ -198,23 +202,24 @@ def layout_semantic_widgets(
     # Single horizontal row capacity in globe_bottom (never wraps into multi-row scrollbox!)
     max_bottom_cols = max(1, min(3, bottom_avail_w // 285))
 
-    left_budget_px = max(340, vh - 92)
-    # Right column shares space below Analysis Overlays (~300px)
-    right_budget_px = max(220, vh - 365)
+    left_budget_px = max(360, vh - 92)
+    # Right column shares space below Analysis Overlays and stays on the right unless it genuinely overflows
+    right_budget_px = max(340, vh - 260)
 
     left_bucket: List[CompiledSemanticWidget] = []
     bottom_bucket: List[CompiledSemanticWidget] = []
     right_bucket: List[CompiledSemanticWidget] = []
 
-    # 1. Initial semantic routing
+    # 1. Initial semantic routing (keep Callout-heavy cards out of globe_bottom; keep analysis tools in globe_left first)
     for w in widgets:
         r = w.role if w.role in VALID_ROLES else "analysis"
-        if r in ("temporal", "comparison") or w.size == "wide":
+        has_callout = any(c.get("component") == "Callout" for c in w.components)
+        if r in ("temporal", "comparison") and not has_callout and w.estimated_height_px <= 330:
             bottom_bucket.append(w)
         elif r in ("controls", "legend", "metadata"):
             right_bucket.append(w)
         else:
-            # metrics, analysis, findings
+            # metrics, analysis, findings go to globe_left first so there is never an empty void below left widgets
             left_bucket.append(w)
 
     # 2. Prevent globe_bottom from exceeding single-row horizontal capacity (`max_bottom_cols`)
@@ -235,8 +240,8 @@ def layout_semantic_widgets(
         else:
             right_bucket.append(spill)
 
-    # 3. Rebalance if right column exceeds comfortable budget while bottom or left has room
-    while len(right_bucket) > 1 and sum(x.estimated_height_px for x in right_bucket) > right_budget_px:
+    # 3. Rebalance ONLY if right column genuinely overflows (keep legend & controls on the right)
+    while len(right_bucket) > 2 and sum(x.estimated_height_px for x in right_bucket) > right_budget_px:
         # Prefer keeping `controls` and interactive `legend` in right_bucket and moving `metadata`
         move_idx = next(
             (i for i in range(len(right_bucket) - 1, -1, -1) if right_bucket[i].role not in ("controls", "legend")),
@@ -251,21 +256,28 @@ def layout_semantic_widgets(
         else:
             left_bucket.append(moved)
 
-    # 4. Rebalance if left column overflows OR if bottom shelf has empty slots while left has >= 2 widgets
+    # 4. Rebalance if left column overflows its vertical budget OR if bottom tray is completely empty on a multi-card workspace;
+    # never push tall vertical `findings` / `metadata` Callout cards into `globe_bottom`.
     while (
         len(bottom_bucket) < max_bottom_cols
         and len(left_bucket) >= 2
         and (
-            len(bottom_bucket) == 0
-            or sum(x.estimated_height_px for x in left_bucket) > left_budget_px
-            or len(left_bucket) >= 3
+            sum(x.estimated_height_px for x in left_bucket) > left_budget_px
+            or (len(bottom_bucket) == 0 and len(left_bucket) >= 3 and sum(x.estimated_height_px for x in left_bucket) > 460)
         )
     ):
-        # Pick findings/comparison/metrics card from end of left_bucket that fits cleanly in bottom row
         cand_idx = next(
-            (i for i in range(len(left_bucket) - 1, 0, -1) if left_bucket[i].estimated_height_px <= 240),
-            len(left_bucket) - 1,
+            (
+                i
+                for i in range(len(left_bucket) - 1, 0, -1)
+                if left_bucket[i].role not in ("findings", "metadata")
+                and not any(c.get("component") == "Callout" for c in left_bucket[i].components)
+                and left_bucket[i].estimated_height_px <= 230
+            ),
+            None,
         )
+        if cand_idx is None:
+            break
         bottom_bucket.append(left_bucket.pop(cand_idx))
 
     # 5. Assemble official A2UI v0.9 wire messages for all populated surfaces

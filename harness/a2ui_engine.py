@@ -48,10 +48,70 @@ from harness.temporal_intent import _extract_user_only_prompt, classify_temporal
 _HUD_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _WORKSPACE_LLM_BLOCKS_CACHE: Dict[Tuple[Any, ...], Tuple[str, List[Tuple[str, str, str]]]] = {}
 _MAX_CACHE_ENTRIES = 64
+_UI_DEF_SCHEMA_VERSION = 6
+
+
+def _ui_def_disk_path(run_dir: Path) -> Path:
+    return run_dir / "ui_definition.json"
+
+
+def _load_disk_ui_definition(
+    run_dir: Path,
+    ws_mtime_sig: str,
+    temporal_mode: str,
+) -> Optional[Tuple[str, List[Tuple[str, str, str]]]]:
+    """Load persisted LLM widget definitions from `runs/<task_id>/ui_definition.json`."""
+    p = _ui_def_disk_path(run_dir)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(data, dict):
+            return None
+        if data.get("schema_version") != _UI_DEF_SCHEMA_VERSION:
+            return None
+        if data.get("ws_mtime_sig") != ws_mtime_sig or data.get("temporal_mode") != temporal_mode:
+            return None
+        raw_blocks = data.get("blocks")
+        if not isinstance(raw_blocks, list) or not raw_blocks:
+            return None
+        blocks: List[Tuple[str, str, str]] = [
+            (str(b[0]), str(b[1]), str(b[2]))
+            for b in raw_blocks
+            if isinstance(b, list) and len(b) == 3
+        ]
+        if not blocks:
+            return None
+        return str(data.get("source") or "llm_disk_cache"), blocks
+    except Exception:
+        return None
+
+
+def _save_disk_ui_definition(
+    run_dir: Path,
+    ws_mtime_sig: str,
+    temporal_mode: str,
+    source: str,
+    blocks: List[Tuple[str, str, str]],
+) -> None:
+    """Persist LLM widget definitions to `runs/<task_id>/ui_definition.json` so file clicks & restarts reuse them."""
+    if not run_dir.is_dir() or not blocks:
+        return
+    try:
+        payload = {
+            "schema_version": _UI_DEF_SCHEMA_VERSION,
+            "ws_mtime_sig": ws_mtime_sig,
+            "temporal_mode": temporal_mode,
+            "source": source,
+            "blocks": [[r, s, b] for r, s, b in blocks],
+        }
+        _ui_def_disk_path(run_dir).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def clear_workspace_hud_cache(task_id: Optional[str] = None) -> None:
-    """Purge cached HUD and LLM blocks for `task_id` (or all tasks if None)."""
+    """Purge cached HUD, in-memory LLM blocks, and disk `ui_definition.json` for `task_id`."""
     if task_id is None:
         _HUD_CACHE.clear()
         _WORKSPACE_LLM_BLOCKS_CACHE.clear()
@@ -60,6 +120,12 @@ def clear_workspace_hud_cache(task_id: Optional[str] = None) -> None:
         _HUD_CACHE.pop(k, None)
     for k in [k for k in _WORKSPACE_LLM_BLOCKS_CACHE if k and k[0] == task_id]:
         _WORKSPACE_LLM_BLOCKS_CACHE.pop(k, None)
+    try:
+        disk_p = Path("runs") / task_id / "ui_definition.json"
+        if disk_p.is_file():
+            disk_p.unlink()
+    except Exception:
+        pass
 
 
 def _esc(val: Any) -> str:
@@ -85,7 +151,7 @@ def _workspace_outputs_mtime_signature(outputs_dir: Path) -> str:
     parts: List[str] = []
     if outputs_dir.is_dir():
         for p in sorted(outputs_dir.iterdir())[:40]:
-            if p.is_file():
+            if p.is_file() and p.name != "ui_definition.json":
                 parts.append(f"{p.name}:{int(p.stat().st_mtime)}:{p.stat().st_size}")
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
@@ -168,12 +234,13 @@ You inspect structured workspace-level geospatial evidence and compose a **varia
   - `Text("...", variant="h4"|"body"|"caption")`
   - `Badge("...", tone="sky"|"teal"|"amber"|"rose"|"neutral")`
   - `Metric(label="...", value="...", sub="...", tone="sky"|"teal"|"amber"|"rose"|"default")`
-  - `BarList(dataPath="/classes"|"/vectors"|"/datasets/<name>", interactiveAction="none"|"toggle_class"|"toggle_vector", searchable=false, maxVisible=6)`
+  - `BarList(dataPath="/classes"|"/vectors"|"/datasets/<name>", interactiveAction="none"|"toggle_class"|"toggle_vector"|"focus_feature", searchable=false, maxVisible=6)`
   - `Histogram(dataPath="/histogram", unit="...")`
   - `SparkChart(title="...", dataPath="/timeline"|"/datasets/<name>", unit="...", bindTimeline=false|true)`
   - `Callout(title="...", text="...", tone="info"|"warn"|"neutral")`
 - Interactive Globe Controls:
-  - `Button(Text("..."), action=Event("toggle_explain"|"toggle_nodata"|"isolate_changes"|"reset_filters"|"timeline_toggle_play"|"open_3d"|"ask_ai", {{"prompt": "..."}}))`
+  - `Button(Text("..."), action=Event("toggle_explain"|"apply_threshold"|"draw_profile"|"find_hotspots"|"spatial_autocorr"|"analyze_aoi"|"compare_layers"|"temporal_anomaly"|"isolate_changes"|"reset_filters"|"timeline_toggle_play"|"open_3d"|"ask_ai", {{"prompt": "..."}}))`
+  - **`Button(Text("<scientific question>"), action=Event("run_analysis", {{"title": "<question>", "layers": "alias=file.tif;alias2=file2.tif", "expr": "<expression>", "group_by": "<categorical file.tif or empty>", "unit": "<unit>"}}))`** — runs a REAL computation on the workspace rasters (see "Analysis Recipes" below). All context values MUST be plain strings.
   - `Slider(label="Hide Below"|"Hide Above"|"Stretch Min"|"Stretch Max"|"Timeline Frame", min=0, max=100, value=0)`  <-- NEVER pass `action=` to Slider!
   - `ChoicePicker(label="Color Palette"|"Band"|"Speed", options=[{{"label":"Viridis","value":"viridis"}}], value=["viridis"], variant="mutuallyExclusive")`  <-- NEVER pass `action=` to ChoicePicker!
 
@@ -187,19 +254,39 @@ You inspect structured workspace-level geospatial evidence and compose a **varia
 4. **ONLY `Button` accepts `action=Event(...)`**. Never pass `action=` to `Slider` or `ChoicePicker`.
 5. Always use double quotes `"..."` for strings.
 
-### Unified Workspace Dashboard Design Principles (Zero Hardcoding)
-1. **Workspace-Level Scientific Purpose (Variable Widget Count)**:
-   - You are designing **ONE unified scientific dashboard for the entire workspace** (typically 5–8 complementary cards for rich analyses).
-   - Group domain `quantitative_metrics` from `result_science` into coherent scientific `Metric` cards (`role="metrics"` or `role="findings"`), e.g., Terrain & Hydrology metrics, Land-Cover Change & Transition metrics, Exposure & Infrastructure metrics.
-   - Visualize every meaningful `/datasets/<name>` table or trajectory from `dataset_catalog` using `BarList(dataPath="/datasets/<name>")` or `SparkChart(dataPath="/datasets/<name>")`.
-   - Surface the workspace's `key_findings`, `interpretation`, and `scientific_warning` / `limitations` in a dedicated **Scientific Findings & Provenance** card (`role="findings"` or `"metadata"`) + interactive globe probes (`Explain Pixel`, `Highlight Gaps`, `Ask AI`, and if `has_3d_terrain` is `true`, `Button(Text("3D Terrain"), action=Event("open_3d"))`).
-   - Note: Active-layer telemetry, active-layer class filter / histogram threshold sliders, vector layer toggles, and colormap/contrast controls are automatically synchronized with whichever `.tif` layer the user selects on the globe, so focus your authored cards on **workspace-wide scientific findings, domain metrics, dataset charts/rankings, and temporal analysis**!
-2. **Strict 3-Tier `temporal_mode` Compliance**:
+### Scientific Workbench Design Principles (30% Data & Insight / 70% Task-Specific Interactive Scientific Tools)
+1. **Strict 30% Data / 70% Task-Specific Interactive Tool Split (NO Generic Boilerplate):**
+   - **NEVER** create `Methodology`, `Limitations`, `Caveats`, or `Scientific Warning` `Callout` cards (the chat panel already shows narrative text). Zero `Callout`-only cards!
+   - **NEVER** create a generic `"Scientific Analysis Lab"` card with generic button labels like `"Zonal Stats (Draw Box)"`, `"Find Hotspots"`, or `"Transect Profile"`. Every tool card and button MUST be named and parameterized specifically for THIS workspace's scientific domain and files!
+   - **~30% Data & Insight Cards (1–2 cards):**
+     - Live Active-File Telemetry (`role="metrics"`, `size="compact"`): bind via JSON pointers so switching `.tif` files updates live: `Row([Text({{"path": "/raster/title"}}, variant="h4"), Badge({{"path": "/raster/resolution_label"}}, tone="sky")])` + `Grid(columns=2, children=[Metric(label={{"path": "/raster/primary_stat_label"}}, value={{"path": "/raster/primary_stat_value"}}, sub={{"path": "/raster/primary_stat_sub"}}, tone="sky"), Metric(label={{"path": "/raster/range_stat_label"}}, value={{"path": "/raster/range_stat_value"}}, sub={{"path": "/raster/range_stat_sub"}}, tone="teal"), Metric(label="Resolution", value={{"path": "/raster/resolution_label"}}, sub={{"path": "/raster/dimensions_label"}}, tone="sky"), Metric(label="Valid Coverage", value={{"path": "/raster/coverage_label"}}, sub={{"path": "/raster/crs"}}, tone="teal")])`.
+     - At most 1 high-signal workspace dataset card (`BarList(dataPath="/datasets/<name>", interactiveAction="focus_feature")` or `SparkChart(dataPath="/datasets/<name>")`). Skip redundant tables that just repeat class counts.
+   - **~70% Task-Specific Interactive Scientific Analysis Tools (2–3 cards):**
+     - **Card A — Domain Modelling & Multi-Layer Recipes (`role="analysis"`, `size="standard"`, domain-specific title e.g. `"Reservoir Dynamics & Retreat Lab"`, `"Hyperspectral Alteration Workbench"`, `"Flash-Flood & Pooling Hazard Lab"`):**
+       - Include **3–4 `run_analysis` buttons**, each answering ONE concrete scientific question for THIS task using `workspace_rasters[].file_name` (`layers`: `"a=file_one.tif;b=file_two.tif"`).
+       - `expr` is a safe expression over aliases (`+ - * / **`, comparisons, `and`, `or`, `not`, `abs sqrt log log10 exp square minimum maximum clip where`). Use ONLY `and`/`or` (never `&`, `|`).
+       - **BAN trivial class re-counting** (NEVER write `a == 1 or a == 2 or a == 3` on a single categorical map when multiple rasters or continuous rasters exist). Every recipe MUST perform real quantitative analysis:
+         1. **Multi-layer co-occurrence or change mask** combining 2+ rasters (e.g. `a == 1 and b == 0` for water loss between two years; `clay > 0.015 and iron > 0.04` for hydrothermal co-alteration; `flow > 50000 and pool > 0.25` for compound flood hazard).
+         2. **Physical ratio / normalized difference / delta index** across 2 rasters (e.g. `(b - a)` net change map, `(a - b) / (abs(a) + abs(b) + 0.0001)` relative dominance index).
+         3. **Cross-tabulation by mapped zones** (`group_by` set to a `categorical: true` file while `layers` points to continuous physical rasters, e.g. measuring mean absorption depth or flow accumulation inside each mapped zone/class).
+       - Ground all numeric cutoffs strictly in the layer's real `p02`, `median`, `mean`, `p98` statistics.
+     - **Card B — Task-Specific Spatial & Cross-Layer Probes (`role="analysis"`, `size="standard"`, domain-specific title):**
+       - Compose 3–4 interactive spatial instruments with **task-specific titles and pre-bound context**:
+         - When 2+ comparable rasters exist: `Button(Text("<Task-specific comparison title, e.g. Correlate 2019 vs 2024 Water Extent>"), action=Event("compare_layers", {{"path_a": "<file1.tif>", "path_b": "<file2.tif>"}}))`
+         - Task-named AOI Zonal & Exposure instrument: `Button(Text("<Task-specific AOI title, e.g. Sub-Basin Zonal & Exposure Lab (Draw Box)>"), action=Event("analyze_aoi"))`
+         - Task-named Hotspot / Cluster detector: `Button(Text("<Task-specific hotspot title, e.g. Isolate Peak Alteration Clusters (≥p95)>"), action=Event("find_hotspots", {{"percentile": 95}}))`
+         - When continuous gradients exist: `Button(Text("<Task-specific transect title, e.g. Sample Cross-Valley / Fault Transect>"), action=Event("draw_profile"))` or `Button(Text("<Task-specific Moran's I spatial clustering title>"), action=Event("spatial_autocorr"))`
+         - When `temporal_mode != "none"`: `Button(Text("<Task-specific velocity & anomaly title>"), action=Event("temporal_anomaly"))`
+         - When `has_3d_terrain` is true: `Button(Text("3D Terrain Relief"), action=Event("open_3d"))`
+         - Pixel multi-layer drilldown: `Button(Text("Inspect Pixel Signature"), action=Event("toggle_explain"))`
+2. **Active-File Controls (Handled Automatically or Bound Dynamically):**
+   - Active-file class filter (`/classes`), continuous distribution threshold mask (`/histogram` + `Hide Below`/`Hide Above`), vector toggles (`/vectors`), and `Color Palette` / `Stretch Min` / `Stretch Max` are merged automatically so they always adapt when the user clicks any `.tif` file in `Analysis Overlays`.
+3. **Strict 3-Tier `temporal_mode` Compliance**:
    - `temporal_mode == "none"`: Do NOT create any time-series chart or animation controls.
    - `temporal_mode == "comparison"`: Create endpoint comparison `Metric` / transition `BarList` cards (`role="comparison"`), NO Play/Pause or Timeline Frame slider.
    - `temporal_mode == "time_series_chart"`: Create `SparkChart(dataPath="/timeline", bindTimeline=false)` or `SparkChart(dataPath="/datasets/<name>", bindTimeline=false)` trend card(s) (`role="temporal"`, `size="wide"`), NO Play/Pause or Timeline Frame slider.
    - `temporal_mode == "animation"`: Create a full interactive animation card (`role="temporal"`, `size="wide"`) with `SparkChart(dataPath="/timeline", bindTimeline=true)` + `Slider(label="Timeline Frame", min=0, max=frameCount-1, value=0)` + `Row([Button(Text("Play / Pause"), action=Event("timeline_toggle_play")), ChoicePicker(label="Speed", options=[{{"label":"0.5x","value":"1800"}},{{"label":"1x","value":"900"}},{{"label":"2x","value":"450"}}], value=["900"], variant="mutuallyExclusive")])`.
-3. **Zero Duplication & Zero Fabrication**: Never repeat the same metric, button, or dataset in two cards. Output ONLY `<a2ui role="..." size="...">...</a2ui>` blocks."""
+4. **Zero Duplication & Zero Fabrication**: Never repeat the same metric, button, or dataset in two cards. Output ONLY `<a2ui role="..." size="...">...</a2ui>` blocks."""
 
 
 def _build_active_layer_dynamic_blocks(
@@ -207,15 +294,19 @@ def _build_active_layer_dynamic_blocks(
 ) -> List[Tuple[str, str, str]]:
     """
     Build the live active-layer cards (`active_raster` telemetry bound via `/raster/...` dataModel paths,
-    active-layer class filter `/classes` OR histogram threshold mask `/histogram`, vector overlay toggles `/vectors`,
+    active-layer class filter `/classes` AND/OR histogram threshold mask `/histogram`, vector overlay toggles `/vectors`,
     and appearance/contrast controls).
-    Because these bind directly to `/raster/...`, `/classes`, `/histogram`, and `/vectors` in `data_model`
-    and use the active file's range/categorical type, switching between different `.tif` files in
-    `Analysis Overlays` immediately updates these cards to match the newly selected file!
+    Because `CardImpl` and `SliderImpl` in `geollmCatalog.tsx` auto-hide `/classes` on continuous rasters and
+    auto-hide `/histogram` & `Stretch Min/Max` on categorical/RGB rasters, emitting both when a workspace has
+    mixed raster types ensures switching between ANY `.tif` files in `Analysis Overlays` updates all controls seamlessly!
     """
     ar = evidence["active_raster"]
+    siblings = evidence.get("sibling_rasters") or []
     vectors = evidence["vectors"]
     unit = _esc(ar.get("unit") or "")
+
+    has_any_categorical = bool(ar.get("classes")) or any(bool(s.get("categorical")) or bool(s.get("class_labels")) for s in siblings)
+    has_any_continuous = bool(ar.get("histogram")) or any(not s.get("categorical") for s in siblings)
 
     blocks: List[Tuple[str, str, str]] = []
 
@@ -234,13 +325,13 @@ def _build_active_layer_dynamic_blocks(
 ]))''',
     ))
 
-    # 2. Active Layer Interactive Class Legend (`legend`) OR Continuous Distribution & Threshold Mask (`analysis`)
-    if ar.get("classes"):
+    # 2a. Active Layer Interactive Class Legend (`legend`) — auto-shown whenever active file has classes
+    if has_any_categorical:
         blocks.append((
             "legend",
             "standard",
-            f'''root = Card(Column([
-  Row([Text("Layer Classes & Map Filter", variant="h4"), Badge("{len(ar['classes'])} classes", tone="teal")]),
+            '''root = Card(Column([
+  Row([Text("Layer Classes & Map Filter", variant="h4"), Badge({"path": "/raster/primary_stat_value"}, tone="teal")]),
   BarList(dataPath="/classes", interactiveAction="toggle_class", searchable=false, maxVisible=6),
   Row([
     Button(Text("Isolate Changes"), action=Event("isolate_changes")),
@@ -248,7 +339,9 @@ def _build_active_layer_dynamic_blocks(
   ])
 ]))''',
         ))
-    elif ar.get("histogram"):
+
+    # 2b. Continuous Distribution & Threshold Mask (`analysis`) — auto-shown whenever active file has a continuous histogram
+    if has_any_continuous:
         rmin = float(ar.get("min") if isinstance(ar.get("min"), (int, float)) else 0.0)
         rmax = float(ar.get("max") if isinstance(ar.get("max"), (int, float)) else 1.0)
         if rmax <= rmin:
@@ -257,7 +350,7 @@ def _build_active_layer_dynamic_blocks(
             "analysis",
             "standard",
             f'''root = Card(Column([
-  Row([Text("Layer Distribution & Threshold Mask", variant="h4"), Badge("{unit or 'continuous'}", tone="sky")]),
+  Row([Text("Distribution & Threshold Filter", variant="h4"), Badge({{"path": "/raster/title"}}, tone="sky")]),
   Histogram(dataPath="/histogram", unit="{unit}"),
   Slider(label="Hide Below", min={rmin:.4f}, max={rmax:.4f}, value={rmin:.4f}),
   Slider(label="Hide Above", min={rmin:.4f}, max={rmax:.4f}, value={rmax:.4f})
@@ -275,12 +368,20 @@ def _build_active_layer_dynamic_blocks(
 ]))''',
         ))
 
-    # 4. Active Layer Appearance, Contrast & Band Controls (`controls`)
-    if not ar.get("is_rgb"):
-        default_cmap = _esc(ar.get("default_cmap") or "viridis")
-        ctrl_children: List[str] = [
-            f'Row([Text("Layer Appearance & Contrast", variant="h4"), Badge("{default_cmap}", tone="sky")])',
-            f'''ChoicePicker(label="Color Palette", options=[
+    # 4. Active Layer Appearance, Contrast & Band Controls (`controls`) — always emitted so globe_right always has Color Palette
+    default_cmap = _esc(ar.get("default_cmap") or "viridis")
+    p2_f = float(ar.get("p2") if isinstance(ar.get("p2"), (int, float)) else (ar.get("min") or 0.0))
+    p98_f = float(ar.get("p98") if isinstance(ar.get("p98"), (int, float)) else (ar.get("max") or 1.0))
+    rmin_f = float(ar.get("min") if isinstance(ar.get("min"), (int, float)) else p2_f)
+    rmax_f = float(ar.get("max") if isinstance(ar.get("max"), (int, float)) else p98_f)
+    if rmax_f <= rmin_f:
+        rmax_f = rmin_f + 1.0
+    if p98_f <= p2_f:
+        p98_f = rmax_f
+
+    ctrl_children: List[str] = [
+        'Row([Text("Layer Appearance & Contrast", variant="h4"), Badge({"path": "/raster/resolution_label"}, tone="sky")])',
+        f'''ChoicePicker(label="Color Palette", options=[
     {{"label":"Viridis","value":"viridis"}},
     {{"label":"Blues","value":"Blues"}},
     {{"label":"Greens","value":"Greens"}},
@@ -290,31 +391,23 @@ def _build_active_layer_dynamic_blocks(
     {{"label":"Spectral","value":"Spectral"}},
     {{"label":"Grayscale","value":"grayscale"}}
   ], value=["{default_cmap}"], variant="mutuallyExclusive")''',
-        ]
-        if int(ar.get("band_count") or 1) > 1:
-            b_opts = ",".join(
-                f'{{"label":"{_esc(lbl)}","value":"{idx_b + 1}"}}'
-                for idx_b, lbl in enumerate((ar.get("band_labels") or [])[:12])
-            )
-            ctrl_children.append(
-                f'ChoicePicker(label="Band", options=[{b_opts}], value=["{int(ar.get("active_band") or 1)}"], variant="mutuallyExclusive")'
-            )
-        if not ar.get("is_categorical"):
-            p2_f = float(ar.get("p2") if isinstance(ar.get("p2"), (int, float)) else (ar.get("min") or 0.0))
-            p98_f = float(ar.get("p98") if isinstance(ar.get("p98"), (int, float)) else (ar.get("max") or 1.0))
-            rmin_f = float(ar.get("min") if isinstance(ar.get("min"), (int, float)) else p2_f)
-            rmax_f = float(ar.get("max") if isinstance(ar.get("max"), (int, float)) else p98_f)
-            if rmax_f <= rmin_f:
-                rmax_f = rmin_f + 1.0
-            if p98_f <= p2_f:
-                p98_f = rmax_f
-            ctrl_children.append(f'Slider(label="Stretch Min", min={rmin_f:.4f}, max={rmax_f:.4f}, value={p2_f:.4f})')
-            ctrl_children.append(f'Slider(label="Stretch Max", min={rmin_f:.4f}, max={rmax_f:.4f}, value={p98_f:.4f})')
-        blocks.append((
-            "controls",
-            "compact",
-            "root = Card(Column([\n  " + ",\n  ".join(ctrl_children) + "\n]))",
-        ))
+    ]
+    if int(ar.get("band_count") or 1) > 1:
+        b_opts = ",".join(
+            f'{{"label":"{_esc(lbl)}","value":"{idx_b + 1}"}}'
+            for idx_b, lbl in enumerate((ar.get("band_labels") or [])[:12])
+        )
+        ctrl_children.append(
+            f'ChoicePicker(label="Band", options=[{b_opts}], value=["{int(ar.get("active_band") or 1)}"], variant="mutuallyExclusive")'
+        )
+    if has_any_continuous:
+        ctrl_children.append(f'Slider(label="Stretch Min", min={rmin_f:.4f}, max={rmax_f:.4f}, value={p2_f:.4f})')
+        ctrl_children.append(f'Slider(label="Stretch Max", min={rmin_f:.4f}, max={rmax_f:.4f}, value={p98_f:.4f})')
+    blocks.append((
+        "controls",
+        "compact",
+        "root = Card(Column([\n  " + ",\n  ".join(ctrl_children) + "\n]))",
+    ))
 
     return blocks
 
@@ -470,7 +563,6 @@ def synthesize_evidence_widgets(
 
     action_buttons = [
         'Button(Text("Explain Pixel"), action=Event("toggle_explain"))',
-        'Button(Text("Highlight Gaps"), action=Event("toggle_nodata"))',
     ]
     if can_3d:
         action_buttons.append('Button(Text("3D Terrain"), action=Event("open_3d"))')
@@ -586,7 +678,7 @@ def _build_bounded_llm_context(
         "timeline": tl_summary,
     }
 
-    budget = 7500
+    budget = 12000
 
     def _size() -> int:
         return len(json.dumps(ctx, default=str))
@@ -621,6 +713,86 @@ def _build_bounded_llm_context(
     return json.dumps(ctx, indent=1, default=str)
 
 
+def _enforce_dynamic_raster_bindings(
+    blocks: List[Tuple[str, str, str]],
+) -> List[Tuple[str, str, str]]:
+    """
+    Ensure LLM-authored active-file telemetry cards use live JSON pointer bindings (`/raster/...`)
+    instead of hardcoded static strings, and strip any accidental Python raw-string `r"..."` prefixes.
+    """
+    live_telemetry_body = '''root = Card(Column([
+  Row([Text({"path": "/raster/title"}, variant="h4"), Badge({"path": "/raster/resolution_label"}, tone="sky")]),
+  Grid(columns=2, children=[
+    Metric(label={"path": "/raster/primary_stat_label"}, value={"path": "/raster/primary_stat_value"}, sub={"path": "/raster/primary_stat_sub"}, tone="sky"),
+    Metric(label={"path": "/raster/range_stat_label"}, value={"path": "/raster/range_stat_value"}, sub={"path": "/raster/range_stat_sub"}, tone="teal"),
+    Metric(label="Resolution", value={"path": "/raster/resolution_label"}, sub={"path": "/raster/dimensions_label"}, tone="sky"),
+    Metric(label="Valid Coverage", value={"path": "/raster/coverage_label"}, sub={"path": "/raster/crs"}, tone="teal")
+  ])
+]))'''
+    out: List[Tuple[str, str, str]] = []
+    replaced_telemetry = False
+    for role, size, body in blocks:
+        clean_body = re.sub(r'\br"', '"', body)
+        is_active_raster_card = (
+            ("Valid Coverage" in clean_body and "Resolution" in clean_body)
+            or '"/raster/title"' in clean_body
+        )
+        if is_active_raster_card and not replaced_telemetry:
+            replaced_telemetry = True
+            if '"/raster/primary_stat_value"' not in clean_body:
+                out.append((role, size, live_telemetry_body))
+                continue
+        out.append((role, size, clean_body))
+    return out
+
+
+def _filter_irrelevant_and_duplicate_actions(
+    blocks: List[Tuple[str, str, str]],
+    evidence: Dict[str, Any],
+) -> List[Tuple[str, str, str]]:
+    """
+    Remove duplicate Event(...) buttons across cards and strip controls that do not apply
+    to the active raster (e.g., `isolate_changes` when there are no unchanged classes,
+    `toggle_nodata` when coverage is ~100%).
+    """
+    ar = evidence.get("active_raster") or {}
+    classes = ar.get("classes") or []
+    has_unchanged = any(
+        c.get("group") == "unchanged" or "unchanged" in str(c.get("label") or "").lower()
+        for c in classes
+    )
+    cov_pct = ar.get("coverage_pct")
+    has_nodata = cov_pct is None or float(cov_pct) < 99.9
+    has_3d = bool(evidence.get("has_3d_terrain"))
+
+    seen_actions: set[str] = set()
+    cleaned: List[Tuple[str, str, str]] = []
+    btn_re = re.compile(r',?\s*Button\([^)]*Event\("([a-zA-Z0-9_]+)"[^)]*\)\s*\)')
+
+    for role, size, body in blocks:
+        def _keep_or_strip(match: re.Match) -> str:
+            act = match.group(1)
+            if act == "isolate_changes" and not has_unchanged:
+                return ""
+            if act == "toggle_nodata":
+                return ""
+            if act == "open_3d" and not has_3d:
+                return ""
+            if act in ("toggle_explain", "isolate_changes", "reset_filters", "open_3d", "ask_ai", "timeline_toggle_play", "draw_profile", "find_hotspots", "spatial_autocorr", "temporal_anomaly", "analyze_aoi", "compare_layers"):
+                if act in seen_actions:
+                    return ""
+                seen_actions.add(act)
+            return match.group(0)
+
+        new_body = btn_re.sub(_keep_or_strip, body)
+        # Clean up empty Row([]) or leading commas left after stripping buttons
+        new_body = re.sub(r'Row\(\[\s*,\s*', 'Row([', new_body)
+        new_body = re.sub(r',\s*Row\(\[\s*\]\)', '', new_body)
+        new_body = re.sub(r'Row\(\[\s*\]\)\s*,?', '', new_body)
+        cleaned.append((role, size, new_body))
+    return cleaned
+
+
 def _merge_workspace_and_active_layer_blocks(
     llm_blocks: List[Tuple[str, str, str]],
     evidence: Dict[str, Any],
@@ -644,24 +816,33 @@ def _merge_workspace_and_active_layer_blocks(
     if active_blocks:
         out.append(active_blocks[0])
 
-    # 2. Keep LLM-authored workspace cards that focus on domain metrics, findings, datasets, comparisons, temporal
-    #    (skipping hardcoded active-layer slider/class/palette cards from the LLM so active_blocks handle the live selected file)
+    # 2. Keep LLM-authored workspace cards that focus on domain analysis recipes, task-specific probes, datasets, comparisons, temporal
+    #    (skipping duplicate active-layer cards and static narrative Callout walls)
     has_temporal_card = False
-    has_probe_buttons = False
     for role, size, body in llm_blocks:
+        if '"/raster/primary_stat_value"' in body or '"/raster/range_stat_value"' in body:
+            continue
         if 'dataPath="/classes"' in body or 'dataPath="/histogram"' in body:
             continue
         if 'label="Color Palette"' in body or 'label="Stretch Min"' in body:
             continue
         if 'dataPath="/vectors"' in body:
             continue
+        # Strip pure narrative Callout cards (Methodology / Limitations / Scientific Warning)
+        if (
+            "Callout(" in body
+            and "Button(" not in body
+            and "BarList(" not in body
+            and "SparkChart(" not in body
+            and "Histogram(" not in body
+            and "Metric(" not in body
+        ):
+            continue
         if "timeline_toggle_play" in body or 'dataPath="/timeline"' in body:
             has_temporal_card = True
-        if "toggle_explain" in body or "open_3d" in body:
-            has_probe_buttons = True
         out.append((role, size, body))
 
-    # 3. Append live active-layer class filter OR histogram mask, plus vector overlays
+    # 3. Append live active-layer class filter AND/OR histogram mask, plus vector overlays
     for b_role, b_size, b_body in active_blocks[1:]:
         if b_role in ("legend", "analysis"):
             out.append((b_role, b_size, b_body))
@@ -673,19 +854,79 @@ def _merge_workspace_and_active_layer_blocks(
                 out.append((s_role, s_size, s_body))
                 break
 
-    # 5. Ensure Explain Pixel / Highlight Gaps / 3D Terrain / Ask AI probe card is present
-    if not has_probe_buttons:
-        for s_role, s_size, s_body in synthesize_evidence_widgets(evidence, data_model, temporal_mode):
-            if "toggle_explain" in s_body:
-                out.append((s_role, s_size, s_body))
-                break
-
-    # 6. Append live active-layer Appearance & Contrast controls
+    # 5. Append live active-layer Appearance & Contrast controls (always in globe_right)
     for b_role, b_size, b_body in active_blocks[1:]:
         if b_role == "controls":
             out.append((b_role, b_size, b_body))
 
-    return out
+    return _filter_irrelevant_and_duplicate_actions(out, evidence)
+
+
+def build_active_file_data_model(
+    task_id: str,
+    run_dir: Path,
+    raster_file: Path,
+    rel_path: str,
+    stats_data: Dict[str, Any],
+    band: int = 1,
+    user_question: str = "",
+    conv_turns: Optional[List[Dict[str, Any]]] = None,
+    ts_files: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Fast, zero-LLM endpoint helper: computes ONLY the live `data_model` and file metadata
+    for the currently selected file (`raster_file`), so switching files updates all widgets
+    without regenerating widget definitions or calling OpenRouter.
+    """
+    checkpoint_q = _read_checkpoint_question(run_dir)
+    effective_q = _extract_user_only_prompt(user_question, conv_turns, checkpoint_q)
+    evidence = collect_scientific_evidence(
+        task_id=task_id,
+        run_dir=run_dir,
+        raster_file=raster_file,
+        rel_path=rel_path,
+        stats_data=stats_data,
+        band=band,
+        ts_files=ts_files,
+    )
+    has_series_ds = any(d.get("component") == "SparkChart" for d in evidence.get("dataset_catalog", []))
+    intent = classify_temporal_intent(
+        task_id=task_id,
+        question=effective_q,
+        conv_turns=conv_turns,
+        checkpoint_question=checkpoint_q,
+        enriched_timeline=evidence.get("enriched_timeline"),
+        has_series_dataset=has_series_ds,
+    )
+    temporal_mode = intent["temporal_mode"]
+    active_timeline = evidence["enriched_timeline"] if temporal_mode != "none" else None
+
+    data_model: Dict[str, Any] = {
+        "task_id": task_id,
+        "has_3d_terrain": evidence["has_3d_terrain"],
+        "temporal_mode": temporal_mode,
+        "timeline_requested": temporal_mode == "animation",
+        "raster": {
+            k: v for k, v in evidence["active_raster"].items() if k not in ("classes", "histogram")
+        },
+        "classes": evidence["active_raster"].get("classes") or [],
+        "histogram": evidence["active_raster"].get("histogram") or [],
+        "vectors": evidence["vectors"],
+        "transitions": evidence["transitions"],
+        "datasets": evidence["datasets"],
+        "timeline": active_timeline,
+    }
+    return {
+        "ok": True,
+        "data_model": data_model,
+        "meta": {
+            "raster_title": evidence["active_raster"]["title"],
+            "file_name": evidence["active_raster"]["file_name"],
+            "active_raster_path": evidence["active_raster"]["path"],
+            "temporal_mode": temporal_mode,
+            "has_3d_terrain": evidence["has_3d_terrain"],
+        },
+    }
 
 
 def generate_a2ui_hud(
@@ -736,9 +977,10 @@ def generate_a2ui_hud(
     ws_mtime_sig = _workspace_outputs_mtime_signature(evidence["outputs_dir"])
     query_sig = hashlib.sha1(effective_q.encode("utf-8", errors="ignore")).hexdigest()[:10]
 
-    # Full HUD cache includes active layer rel_path & band, while workspace LLM blocks cache is workspace-scoped!
-    hud_cache_key = (task_id, ws_mtime_sig, query_sig, rel_path, band, vw_bucket, temporal_mode)
-    ws_llm_cache_key = (task_id, ws_mtime_sig, query_sig, temporal_mode)
+    # Cache keys: task-level LLM definitions are keyed by (task_id, ws_mtime_sig, temporal_mode)
+    # and persisted to disk (`ui_definition.json`) so clicking files or restarting NEVER re-invokes OpenRouter!
+    hud_cache_key = (task_id, ws_mtime_sig, rel_path, band, vw_bucket, temporal_mode)
+    ws_llm_cache_key = (task_id, ws_mtime_sig, temporal_mode)
 
     if not force_refresh and hud_cache_key in _HUD_CACHE:
         return _HUD_CACHE[hud_cache_key]
@@ -764,13 +1006,19 @@ def generate_a2ui_hud(
         "timeline": active_timeline,
     }
 
-    # 1. Obtain workspace-level semantic widget blocks (from Workspace Cache -> Coding Agent file -> OpenRouter LLM)
+    # 1. Obtain workspace-level LLM widget definitions (In-Memory Cache -> Disk `ui_definition.json` -> OpenRouter LLM)
     source = "llm"
     llm_blocks: List[Tuple[str, str, str]] = []
 
     if not force_refresh and ws_llm_cache_key in _WORKSPACE_LLM_BLOCKS_CACHE:
         source, llm_blocks = _WORKSPACE_LLM_BLOCKS_CACHE[ws_llm_cache_key]
-    else:
+    elif not force_refresh:
+        disk_cached = _load_disk_ui_definition(run_dir, ws_mtime_sig, temporal_mode)
+        if disk_cached:
+            source, llm_blocks = disk_cached
+            _WORKSPACE_LLM_BLOCKS_CACHE[ws_llm_cache_key] = (source, llm_blocks)
+
+    if not llm_blocks:
         agent_hud_file = evidence["outputs_dir"] / "ui_hud.a2ui"
         if agent_hud_file.is_file():
             try:
@@ -791,32 +1039,33 @@ def generate_a2ui_hud(
             user_prompt = (
                 f"Viewport: {vw}x{vh}.\n"
                 f"Temporal Mode: `{temporal_mode}` ({intent.get('rationale', '')}).\n"
-                f"Compose all scientifically warranted workspace-level `<a2ui role=\"...\" size=\"...\">root = Card(...)</a2ui>` widgets for this workspace:\n"
+                f"Compose all scientifically warranted `<a2ui role=\"...\" size=\"...\">root = Card(...)</a2ui>` widgets for this workspace:\n"
                 f"```json\n{bounded_ctx}\n```"
             )
             raw_llm = _invoke_fast_llm(sys_prompt, user_prompt)
             llm_blocks = _extract_semantic_blocks(raw_llm)
-            if not llm_blocks:
-                print("[A2UI Engine] LLM unavailable -> using workspace evidence synthesizer.")
 
         if llm_blocks:
             if len(_WORKSPACE_LLM_BLOCKS_CACHE) >= _MAX_CACHE_ENTRIES:
                 _WORKSPACE_LLM_BLOCKS_CACHE.pop(next(iter(_WORKSPACE_LLM_BLOCKS_CACHE)))
             _WORKSPACE_LLM_BLOCKS_CACHE[ws_llm_cache_key] = (source, llm_blocks)
+            _save_disk_ui_definition(run_dir, ws_mtime_sig, temporal_mode, source, llm_blocks)
 
-    # 2. Merge workspace LLM blocks with live active-layer blocks (or use full deterministic synthesizer if LLM unavailable)
-    used_fallback = False
-    if llm_blocks:
-        candidate_blocks = _merge_workspace_and_active_layer_blocks(
-            llm_blocks,
-            evidence,
-            data_model,
-            temporal_mode,
+    # 2. Merge LLM-authored task-specific tools & insights with live active-layer telemetry, class/histogram filters & Color Palette controls
+    used_fallback = not bool(llm_blocks)
+    candidate_blocks = (
+        _merge_workspace_and_active_layer_blocks(
+            _enforce_dynamic_raster_bindings(llm_blocks),
+            evidence=evidence,
+            data_model=data_model,
+            temporal_mode=temporal_mode,
         )
-    else:
-        source = "evidence_synthesizer"
-        used_fallback = True
-        candidate_blocks = synthesize_evidence_widgets(evidence, data_model, temporal_mode)
+        if llm_blocks
+        else _filter_irrelevant_and_duplicate_actions(
+            synthesize_evidence_widgets(evidence, data_model, temporal_mode),
+            evidence,
+        )
+    )
 
     # 3. Compile each semantic card independently via `a2ui-agent-sdk` (with 1-shot repair for any failed LLM card)
     compiled_widgets: List[CompiledSemanticWidget] = []
@@ -861,26 +1110,6 @@ def generate_a2ui_hud(
                             widget_id=f"rep_{r_idx}",
                             role=r_role,
                             size=r_size,
-                            components=comps,
-                            estimated_height_px=estimate_widget_height_px(comps),
-                        )
-                    )
-            except Exception:
-                pass
-
-    # Fallback safety net if compilation produced 0 widgets
-    if not compiled_widgets:
-        source = "evidence_synthesizer"
-        used_fallback = True
-        for s_idx, (s_role, s_size, s_body) in enumerate(synthesize_evidence_widgets(evidence, data_model, temporal_mode)):
-            try:
-                comps = _compile_single_card_express(s_body)
-                if comps:
-                    compiled_widgets.append(
-                        CompiledSemanticWidget(
-                            widget_id=f"synth_{s_idx}",
-                            role=s_role,
-                            size=s_size,
                             components=comps,
                             estimated_height_px=estimate_widget_height_px(comps),
                         )

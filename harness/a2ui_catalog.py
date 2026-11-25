@@ -115,9 +115,9 @@ def _extra_atomic_components() -> Dict[str, Any]:
                 },
                 "interactiveAction": {
                     "type": "string",
-                    "enum": ["none", "toggle_class", "toggle_vector"],
+                    "enum": ["none", "toggle_class", "toggle_vector", "focus_feature"],
                     "default": "none",
-                    "description": "Action dispatched when a row is toggled: 'toggle_class' | 'toggle_vector' | 'none'",
+                    "description": "Action dispatched when a row is clicked: 'toggle_class' | 'toggle_vector' | 'focus_feature' | 'none'",
                 },
                 "searchable": {"type": "boolean", "default": False},
                 "maxVisible": {"type": "integer", "default": 6},

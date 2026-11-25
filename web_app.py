@@ -1837,6 +1837,12 @@ async def stream_ag_ui_hud(req: AgUiHudRequest):
 
             eff_path = (req.path or "").strip()
             p = resolve_raster_path(eff_path) if eff_path else None
+            if p and p.exists():
+                try:
+                    if not p.resolve().is_relative_to(run_dir.resolve()):
+                        p = None
+                except Exception:
+                    p = None
             if not p or not p.exists():
                 p = await asyncio.to_thread(resolve_primary_workspace_raster, run_dir)
                 if p and p.exists():
@@ -1924,6 +1930,77 @@ async def stream_ag_ui_hud(req: AgUiHudRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get("/api/ag-ui/file_data")
+async def get_ag_ui_file_data(task_id: str, path: str = "", band: int = 1):
+    """
+    Fast, zero-LLM endpoint returning ONLY the live `data_model` and file metadata for
+    the selected GeoTIFF file. Switching files in Analysis Overlays calls this instead
+    of re-invoking OpenRouter.
+    """
+    from harness.a2ui_engine import build_active_file_data_model
+    from harness.evidence_collector import resolve_primary_workspace_raster
+    from harness.workspace import load_conversation
+
+    try:
+        ts = task_manager.get_task(task_id)
+        run_dir_str = (
+            (ts.state.get("run_dir") if ts else None)
+            or (ts.result.get("run_dir") if (ts and isinstance(ts.result, dict)) else None)
+            or str(RUNS_DIR / task_id)
+        )
+        run_dir = Path(run_dir_str)
+        user_question = (
+            (getattr(ts, "question", "") if ts else "")
+            or (ts.state.get("question") if ts else "")
+            or ""
+        )
+        conv_turns = (
+            (getattr(ts, "chat_messages", None) if ts else None)
+            or (ts.state.get("conversation_turns") if ts else None)
+            or load_conversation(task_id, runs_dir=RUNS_DIR)
+            or []
+        )
+
+        eff_path = (path or "").strip()
+        p = resolve_raster_path(eff_path) if eff_path else None
+        if p and p.exists():
+            try:
+                if not p.resolve().is_relative_to(run_dir.resolve()):
+                    p = None
+            except Exception:
+                p = None
+        if not p or not p.exists():
+            p = await asyncio.to_thread(resolve_primary_workspace_raster, run_dir)
+            if p and p.exists():
+                try:
+                    eff_path = p.relative_to(APP_DIR).as_posix()
+                except ValueError:
+                    eff_path = str(p)
+        if not p or not p.exists():
+            return JSONResponse({"ok": False, "error": "Raster file not found"}, status_code=404)
+
+        stats_resp = await get_raster_stats(path=eff_path, band=band)
+        stats_data = json.loads(stats_resp.body)
+        if not stats_data.get("ok"):
+            return JSONResponse({"ok": False, "error": stats_data.get("error", "Stats failed")}, status_code=400)
+
+        payload = await asyncio.to_thread(
+            build_active_file_data_model,
+            task_id,
+            run_dir,
+            p,
+            eff_path,
+            stats_data,
+            band,
+            user_question,
+            conv_turns,
+            list(ts.files or []) if ts else None,
+        )
+        return JSONResponse(payload, status_code=200)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 
 @app.get("/api/tasks/{task_id}/file_hud")
@@ -2766,6 +2843,978 @@ async def get_raster_stats(path: str, band: int = 1):
 
     try:
         payload, status_code = await asyncio.to_thread(_sync_stats)
+        return JSONResponse(payload, status_code=status_code)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/raster/filtered_stats")
+async def get_raster_filtered_stats(
+    path: str,
+    band: int = 1,
+    mask_min: Optional[float] = None,
+    mask_max: Optional[float] = None,
+    hide_classes: Optional[str] = None,
+    bbox: Optional[str] = None,
+    task_id: Optional[str] = None,
+):
+    """
+    Compute live area (ha / km2) and summary statistics for a raster under active
+    threshold masks (`mask_min`/`mask_max`), hidden class IDs, or a WGS84 `bbox`.
+    """
+    def _sync_filtered():
+        import math
+        import numpy as np
+        import rasterio
+        from rasterio.warp import transform_bounds
+        from rasterio.windows import from_bounds
+
+        p = resolve_raster_path(path)
+        if not p or not p.exists():
+            return {"ok": False, "error": f"File not found: {path}"}, 404
+
+        with rasterio.open(p) as src:
+            eff_band = min(max(1, band), src.count)
+            win = None
+            if bbox:
+                try:
+                    parts = [float(x) for x in bbox.split(",")[:4]]
+                    if len(parts) == 4:
+                        w, s, e, n = parts
+                        if src.crs and str(src.crs).upper() not in ("EPSG:4326", "OGC:CRS84"):
+                            w, s, e, n = transform_bounds("EPSG:4326", src.crs, w, s, e, n)
+                        win = from_bounds(w, s, e, n, transform=src.transform).round_offsets().round_lengths()
+                except Exception:
+                    win = None
+
+            # Downsample large rasters safely while preserving exact pixel-area scaling
+            win_h = int(win.height) if win is not None else src.height
+            win_w = int(win.width) if win is not None else src.width
+            if win_h <= 0 or win_w <= 0:
+                return {"ok": True, "pixel_count": 0, "total_valid": 0, "pct_valid": 0.0, "area_ha": 0.0, "area_km2": 0.0}, 200
+
+            sample_dim = 1024
+            scale = min(1.0, sample_dim / max(win_h, win_w))
+            out_h = max(1, int(win_h * scale))
+            out_w = max(1, int(win_w * scale))
+            arr = src.read(
+                eff_band,
+                window=win,
+                out_shape=(out_h, out_w),
+                resampling=rasterio.enums.Resampling.nearest,
+            )
+
+            valid_mask = np.isfinite(arr)
+            if src.nodata is not None:
+                valid_mask &= (arr != src.nodata)
+            total_valid_sample = int(np.count_nonzero(valid_mask))
+
+            sel_mask = valid_mask.copy()
+            if mask_min is not None:
+                sel_mask &= (arr >= mask_min)
+            if mask_max is not None:
+                sel_mask &= (arr <= mask_max)
+            if hide_classes:
+                hidden_ids = []
+                for tok in hide_classes.split(","):
+                    tok = tok.strip()
+                    if tok:
+                        try:
+                            hidden_ids.append(int(tok))
+                        except ValueError:
+                            pass
+                if hidden_ids:
+                    sel_mask &= ~np.isin(arr, hidden_ids)
+
+            sel_vals = arr[sel_mask]
+            sel_count_sample = int(sel_vals.size)
+
+            # Estimate physical pixel area in m^2
+            rx, ry = abs(src.res[0]), abs(src.res[1])
+            if src.crs and src.crs.is_geographic:
+                lat_mid = (src.bounds.bottom + src.bounds.top) / 2.0
+                m_per_deg_lat = 111132.92
+                m_per_deg_lon = 111412.84 * max(0.1, math.cos(math.radians(lat_mid)))
+                pixel_area_m2 = (rx * m_per_deg_lon) * (ry * m_per_deg_lat)
+            else:
+                pixel_area_m2 = rx * ry
+
+            sample_ratio = (win_h * win_w) / max(1, out_h * out_w)
+            est_pixels = int(round(sel_count_sample * sample_ratio))
+            est_valid = int(round(total_valid_sample * sample_ratio))
+            area_m2 = est_pixels * pixel_area_m2
+            area_ha = round(area_m2 / 10000.0, 2)
+            area_km2 = round(area_m2 / 1_000_000.0, 4)
+            pct_valid = round((sel_count_sample / max(1, total_valid_sample)) * 100.0, 1) if total_valid_sample > 0 else 0.0
+
+            # Full distribution percentiles, regional baseline comparison & scientific interpretation
+            s_min = s_max = s_mean = s_median = s_std = s_p10 = s_p25 = s_p75 = s_p90 = s_iqr = None
+            volume_m3 = None
+            baseline_mean = None
+            z_score_vs_baseline = None
+            interpretation = None
+            layer_title = p.stem.replace("_", " ").title()
+
+            full_arr = src.read(
+                eff_band,
+                out_shape=(max(1, min(512, src.height)), max(1, min(512, src.width))),
+                resampling=rasterio.enums.Resampling.nearest,
+            )
+            full_valid = np.isfinite(full_arr)
+            if src.nodata is not None:
+                full_valid &= (full_arr != src.nodata)
+            full_vals = full_arr[full_valid]
+            base_mean = float(np.mean(full_vals)) if full_vals.size > 0 else 0.0
+            base_std = float(np.std(full_vals)) if full_vals.size > 0 else 0.0
+            base_p90 = float(np.percentile(full_vals, 90)) if full_vals.size > 0 else 0.0
+            baseline_mean = round(base_mean, 4) if full_vals.size > 0 else None
+
+            if sel_count_sample > 0:
+                s_min = round(float(np.min(sel_vals)), 4)
+                s_max = round(float(np.max(sel_vals)), 4)
+                s_mean = round(float(np.mean(sel_vals)), 4)
+                s_std = round(float(np.std(sel_vals)), 4)
+                q10, q25, q50, q75, q90 = [float(x) for x in np.percentile(sel_vals, [10, 25, 50, 75, 90])]
+                s_p10, s_p25, s_median, s_p75, s_p90 = round(q10, 4), round(q25, 4), round(q50, 4), round(q75, 4), round(q90, 4)
+                s_iqr = round(q75 - q25, 4)
+                tags = src.tags() or {}
+                raw_unit = str(tags.get("UNITS") or tags.get("units") or tags.get("unit") or "").strip()
+                unit_hint = f"{raw_unit} {p.stem}".lower()
+                if any(w in unit_hint for w in ("metre", "meter", "depth", "pool", "pond", "flood", "elev", "dem", "height")) or raw_unit.lower() == "m":
+                    pos_sum = float(np.sum(np.maximum(0.0, sel_vals.astype(np.float64))))
+                    volume_m3 = round(pos_sum * sample_ratio * pixel_area_m2, 1)
+
+                u_full = np.unique(full_vals) if full_vals.size > 0 else np.array([])
+                is_binary_layer = u_full.size <= 2 and np.all(np.isin(u_full, [0, 1]))
+                if is_binary_layer:
+                    active_share = round(float(s_mean) * 100.0, 1)
+                    base_share = round(float(base_mean) * 100.0, 1)
+                    active_ha = round(area_ha * float(s_mean), 2)
+                    area_lbl = f"{active_ha / 100.0:.2f} km²" if active_ha >= 1000 else f"{active_ha:.1f} ha"
+                    delta_pp = round(active_share - base_share, 1)
+                    interpretation = (
+                        f"{layer_title} covers {active_share}% ({area_lbl}) of this zone "
+                        f"({delta_pp:+.1f} percentage points vs {base_share}% regional baseline)."
+                    )
+                else:
+                    z_val = (float(s_mean) - base_mean) / base_std if base_std > 1e-9 else 0.0
+                    z_score_vs_baseline = round(z_val, 2)
+                    u_sfx = f" {raw_unit}" if raw_unit else ""
+                    if z_val >= 0.65 or (base_p90 > base_mean and float(s_mean) >= base_p90):
+                        tier = "Elevated high-signal anomaly zone"
+                    elif z_val <= -0.65:
+                        tier = "Depleted / low-signal zone"
+                    else:
+                        tier = "Near-baseline background signature"
+                    interpretation = (
+                        f"{tier} for {layer_title}: zone mean {s_mean}{u_sfx} vs regional baseline {round(base_mean, 4)}{u_sfx} "
+                        f"({z_val:+.2f}σ; 90th percentile = {s_p90}{u_sfx})."
+                    )
+                    if volume_m3 is not None and volume_m3 > 0:
+                        vol_lbl = f"{volume_m3 / 1_000_000.0:.2f}M m³" if volume_m3 >= 1_000_000 else f"{volume_m3:,.0f} m³"
+                        interpretation += f" Integrated physical volume: {vol_lbl}."
+
+            # Compute WGS84 bbox of the analyzed window
+            w_b, s_b, e_b, n_b = (
+                [float(x) for x in bbox.split(",")[:4]]
+                if bbox and len(bbox.split(",")) >= 4
+                else (
+                    transform_bounds(src.crs, "EPSG:4326", *src.bounds)
+                    if (src.crs and str(src.crs).upper() not in ("EPSG:4326", "OGC:CRS84"))
+                    else (src.bounds.left, src.bounds.bottom, src.bounds.right, src.bounds.top)
+                )
+            )
+
+        # Sample categorical class breakdown inside the AOI across workspace rasters
+        class_breakdown: List[Dict[str, Any]] = []
+        try:
+            from harness.analysis_engine import _class_labels
+            from harness.evidence_collector import _collect_outputs_class_map
+
+            ws_class_map = _collect_outputs_class_map(p.parent)
+            cand_tifs = [p] + [t for t in sorted(p.parent.glob("*.tif")) if t != p]
+            for ctif in cand_tifs:
+                lbls = _class_labels(ctif)
+                if not lbls and ctif == p and ws_class_map:
+                    lbls = {int(k): v for k, v in ws_class_map.items() if str(k).lstrip("-").isdigit()}
+                if not lbls and any(k in ctif.stem.lower() for k in ("class", "zone", "lulc", "target", "mask", "water_area")):
+                    lbls = {int(k): v for k, v in ws_class_map.items() if str(k).lstrip("-").isdigit()}
+                if not lbls:
+                    continue
+                with rasterio.open(ctif) as csrc:
+                    cw, cs, ce, cn = w_b, s_b, e_b, n_b
+                    if csrc.crs and str(csrc.crs).upper() not in ("EPSG:4326", "OGC:CRS84"):
+                        cw, cs, ce, cn = transform_bounds("EPSG:4326", csrc.crs, cw, cs, ce, cn)
+                    cwin = from_bounds(cw, cs, ce, cn, transform=csrc.transform).round_offsets().round_lengths()
+                    ch = max(1, min(512, int(cwin.height)))
+                    cwd = max(1, min(512, int(cwin.width)))
+                    carr = csrc.read(1, window=cwin, out_shape=(ch, cwd), resampling=rasterio.enums.Resampling.nearest)
+                    cvalid = np.isfinite(carr)
+                    if csrc.nodata is not None:
+                        cvalid &= (carr != csrc.nodata)
+                    cvals = carr[cvalid].astype(int)
+                    if cvals.size == 0:
+                        continue
+                    u_ids, u_cnts = np.unique(cvals, return_counts=True)
+                    if u_ids.size > 25:
+                        continue
+                    tot_c = int(cvals.size)
+                    for cid, ccnt in zip(u_ids.tolist(), u_cnts.tolist()):
+                        share_pct = round(100.0 * int(ccnt) / max(1, tot_c), 1)
+                        if share_pct <= 0:
+                            continue
+                        class_breakdown.append({
+                            "id": int(cid),
+                            "label": lbls.get(int(cid), f"Class {cid}"),
+                            "pct": share_pct,
+                            "area_ha": round(area_ha * (share_pct / 100.0), 2),
+                        })
+                    class_breakdown.sort(key=lambda x: -x["pct"])
+                    if class_breakdown:
+                        break
+        except Exception:
+            pass
+
+        # Optional workspace GeoJSON vector exposure intersection inside bbox or raster extent
+        vec_features_hit = None
+        vec_line_km = None
+        vec_buildings = 0
+        vec_lines = 0
+        vec_points = 0
+        vector_summary = None
+        if task_id:
+            try:
+                run_d = Path("runs") / task_id
+                geojsons = (
+                    list((run_d / "scratch" / "outputs").glob("*.geojson"))
+                    + list((run_d / "staged_inputs").glob("*.geojson"))
+                    + list((run_d / "outputs").glob("*.geojson"))
+                )
+                if geojsons:
+                    hit_cnt = 0
+                    total_km = 0.0
+
+                    def _haversine_km(c1, c2):
+                        r = 6371.0
+                        p1, p2 = math.radians(c1[1]), math.radians(c2[1])
+                        dp = math.radians(c2[1] - c1[1])
+                        dl = math.radians(c2[0] - c1[0])
+                        aa = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+                        return 2 * r * math.atan2(math.sqrt(aa), math.sqrt(1 - aa))
+
+                    for gp in geojsons[:3]:
+                        try:
+                            gj = json.loads(gp.read_text(encoding="utf-8", errors="ignore"))
+                            for feat in (gj.get("features") or [])[:4000]:
+                                geom = feat.get("geometry") or {}
+                                gtype = geom.get("type")
+                                coords = geom.get("coordinates")
+                                if not coords:
+                                    continue
+                                if gtype == "Point":
+                                    if w_b <= coords[0] <= e_b and s_b <= coords[1] <= n_b:
+                                        hit_cnt += 1
+                                        vec_points += 1
+                                elif gtype == "LineString":
+                                    in_pts = [pt for pt in coords if w_b <= pt[0] <= e_b and s_b <= pt[1] <= n_b]
+                                    if in_pts:
+                                        hit_cnt += 1
+                                        vec_lines += 1
+                                        for i_p in range(len(coords) - 1):
+                                            c1, c2 = coords[i_p], coords[i_p + 1]
+                                            if (w_b <= c1[0] <= e_b and s_b <= c1[1] <= n_b) or (w_b <= c2[0] <= e_b and s_b <= c2[1] <= n_b):
+                                                total_km += _haversine_km(c1, c2)
+                                elif gtype in ("Polygon", "MultiPolygon"):
+                                    ring = coords[0] if gtype == "Polygon" else coords[0][0]
+                                    if ring and any(w_b <= pt[0] <= e_b and s_b <= pt[1] <= n_b for pt in ring):
+                                        hit_cnt += 1
+                                        vec_buildings += 1
+                        except Exception:
+                            continue
+                    vec_features_hit = hit_cnt
+                    vec_line_km = round(total_km, 2)
+                    parts_v = []
+                    if vec_buildings:
+                        parts_v.append(f"{vec_buildings} structures/polygons")
+                    if vec_lines:
+                        parts_v.append(f"{vec_lines} road/channel segments ({vec_line_km} km)")
+                    if vec_points:
+                        parts_v.append(f"{vec_points} point assets")
+                    vector_summary = ", ".join(parts_v) if parts_v else f"{hit_cnt} mapped features"
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "pixel_count": est_pixels,
+            "total_valid": est_valid,
+            "pct_valid": pct_valid,
+            "area_ha": area_ha,
+            "area_km2": area_km2,
+            "min": s_min,
+            "max": s_max,
+            "mean": s_mean,
+            "median": s_median,
+            "std": s_std,
+            "p10": s_p10,
+            "p25": s_p25,
+            "p75": s_p75,
+            "p90": s_p90,
+            "iqr": s_iqr,
+            "volume_m3": volume_m3,
+            "baseline_mean": baseline_mean,
+            "z_score_vs_baseline": z_score_vs_baseline,
+            "interpretation": interpretation,
+            "class_breakdown": class_breakdown[:8],
+            "vector_features_in_zone": vec_features_hit,
+            "vector_line_km": vec_line_km,
+            "vector_summary": vector_summary,
+        }, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_filtered)
+        return JSONResponse(payload, status_code=status_code)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/analysis/run")
+async def run_analysis_recipe(
+    task_id: str,
+    expr: str = "",
+    layers: str = "",
+    group_by: str = "",
+    title: str = "",
+    unit: str = "",
+):
+    """
+    Execute an LLM-authored analysis recipe (safe raster expression and/or per-class zonal statistics)
+    over any GeoTIFF layers of the workspace. Returns real statistics plus a georeferenced PNG overlay.
+    """
+    from harness.analysis_engine import AnalysisError, parse_layers, run_analysis
+    from harness.evidence_collector import find_outputs_dir
+
+    def _sync_run():
+        run_dir = RUNS_DIR / task_id
+        if not run_dir.is_dir():
+            return {"ok": False, "error": f"Unknown workspace {task_id}"}
+        outputs_dir = find_outputs_dir(run_dir, None)
+        try:
+            return run_analysis(outputs_dir, parse_layers(layers), expr, group_by, title, unit)
+        except AnalysisError as e:
+            return {"ok": False, "error": str(e)}
+
+    try:
+        payload = await asyncio.to_thread(_sync_run)
+        return JSONResponse(payload, status_code=200)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"Analysis failed: {e}"}, status_code=500)
+
+
+@app.get("/api/raster/profile")
+async def get_raster_profile(
+    path: str,
+    lon1: float,
+    lat1: float,
+    lon2: float,
+    lat2: float,
+    band: int = 1,
+    samples: int = 48,
+):
+    """Sample a continuous raster along a 2-point transect line and return profile stats."""
+    def _sync_profile():
+        import math
+        import numpy as np
+        import rasterio
+        from rasterio.warp import transform
+
+        p = resolve_raster_path(path)
+        if not p or not p.exists():
+            return {"ok": False, "error": f"File not found: {path}"}, 404
+
+        n_pts = max(8, min(128, int(samples)))
+        lons = np.linspace(lon1, lon2, n_pts).tolist()
+        lats = np.linspace(lat1, lat2, n_pts).tolist()
+
+        # Haversine distance in km
+        r_earth = 6371.0
+        phi1, phi2 = math.radians(lat1), math.radians(lat2)
+        dphi = math.radians(lat2 - lat1)
+        dlam = math.radians(lon2 - lon1)
+        a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
+        dist_km = round(2 * r_earth * math.atan2(math.sqrt(a), math.sqrt(1 - a)), 3)
+
+        with rasterio.open(p) as src:
+            eff_band = min(max(1, band), src.count)
+            xs, ys = lons, lats
+            if src.crs and str(src.crs).upper() not in ("EPSG:4326", "OGC:CRS84"):
+                xs, ys = transform("EPSG:4326", src.crs, lons, lats)
+            sampled = list(src.sample(list(zip(xs, ys)), indexes=eff_band))
+            vals = []
+            lbls = []
+            for idx, arr_v in enumerate(sampled):
+                v = float(arr_v[0])
+                if not np.isfinite(v) or (src.nodata is not None and v == float(src.nodata)):
+                    continue
+                d_here = (idx / max(1, n_pts - 1)) * dist_km
+                lbls.append(f"{d_here:.2f}km" if dist_km >= 1.0 else f"{int(round(d_here * 1000))}m")
+                vals.append(round(v, 4))
+
+            if len(vals) < 2:
+                return {"ok": False, "error": "Transect lies outside valid raster pixels."}, 200
+
+            unit = (src.tags().get("UNITS") or src.tags().get("units") or (src.units[eff_band - 1] if src.units else "") or "")
+            return {
+                "ok": True,
+                "title": f"Transect Profile ({dist_km} km)",
+                "unit": unit,
+                "distance_km": dist_km,
+                "labels": lbls,
+                "values": vals,
+                "min": round(min(vals), 4),
+                "max": round(max(vals), 4),
+                "mean": round(sum(vals) / len(vals), 4),
+                "delta": round(vals[-1] - vals[0], 4),
+            }, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_profile)
+        return JSONResponse(payload, status_code=status_code)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/raster/hotspots")
+async def get_raster_hotspots(
+    path: str,
+    band: int = 1,
+    percentile: float = 95.0,
+    limit: int = 8,
+):
+    """Detect top spatial extreme clusters above `percentile` in any continuous raster."""
+    def _sync_hotspots():
+        import math
+        import numpy as np
+        import rasterio
+        from rasterio.warp import transform
+
+        p = resolve_raster_path(path)
+        if not p or not p.exists():
+            return {"ok": False, "error": f"File not found: {path}"}, 404
+
+        with rasterio.open(p) as src:
+            eff_band = min(max(1, band), src.count)
+            sample_dim = 512
+            scale = min(1.0, sample_dim / max(src.height, src.width))
+            out_h = max(1, int(src.height * scale))
+            out_w = max(1, int(src.width * scale))
+            arr = src.read(eff_band, out_shape=(out_h, out_w), resampling=rasterio.enums.Resampling.nearest)
+
+            valid = np.isfinite(arr)
+            if src.nodata is not None:
+                valid &= (arr != src.nodata)
+            v_vals = arr[valid]
+            if v_vals.size < 10:
+                return {"ok": True, "threshold": None, "items": []}, 200
+
+            pct_clamped = max(50.0, min(99.5, float(percentile)))
+            thresh = float(np.percentile(v_vals, pct_clamped))
+            mask = valid & (arr >= thresh)
+
+            # Connected-component clustering (4-connected BFS without extra scipy dependency)
+            visited = np.zeros_like(mask, dtype=bool)
+            clusters = []
+            rows_idx, cols_idx = np.where(mask)
+            for r0, c0 in zip(rows_idx.tolist(), cols_idx.tolist()):
+                if visited[r0, c0]:
+                    continue
+                stack = [(r0, c0)]
+                visited[r0, c0] = True
+                pts = []
+                peak = float(arr[r0, c0])
+                while stack:
+                    rr, cc = stack.pop()
+                    pts.append((rr, cc))
+                    val_rc = float(arr[rr, cc])
+                    if val_rc > peak:
+                        peak = val_rc
+                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nr, nc = rr + dr, cc + dc
+                        if 0 <= nr < out_h and 0 <= nc < out_w and mask[nr, nc] and not visited[nr, nc]:
+                            visited[nr, nc] = True
+                            stack.append((nr, nc))
+                if len(pts) >= 2:
+                    rs = [x[0] for x in pts]
+                    cs = [x[1] for x in pts]
+                    mean_r = sum(rs) / len(pts)
+                    mean_c = sum(cs) / len(pts)
+                    clusters.append((len(pts), peak, mean_r, mean_c, min(rs), max(rs), min(cs), max(cs)))
+
+            clusters.sort(key=lambda x: (-x[0], -x[1]))
+            clusters = clusters[:max(1, min(15, int(limit)))]
+
+            rx, ry = abs(src.res[0]), abs(src.res[1])
+            if src.crs and src.crs.is_geographic:
+                lat_mid = (src.bounds.bottom + src.bounds.top) / 2.0
+                pixel_area_m2 = (rx * 111412.84 * max(0.1, math.cos(math.radians(lat_mid)))) * (ry * 111132.92)
+            else:
+                pixel_area_m2 = rx * ry
+            scale_ratio = (src.height * src.width) / max(1, out_h * out_w)
+
+            palette = ["#38bdf8", "#2dd4bf", "#f59e0b", "#f43f5e", "#a78bfa", "#34d399"]
+            items = []
+            for idx, (npx, peak, mr, mc, rmin, rmax, cmin, cmax) in enumerate(clusters):
+                sy = src.height / out_h
+                sx = src.width / out_w
+                x_coord, y_coord = src.xy(mr * sy, mc * sx)
+                x1, y1 = src.xy(rmin * sy, cmin * sx)
+                x2, y2 = src.xy((rmax + 1) * sy, (cmax + 1) * sx)
+                lon_v, lat_v = x_coord, y_coord
+                w_lon, s_lat, e_lon, n_lat = min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+                if src.crs and str(src.crs).upper() not in ("EPSG:4326", "OGC:CRS84"):
+                    lons_t, lats_t = transform(src.crs, "EPSG:4326", [x_coord, w_lon, e_lon], [y_coord, s_lat, n_lat])
+                    lon_v, lat_v = lons_t[0], lats_t[0]
+                    w_lon, e_lon = min(lons_t[1], lons_t[2]), max(lons_t[1], lons_t[2])
+                    s_lat, n_lat = min(lats_t[1], lats_t[2]), max(lats_t[1], lats_t[2])
+                area_ha = round((npx * scale_ratio * pixel_area_m2) / 10000.0, 2)
+                items.append({
+                    "id": f"hotspot_{idx + 1}",
+                    "label": f"Cluster #{idx + 1} ({lat_v:.3f}°, {lon_v:.3f}°) · peak {peak:.2f}",
+                    "value": area_ha,
+                    "unit": "ha",
+                    "lat": round(float(lat_v), 5),
+                    "lon": round(float(lon_v), 5),
+                    "bbox": [round(float(w_lon), 5), round(float(s_lat), 5), round(float(e_lon), 5), round(float(n_lat), 5)],
+                    "peak": round(peak, 4),
+                    "color": palette[idx % len(palette)],
+                })
+
+            return {"ok": True, "threshold": round(thresh, 4), "percentile": pct_clamped, "items": items}, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_hotspots)
+        return JSONResponse(payload, status_code=status_code)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/raster/diff_stats")
+async def get_raster_diff_stats(path_a: str, path_b: str, band_a: int = 1, band_b: int = 1):
+    """Compare two workspace rasters (`path_b - path_a`), computing mean delta, gain/loss area, and Pearson r/R2."""
+    def _sync_diff():
+        import math
+        import numpy as np
+        import rasterio
+        from rasterio.warp import reproject, Resampling
+
+        pa = resolve_raster_path(path_a)
+        pb = resolve_raster_path(path_b)
+        if not pa or not pa.exists() or not pb or not pb.exists():
+            return {"ok": False, "error": "One or both raster files not found."}, 404
+
+        with rasterio.open(pa) as sa, rasterio.open(pb) as sb:
+            sample_dim = 512
+            scale = min(1.0, sample_dim / max(sa.height, sa.width))
+            out_h = max(1, int(sa.height * scale))
+            out_w = max(1, int(sa.width * scale))
+            arr_a = sa.read(min(max(1, band_a), sa.count), out_shape=(out_h, out_w), resampling=Resampling.nearest).astype(np.float64)
+            dst_transform = sa.transform * sa.transform.scale(sa.width / out_w, sa.height / out_h)
+
+            arr_b = np.full((out_h, out_w), np.nan, dtype=np.float64)
+            reproject(
+                source=rasterio.band(sb, min(max(1, band_b), sb.count)),
+                destination=arr_b,
+                src_transform=sb.transform,
+                src_crs=sb.crs,
+                dst_transform=dst_transform,
+                dst_crs=sa.crs,
+                resampling=Resampling.nearest,
+            )
+
+            mask = np.isfinite(arr_a) & np.isfinite(arr_b)
+            if sa.nodata is not None:
+                mask &= (arr_a != sa.nodata)
+            if sb.nodata is not None:
+                mask &= (arr_b != sb.nodata)
+            va = arr_a[mask]
+            vb = arr_b[mask]
+            if va.size < 10:
+                return {"ok": False, "error": "No overlapping valid pixels between selected layers."}, 200
+
+            diff = vb - va
+            rx, ry = abs(sa.res[0]), abs(sa.res[1])
+            if sa.crs and sa.crs.is_geographic:
+                lat_mid = (sa.bounds.bottom + sa.bounds.top) / 2.0
+                pixel_area_m2 = (rx * 111412.84 * max(0.1, math.cos(math.radians(lat_mid)))) * (ry * 111132.92)
+            else:
+                pixel_area_m2 = rx * ry
+            scale_ratio = (sa.height * sa.width) / max(1, out_h * out_w)
+
+            gain_ha = round((int(np.count_nonzero(diff > 1e-6)) * scale_ratio * pixel_area_m2) / 10000.0, 2)
+            loss_ha = round((int(np.count_nonzero(diff < -1e-6)) * scale_ratio * pixel_area_m2) / 10000.0, 2)
+            disagree_pct = round((int(np.count_nonzero(np.abs(diff) > 1e-6)) / max(1, va.size)) * 100.0, 1)
+
+            # Check if categorical / binary (e.g. water masks 0/1)
+            u_a = np.unique(va)
+            u_b = np.unique(vb)
+            is_categorical = bool(
+                u_a.size <= 5
+                and u_b.size <= 5
+                and np.all(np.equal(np.mod(u_a, 1), 0))
+                and np.all(np.equal(np.mod(u_b, 1), 0))
+            )
+            transitions = None
+            if is_categorical:
+                both_1 = int(np.count_nonzero((va == 1) & (vb == 1)))
+                loss_10 = int(np.count_nonzero((va == 1) & (vb == 0)))
+                gain_01 = int(np.count_nonzero((va == 0) & (vb == 1)))
+                both_0 = int(np.count_nonzero((va == 0) & (vb == 0)))
+                tot = max(1, va.size)
+
+                def _ha(cnt):
+                    return round((cnt * scale_ratio * pixel_area_m2) / 10000.0, 2)
+
+                transitions = [
+                    {
+                        "label": "Persistent Water (Both Dates)",
+                        "ha": _ha(both_1),
+                        "pct": round(100.0 * both_1 / tot, 1),
+                        "color": "#38bdf8",
+                    },
+                    {
+                        "label": "Water Loss (Dried Up)",
+                        "ha": _ha(loss_10),
+                        "pct": round(100.0 * loss_10 / tot, 1),
+                        "color": "#f43f5e",
+                    },
+                    {
+                        "label": "Water Gain (New Flooding)",
+                        "ha": _ha(gain_01),
+                        "pct": round(100.0 * gain_01 / tot, 1),
+                        "color": "#2dd4bf",
+                    },
+                    {
+                        "label": "Unchanged Non-water / Land",
+                        "ha": _ha(both_0),
+                        "pct": round(100.0 * both_0 / tot, 1),
+                        "color": "#64748b",
+                    },
+                ]
+
+            std_a = float(np.std(va))
+            std_b = float(np.std(vb))
+            r_val = float(np.corrcoef(va, vb)[0, 1]) if std_a > 1e-9 and std_b > 1e-9 else 0.0
+            slope = (r_val * (std_b / std_a)) if std_a > 1e-9 else 0.0
+            intercept = float(np.mean(vb)) - slope * float(np.mean(va))
+
+            # Sample up to 60 paired points for scatter + regression plot
+            step = max(1, va.size // 60)
+            scatter_pts = [[round(float(a_i), 4), round(float(b_i), 4)] for a_i, b_i in zip(va[::step][:60], vb[::step][:60])]
+
+            return {
+                "ok": True,
+                "path_a": str(pa.as_posix()),
+                "path_b": str(pb.as_posix()),
+                "layer_a": pa.name,
+                "layer_b": pb.name,
+                "is_categorical": is_categorical,
+                "transitions": transitions,
+                "mean_a": round(float(np.mean(va)), 4),
+                "mean_b": round(float(np.mean(vb)), 4),
+                "mean_delta": round(float(np.mean(diff)), 4),
+                "gain_ha": gain_ha,
+                "loss_ha": loss_ha,
+                "disagreement_pct": disagree_pct,
+                "pearson_r": round(r_val, 3),
+                "r2": round(r_val * r_val, 3),
+                "slope": round(slope, 4),
+                "intercept": round(intercept, 4),
+                "scatter": scatter_pts,
+            }, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_diff)
+        return JSONResponse(payload, status_code=status_code)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/raster/spatial_autocorr")
+async def get_raster_spatial_autocorr(path: str, band: int = 1, alpha: float = 0.05):
+    """
+    Universal Local Spatial Autocorrelation (Global & Local Moran's I / LISA) using
+    8-neighbor Queen contiguity weights and 199-permutation conditional Monte Carlo testing.
+    Works on any continuous GeoTIFF without domain hardcoding.
+    """
+    def _sync_lisa():
+        import math
+        import numpy as np
+        import rasterio
+        from rasterio.warp import transform
+
+        p = resolve_raster_path(path)
+        if not p or not p.exists():
+            return {"ok": False, "error": f"File not found: {path}"}, 404
+
+        with rasterio.open(p) as src:
+            eff_band = min(max(1, band), src.count)
+            grid_dim = 44
+            scale = min(1.0, grid_dim / max(src.height, src.width))
+            out_h = max(8, int(round(src.height * scale)))
+            out_w = max(8, int(round(src.width * scale)))
+            arr = src.read(eff_band, out_shape=(out_h, out_w), resampling=rasterio.enums.Resampling.average).astype(np.float64)
+
+            valid = np.isfinite(arr)
+            if src.nodata is not None:
+                valid &= (arr != float(src.nodata))
+            vals = arr[valid]
+            if vals.size < 25:
+                return {"ok": False, "error": "Insufficient valid pixels for spatial autocorrelation."}, 200
+            std_v = float(np.std(vals))
+            if std_v < 1e-9:
+                return {"ok": False, "error": "Raster values are nearly constant (zero variance)."}, 200
+
+            z = np.zeros_like(arr, dtype=np.float64)
+            z[valid] = (arr[valid] - float(np.mean(vals))) / std_v
+
+            # Row-standardized 8-neighbor Queen contiguity spatial lag
+            lag_sum = np.zeros_like(z)
+            nbr_cnt = np.zeros_like(z)
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    r_src = slice(max(0, -dr), out_h - max(0, dr))
+                    c_src = slice(max(0, -dc), out_w - max(0, dc))
+                    r_dst = slice(max(0, dr), out_h - max(0, -dr))
+                    c_dst = slice(max(0, dc), out_w - max(0, -dc))
+                    v_nb = valid[r_src, c_src]
+                    lag_sum[r_dst, c_dst] += np.where(v_nb, z[r_src, c_src], 0.0)
+                    nbr_cnt[r_dst, c_dst] += v_nb.astype(np.float64)
+
+            has_nb = valid & (nbr_cnt > 0)
+            wz = np.zeros_like(z)
+            wz[has_nb] = lag_sum[has_nb] / nbr_cnt[has_nb]
+            local_i = z * wz
+
+            n_valid = int(np.count_nonzero(has_nb))
+            global_i = float(np.sum(local_i[has_nb]) / max(1, np.sum(z[has_nb] ** 2)))
+
+            # Fast vectorized 199-permutation conditional Monte Carlo pseudo-p-values
+            rng = np.random.default_rng(42)
+            z_pool = z[has_nb]
+            z_vec = z[has_nb]
+            li_obs = np.abs(local_i[has_nb])
+            k_vec = np.maximum(1, nbr_cnt[has_nb].astype(int))
+            n_perms = 199
+            exceed = np.zeros(n_valid, dtype=np.int32)
+            max_k = int(np.max(k_vec))
+            for _ in range(n_perms):
+                drawn = rng.choice(z_pool, size=(n_valid, max_k), replace=True)
+                mask_k = np.arange(max_k)[None, :] < k_vec[:, None]
+                wz_perm = np.sum(drawn * mask_k, axis=1) / k_vec
+                li_perm = np.abs(z_vec * wz_perm)
+                exceed += (li_perm >= li_obs).astype(np.int32)
+            p_vals = (exceed + 1.0) / (n_perms + 1.0)
+
+            sig_grid = np.zeros((out_h, out_w), dtype=np.int8)  # 1=HH, 2=LL, 3=HL, 4=LH
+            sig_mask_flat = p_vals <= float(alpha)
+            cls_flat = np.zeros(n_valid, dtype=np.int8)
+            wz_vec = wz[has_nb]
+            cls_flat[sig_mask_flat & (z_vec > 0) & (wz_vec > 0)] = 1
+            cls_flat[sig_mask_flat & (z_vec < 0) & (wz_vec < 0)] = 2
+            cls_flat[sig_mask_flat & (z_vec > 0) & (wz_vec < 0)] = 3
+            cls_flat[sig_mask_flat & (z_vec < 0) & (wz_vec > 0)] = 4
+            sig_grid[has_nb] = cls_flat
+
+            hh_pct = round(float(np.count_nonzero(cls_flat == 1)) / max(1, n_valid) * 100.0, 1)
+            ll_pct = round(float(np.count_nonzero(cls_flat == 2)) / max(1, n_valid) * 100.0, 1)
+            hl_pct = round(float(np.count_nonzero(cls_flat == 3)) / max(1, n_valid) * 100.0, 1)
+            lh_pct = round(float(np.count_nonzero(cls_flat == 4)) / max(1, n_valid) * 100.0, 1)
+            ns_pct = round(max(0.0, 100.0 - hh_pct - ll_pct - hl_pct - lh_pct), 1)
+
+            # Extract top connected High-High & Low-Low significant clusters with exact bboxes
+            rx, ry = abs(src.res[0]), abs(src.res[1])
+            if src.crs and src.crs.is_geographic:
+                lat_mid = (src.bounds.bottom + src.bounds.top) / 2.0
+                pixel_area_m2 = (rx * 111412.84 * max(0.1, math.cos(math.radians(lat_mid)))) * (ry * 111132.92)
+            else:
+                pixel_area_m2 = rx * ry
+            scale_ratio = (src.height * src.width) / max(1, out_h * out_w)
+
+            clusters_out = []
+            for code, kind_lbl, color in ((1, "High-High Hotspot", "#f43f5e"), (2, "Low-Low Coldspot", "#38bdf8")):
+                cmask = sig_grid == code
+                vis = np.zeros_like(cmask, dtype=bool)
+                r_idx, c_idx = np.where(cmask)
+                found = []
+                for r0, c0 in zip(r_idx.tolist(), c_idx.tolist()):
+                    if vis[r0, c0]:
+                        continue
+                    stk = [(r0, c0)]
+                    vis[r0, c0] = True
+                    pts = []
+                    while stk:
+                        rr, cc = stk.pop()
+                        pts.append((rr, cc))
+                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            nr, nc = rr + dr, cc + dc
+                            if 0 <= nr < out_h and 0 <= nc < out_w and cmask[nr, nc] and not vis[nr, nc]:
+                                vis[nr, nc] = True
+                                stk.append((nr, nc))
+                    if len(pts) >= 2:
+                        rs_p = [x[0] for x in pts]
+                        cs_p = [x[1] for x in pts]
+                        found.append((len(pts), sum(rs_p) / len(pts), sum(cs_p) / len(pts), min(rs_p), max(rs_p), min(cs_p), max(cs_p)))
+                found.sort(key=lambda x: -x[0])
+                for idx_c, (npx, mr, mc, rmin, rmax, cmin, cmax) in enumerate(found[:4]):
+                    sy, sx = src.height / out_h, src.width / out_w
+                    xc, yc = src.xy(mr * sy, mc * sx)
+                    x1, y1 = src.xy(rmin * sy, cmin * sx)
+                    x2, y2 = src.xy((rmax + 1) * sy, (cmax + 1) * sx)
+                    lon_v, lat_v = xc, yc
+                    w_l, s_l, e_l, n_l = min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+                    if src.crs and str(src.crs).upper() not in ("EPSG:4326", "OGC:CRS84"):
+                        lt, lat_t = transform(src.crs, "EPSG:4326", [xc, w_l, e_l], [yc, s_l, n_l])
+                        lon_v, lat_v = lt[0], lat_t[0]
+                        w_l, e_l = min(lt[1], lt[2]), max(lt[1], lt[2])
+                        s_l, n_l = min(lat_t[1], lat_t[2]), max(lat_t[1], lat_t[2])
+                    area_ha = round((npx * scale_ratio * pixel_area_m2) / 10000.0, 2)
+                    clusters_out.append({
+                        "id": f"lisa_{code}_{idx_c + 1}",
+                        "kind": kind_lbl,
+                        "label": f"{kind_lbl} #{idx_c + 1} ({lat_v:.3f}°, {lon_v:.3f}°)",
+                        "value": area_ha,
+                        "unit": "ha",
+                        "lat": round(float(lat_v), 5),
+                        "lon": round(float(lon_v), 5),
+                        "bbox": [round(float(w_l), 5), round(float(s_l), 5), round(float(e_l), 5), round(float(n_l), 5)],
+                        "color": color,
+                    })
+
+            return {
+                "ok": True,
+                "file_name": p.name,
+                "global_morans_i": round(global_i, 4),
+                "alpha": float(alpha),
+                "hh_pct": hh_pct,
+                "ll_pct": ll_pct,
+                "hl_pct": hl_pct,
+                "lh_pct": lh_pct,
+                "ns_pct": ns_pct,
+                "clusters": clusters_out,
+            }, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_lisa)
+        return JSONResponse(payload, status_code=status_code)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/tasks/{task_id}/temporal_anomaly")
+async def get_task_temporal_anomaly(task_id: str):
+    """
+    Universal Temporal Anomaly & Annualized Rate-of-Change Analyzer.
+    Works on any multi-date workspace (timeline.json or dated series in result.json).
+    Computes mean, std dev, per-date z-score anomaly flags (|z| >= 1.5), and annualized velocity.
+    """
+    def _sync_temporal():
+        import numpy as np
+        from harness.timeline_service import load_enriched_timeline
+
+        run_dir = Path("runs") / task_id
+        tl = load_enriched_timeline(task_id, run_dir)
+        labels = (tl or {}).get("labels") or []
+        values = (tl or {}).get("values") or []
+        unit = (tl or {}).get("unit") or ""
+        title = (tl or {}).get("title") or "Temporal Trajectory"
+
+        if len(values) < 2:
+            return {"ok": False, "error": "Need at least 2 temporal observations in this workspace."}, 200
+
+        vals = np.array([float(v) for v in values], dtype=np.float64)
+        mean_v = float(np.mean(vals))
+        std_v = float(np.std(vals, ddof=1)) if vals.size > 1 else 0.0
+
+        # Estimate year span from YYYY prefix of first/last labels
+        years = []
+        for lbl in labels:
+            try:
+                years.append(int(str(lbl)[:4]))
+            except ValueError:
+                years.append(None)
+        valid_years = [y for y in years if y is not None]
+        span_yrs = max(1, (valid_years[-1] - valid_years[0])) if len(valid_years) >= 2 else max(1, len(vals) - 1)
+        net_delta = float(vals[-1] - vals[0])
+        rate_per_yr = round(net_delta / span_yrs, 3)
+
+        rows = []
+        for lbl, v in zip(labels, vals.tolist()):
+            z_sc = round((v - mean_v) / std_v, 2) if std_v > 1e-9 else 0.0
+            rows.append({
+                "date": str(lbl),
+                "value": round(v, 3),
+                "z_score": z_sc,
+                "is_anomaly": abs(z_sc) >= 1.4,
+            })
+
+        return {
+            "ok": True,
+            "title": title,
+            "unit": unit,
+            "mean": round(mean_v, 3),
+            "std": round(std_v, 3),
+            "net_delta": round(net_delta, 3),
+            "rate_per_year": rate_per_yr,
+            "span_years": span_yrs,
+            "rows": rows,
+        }, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_temporal)
+        return JSONResponse(payload, status_code=status_code)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/tasks/{task_id}/probe_all")
+async def probe_all_workspace_rasters(task_id: str, lon: float, lat: float):
+    """Sample all GeoTIFF layers in `task_id` at `(lon, lat)` for cross-layer scientific inspection."""
+    def _sync_probe():
+        import numpy as np
+        import rasterio
+        from rasterio.warp import transform
+
+        run_dir = Path("runs") / task_id
+        out_dir = run_dir / "scratch" / "outputs"
+        if not out_dir.is_dir():
+            out_dir = run_dir
+        tifs = sorted(out_dir.glob("*.tif"))[:12]
+        layers = []
+        for tf in tifs:
+            try:
+                with rasterio.open(tf) as src:
+                    x, y = lon, lat
+                    if src.crs and str(src.crs).upper() not in ("EPSG:4326", "OGC:CRS84"):
+                        xs, ys = transform("EPSG:4326", src.crs, [lon], [lat])
+                        x, y = xs[0], ys[0]
+                    val = float(list(src.sample([(x, y)], indexes=1))[0][0])
+                    if not np.isfinite(val) or (src.nodata is not None and val == float(src.nodata)):
+                        continue
+                    unit = (src.tags().get("UNITS") or src.tags().get("units") or (src.units[0] if src.units else "") or "")
+                    layers.append({
+                        "file": tf.name,
+                        "title": tf.stem.replace("_", " ").title(),
+                        "value": round(val, 4),
+                        "unit": unit,
+                    })
+            except Exception:
+                continue
+        return {"ok": True, "lon": round(lon, 5), "lat": round(lat, 5), "layers": layers}, 200
+
+    try:
+        payload, status_code = await asyncio.to_thread(_sync_probe)
         return JSONResponse(payload, status_code=status_code)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)

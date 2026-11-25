@@ -50,6 +50,17 @@ export interface GeoHudAction {
   context?: Record<string, any>;
 }
 
+export interface FilteredStatsSummary {
+  pixel_count: number;
+  total_valid: number;
+  pct_valid: number;
+  area_ha: number;
+  area_km2: number;
+  min?: number | null;
+  max?: number | null;
+  mean?: number | null;
+}
+
 export interface GeoHudLiveState {
   dataModel: Record<string, any>;
   activeCmap: string;
@@ -63,6 +74,7 @@ export interface GeoHudLiveState {
   timelinePlaying: boolean;
   timelineIndex: number;
   timelineSpeedMs: number;
+  filteredStats?: FilteredStatsSummary | null;
   dispatch: (action: GeoHudAction) => void;
 }
 
@@ -80,16 +92,20 @@ function getRawProps(context: ComponentContext): Record<string, any> {
   return (context?.componentModel?.properties as Record<string, any>) || {};
 }
 
+function decodeEscapedUnicode(str: string): string {
+  return str.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
 function resolveDynamicString(val: any, dataModel: Record<string, any>): string {
   if (val == null) return '';
   if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
-    return String(val);
+    return decodeEscapedUnicode(String(val));
   }
   if (typeof val === 'object') {
-    if (typeof val.literalString === 'string') return val.literalString;
+    if (typeof val.literalString === 'string') return decodeEscapedUnicode(val.literalString);
     if (typeof val.path === 'string') {
       const resolved = resolvePointer(dataModel, val.path);
-      return resolved == null ? '' : String(resolved);
+      return resolved == null ? '' : decodeEscapedUnicode(String(resolved));
     }
   }
   return '';
@@ -122,15 +138,60 @@ function extractEventAction(actionProp: any): GeoHudAction | null {
 
 const anySchema = z.object({}).passthrough() as any;
 
-// 1. Card
+// 1. Card (auto-hides incompatible file-type cards like `/classes` on RGB/continuous or `/histogram` on categorical)
 const CardImpl = createBinderlessComponentImplementation(
   { name: 'Card', schema: anySchema },
   ({ context, buildChild }) => {
+    const hud = useGeoHud();
     const p = getRawProps(context);
     const childId = typeof p.child === 'string' ? p.child : undefined;
     const childIds = childId ? [childId] : extractChildIds(p.children);
+
+    // Inspect descendants in this surface to hide cards whose bound active-file data is empty/inapplicable
+    const surfaceComps: { get?: (id: string) => any } | undefined =
+      (context as any)?.surfaceComponents || (context as any)?.surface?.componentsModel?.components;
+    if (surfaceComps && typeof surfaceComps.get === 'function') {
+      const queue = [...childIds];
+      const visited = new Set<string>();
+      let needsClasses = false;
+      let needsHistogram = false;
+      let needsVectors = false;
+      let isPaletteOnly = false;
+      while (queue.length > 0) {
+        const cid = queue.shift()!;
+        if (visited.has(cid)) continue;
+        visited.add(cid);
+        const node = surfaceComps.get(cid);
+        if (!node) continue;
+        const props = (node.properties || {}) as Record<string, any>;
+        if (node.type === 'BarList') {
+          if (props.dataPath === '/classes') needsClasses = true;
+          if (props.dataPath === '/vectors') needsVectors = true;
+        } else if (node.type === 'Histogram' && (!props.dataPath || props.dataPath === '/histogram')) {
+          needsHistogram = true;
+        } else if (node.type === 'ChoicePicker') {
+          const lbl = String(props.label || '').toLowerCase();
+          if (lbl.includes('palette') || lbl.includes('color')) isPaletteOnly = true;
+        }
+        if (typeof props.child === 'string') queue.push(props.child);
+        for (const subId of extractChildIds(props.children)) queue.push(subId);
+      }
+      if (needsClasses && (!Array.isArray(hud.dataModel?.classes) || hud.dataModel.classes.length === 0)) {
+        return null;
+      }
+      if (needsHistogram && (!Array.isArray(hud.dataModel?.histogram) || hud.dataModel.histogram.length === 0)) {
+        return null;
+      }
+      if (needsVectors && (!Array.isArray(hud.dataModel?.vectors) || hud.dataModel.vectors.length === 0)) {
+        return null;
+      }
+      if (isPaletteOnly && hud.dataModel?.raster?.is_rgb) {
+        return null;
+      }
+    }
+
     return (
-      <div className="pointer-events-auto shrink-0 h-full flex flex-col justify-between rounded-lg bg-card border border-border shadow-2xl p-3 text-foreground">
+      <div className="pointer-events-auto shrink-0 flex flex-col rounded-lg bg-card border border-border shadow-2xl p-3 text-foreground">
         {childIds.map((id) => (
           <React.Fragment key={id}>{buildChild(id)}</React.Fragment>
         ))}
@@ -187,7 +248,7 @@ const GridImpl = createBinderlessComponentImplementation(
         ? 'grid-cols-3'
         : 'grid-cols-4';
     return (
-      <div className={`grid ${gridCls} gap-2 items-stretch min-w-0`}>
+      <div className={`grid ${gridCls} gap-2 items-start min-w-0`}>
         {ids.map((id) => (
           <React.Fragment key={id}>{buildChild(id)}</React.Fragment>
         ))}
@@ -212,7 +273,7 @@ const TextImpl = createBinderlessComponentImplementation(
     const variant = p.variant || 'body';
     if (variant === 'h1' || variant === 'h2' || variant === 'h3' || variant === 'h4') {
       return (
-        <div className="text-[12px] font-semibold tracking-tight text-foreground leading-snug truncate">
+        <div className="text-[12px] font-semibold tracking-tight text-foreground leading-snug break-words">
           {text}
         </div>
       );
@@ -278,11 +339,11 @@ const MetricImpl = createBinderlessComponentImplementation(
     };
     return (
       <div className="rounded-md bg-muted border border-border px-2.5 py-1.5 min-w-0">
-        <div className="text-[10px] text-muted-foreground truncate">{label}</div>
-        <div className={`text-[13px] font-mono font-semibold truncate mt-0.5 ${valCls[tone] || valCls.sky}`}>
+        <div className="text-[10px] text-muted-foreground leading-tight break-words">{label}</div>
+        <div className={`text-[13px] font-mono font-semibold leading-tight break-words mt-0.5 ${valCls[tone] || valCls.sky}`}>
           {value}
         </div>
-        {sub && <div className="text-[9.5px] font-mono text-muted-foreground truncate mt-0.5">{sub}</div>}
+        {sub && <div className="text-[9.5px] font-mono text-muted-foreground leading-tight break-words mt-0.5">{sub}</div>}
       </div>
     );
   }
@@ -345,14 +406,19 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
           const pctWidth = Math.max(2, Math.min(100, (Math.abs(val) / maxVal) * 100));
           const isClass = interactiveAction === 'toggle_class';
           const isVector = interactiveAction === 'toggle_vector';
+          const hasCoords =
+            (typeof item?.lat === 'number' && typeof item?.lon === 'number') ||
+            (Array.isArray(item?.bbox) && item.bbox.length >= 4);
+          const isFocus = interactiveAction === 'focus_feature' || (!isClass && !isVector && hasCoords);
 
           const numId = Number(item?.id);
           const isHiddenClass = isClass && hud.hiddenClasses.includes(numId);
           const isVectorOn = isVector && hud.activeVectors.includes(String(item?.path || item?.id));
 
-          const barColor = isClass
-            ? sampleColormapHex(hud.activeCmap || 'viridis', idx, Math.max(1, rawItems.length))
-            : item?.color || '#38bdf8';
+          // Every non-vector list follows the ACTIVE colour palette so legend colours match the map
+          const barColor = isVector
+            ? item?.color || '#38bdf8'
+            : sampleColormapHex(hud.activeCmap || 'viridis', idx, Math.max(1, rawItems.length));
 
           const handleClick = () => {
             if (isClass && !Number.isNaN(numId)) {
@@ -362,15 +428,45 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
                 name: 'toggle_vector',
                 context: { path: String(item?.path || item?.id), label: item?.label, url: item?.url },
               });
+            } else if (isFocus) {
+              hud.dispatch({
+                name: 'focus_feature',
+                context: {
+                  lat: item?.lat,
+                  lon: item?.lon,
+                  bbox: item?.bbox,
+                  label: item?.label,
+                },
+              });
             }
           };
 
-          const interactive = isClass || isVector;
+          const interactive = isClass || isVector || isFocus;
           return (
             <button
               key={String(item?.id ?? idx)}
               type="button"
+              title={isFocus ? 'Hover to flag on globe · Click to zoom' : undefined}
               onClick={interactive ? handleClick : undefined}
+              onMouseEnter={
+                isFocus
+                  ? () =>
+                      hud.dispatch({
+                        name: 'hover_feature',
+                        context: {
+                          lat: item?.lat,
+                          lon: item?.lon,
+                          bbox: item?.bbox,
+                          label: item?.label,
+                          value: val,
+                          unit: item?.unit,
+                        },
+                      })
+                  : undefined
+              }
+              onMouseLeave={
+                isFocus ? () => hud.dispatch({ name: 'hover_feature_clear' }) : undefined
+              }
               className={`w-full text-left rounded-md px-2.5 py-1.5 border transition-colors ${
                 interactive ? 'cursor-pointer hover:border-sky-400/50' : 'cursor-default'
               } ${
@@ -383,7 +479,7 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
             >
               <div className="flex items-center justify-between gap-2 text-[10.5px]">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  {interactive && (
+                  {(isClass || isVector) && (
                     <span
                       className={`w-2.5 h-2.5 rounded-sm border shrink-0 flex items-center justify-center ${
                         (isClass && !isHiddenClass) || (isVector && isVectorOn)
@@ -392,6 +488,7 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
                       }`}
                     />
                   )}
+                  {isFocus && <Crosshair className="w-3 h-3 text-sky-400 shrink-0" />}
                   <span
                     className="w-2 h-2 rounded-full shrink-0"
                     style={{ backgroundColor: barColor }}
@@ -422,6 +519,14 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
         >
           {expanded ? 'Show fewer' : `Show all ${filtered.length} items`}
         </button>
+      )}
+      {interactiveAction === 'toggle_class' && hud.hiddenClasses.length > 0 && hud.filteredStats && (
+        <div className="pt-1 border-t border-border flex items-center justify-between text-[10px] font-mono text-teal-300">
+          <span>
+            Visible: {hud.filteredStats.area_ha >= 1000 ? `${hud.filteredStats.area_km2} km²` : `${hud.filteredStats.area_ha} ha`}
+          </span>
+          <span>{hud.filteredStats.pct_valid}% of valid</span>
+        </div>
       )}
     </div>
   );
@@ -459,14 +564,18 @@ const HistogramImpl = createBinderlessComponentImplementation(
             const dimmed =
               (maskMin !== undefined && b.max < maskMin) ||
               (maskMax !== undefined && b.min > maskMax);
+            const barHex = sampleColormapHex(hud.activeCmap || 'viridis', i, Math.max(1, bins.length));
             return (
               <div
                 key={i}
                 title={`${b.min}–${b.max} ${unit} (${b.pct}%)`}
-                className={`flex-1 rounded-t-sm transition-opacity ${
-                  dimmed ? 'bg-secondary opacity-35' : 'bg-sky-400/85 hover:bg-teal-400'
+                className={`flex-1 rounded-t-sm transition-all ${
+                  dimmed ? 'bg-secondary opacity-30' : 'opacity-90 hover:opacity-100'
                 }`}
-                style={{ height: `${h}%` }}
+                style={{
+                  height: `${h}%`,
+                  backgroundColor: dimmed ? undefined : barHex,
+                }}
               />
             );
           })}
@@ -478,6 +587,18 @@ const HistogramImpl = createBinderlessComponentImplementation(
             {bins[bins.length - 1]?.label} {unit}
           </span>
         </div>
+        {(maskMin !== undefined || maskMax !== undefined) && hud.filteredStats && (
+          <div className="mt-1.5 pt-1.5 border-t border-border flex items-center justify-between text-[10px] font-mono text-teal-300">
+            <span>
+              Filtered: {hud.filteredStats.area_ha >= 1000 ? `${hud.filteredStats.area_km2} km²` : `${hud.filteredStats.area_ha} ha`} ({hud.filteredStats.pct_valid}%)
+            </span>
+            {hud.filteredStats.mean != null && (
+              <span className="text-sky-300">
+                Mean: {hud.filteredStats.mean} {unit}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -546,11 +667,15 @@ const SparkChartImpl = createBinderlessComponentImplementation(
               cy={pt.y}
               r={i === activeIdx ? 4 : 2.2}
               fill={i === activeIdx ? '#38bdf8' : '#2dd4bf'}
-              className={bindTimeline ? 'cursor-pointer' : ''}
+              className="cursor-pointer"
               onClick={
                 bindTimeline
                   ? () => hud.dispatch({ name: 'timeline_seek', context: { index: i } })
-                  : undefined
+                  : () =>
+                      hud.dispatch({
+                        name: 'select_chart_date',
+                        context: { label: pt.label, value: pt.v, index: i },
+                      })
               }
             />
           ))}
@@ -565,36 +690,53 @@ const SparkChartImpl = createBinderlessComponentImplementation(
 );
 
 // 12. Callout
-const CalloutImpl = createBinderlessComponentImplementation(
-  { name: 'Callout', schema: anySchema },
-  ({ context }) => {
-    const hud = useGeoHud();
-    const p = getRawProps(context);
-    const title = resolveDynamicString(p.title, hud.dataModel);
-    const text = resolveDynamicString(p.text, hud.dataModel);
-    const tone = p.tone || 'info';
-    const cls =
-      tone === 'warn'
-        ? 'bg-muted border-amber-500/40 text-amber-200'
-        : tone === 'neutral'
-        ? 'bg-muted border-border text-muted-foreground'
-        : 'bg-muted border-sky-500/40 text-sky-200';
-    return (
-      <div className={`rounded-md border px-2.5 py-1.5 text-[10.5px] leading-snug ${cls}`}>
-        <div className="flex items-start gap-1.5">
-          {tone === 'warn' ? (
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
-          ) : (
-            <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-400" />
-          )}
-          <div className="min-w-0 line-clamp-3">
+const CalloutView: React.FC<{ context: ComponentContext }> = ({ context }) => {
+  const hud = useGeoHud();
+  const [expanded, setExpanded] = useState(false);
+  const p = getRawProps(context);
+  const title = resolveDynamicString(p.title, hud.dataModel);
+  const text = resolveDynamicString(p.text, hud.dataModel);
+  const tone = p.tone || 'info';
+  const canExpand = text.length > 135;
+  const cls =
+    tone === 'warn'
+      ? 'bg-muted border-amber-500/40 text-amber-200'
+      : tone === 'neutral'
+      ? 'bg-muted border-border text-muted-foreground'
+      : 'bg-muted border-sky-500/40 text-sky-200';
+  return (
+    <div
+      onClick={canExpand ? () => setExpanded((e) => !e) : undefined}
+      title={canExpand ? (expanded ? 'Click to collapse' : 'Click to read full text') : undefined}
+      className={`rounded-md border px-2.5 py-1.5 text-[10.5px] leading-snug ${cls} ${
+        canExpand ? 'cursor-pointer hover:border-sky-400/60 transition-colors' : ''
+      }`}
+    >
+      <div className="flex items-start gap-1.5">
+        {tone === 'warn' ? (
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+        ) : (
+          <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-400" />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className={expanded ? '' : 'line-clamp-3'}>
             {title && <span className="font-semibold mr-1">{title}:</span>}
             <span className="opacity-90">{text}</span>
           </div>
+          {canExpand && (
+            <div className="text-[9.5px] font-mono text-sky-400 mt-0.5">
+              {expanded ? 'Show less' : 'Click to expand'}
+            </div>
+          )}
         </div>
       </div>
-    );
-  }
+    </div>
+  );
+};
+
+const CalloutImpl = createBinderlessComponentImplementation(
+  { name: 'Callout', schema: anySchema },
+  ({ context }) => <CalloutView context={context} />
 );
 
 // 13. Button
@@ -656,8 +798,6 @@ const SliderImpl = createBinderlessComponentImplementation(
     const hud = useGeoHud();
     const p = getRawProps(context);
     const label = resolveDynamicString(p.label, hud.dataModel) || 'Value';
-    const min = Number.isFinite(Number(p.min)) ? Number(p.min) : 0;
-    const max = Number.isFinite(Number(p.max)) ? Number(p.max) : 100;
     const ll = label.toLowerCase();
 
     const isTimeline = ll.includes('timeline') || ll.includes('frame');
@@ -665,6 +805,22 @@ const SliderImpl = createBinderlessComponentImplementation(
     const isMaskAbove = ll.includes('above') || ll.includes('max mask');
     const isStretchMin = ll.includes('stretch') && ll.includes('min');
     const isStretchMax = ll.includes('stretch') && ll.includes('max');
+
+    if ((isStretchMin || isStretchMax) && (hud.dataModel?.raster?.is_categorical || hud.dataModel?.raster?.is_rgb)) {
+      return null;
+    }
+
+    // Dynamically track the active raster's live min/max when switching `.tif` files!
+    const liveMin = Number(hud.dataModel?.raster?.min);
+    const liveMax = Number(hud.dataModel?.raster?.max);
+    const useLiveRange =
+      (isMaskBelow || isMaskAbove || isStretchMin || isStretchMax) &&
+      Number.isFinite(liveMin) &&
+      Number.isFinite(liveMax) &&
+      liveMax > liveMin;
+
+    const min = useLiveRange ? liveMin : Number.isFinite(Number(p.min)) ? Number(p.min) : 0;
+    const max = useLiveRange ? liveMax : Number.isFinite(Number(p.max)) ? Number(p.max) : 100;
 
     const currentVal = isTimeline
       ? hud.timelineIndex

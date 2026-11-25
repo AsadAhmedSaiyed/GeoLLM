@@ -167,22 +167,29 @@ def _clean_text(val: Any, max_chars: int = 280) -> str:
 
 def find_outputs_dir(run_dir: Path, raster_file: Optional[Path] = None) -> Path:
     if raster_file is not None and raster_file.exists():
-        if raster_file.parent.name == "outputs":
-            return raster_file.parent
-        for parent in raster_file.parents:
-            if parent.name == "outputs":
-                return parent
+        try:
+            in_run_dir = raster_file.resolve().is_relative_to(run_dir.resolve())
+        except Exception:
+            in_run_dir = False
+        if in_run_dir:
+            if raster_file.parent.name == "outputs":
+                return raster_file.parent
+            for parent in raster_file.parents:
+                if parent.name == "outputs" and parent.resolve().is_relative_to(run_dir.resolve()):
+                    return parent
     for ad in sorted(run_dir.glob("attempt_*"), reverse=True):
         od = ad / "outputs"
         if od.is_dir() and any(od.iterdir()):
             return od
+    if (run_dir / "scratch" / "outputs").is_dir() and any((run_dir / "scratch" / "outputs").iterdir()):
+        return run_dir / "scratch" / "outputs"
     if (run_dir / "outputs").is_dir() and any((run_dir / "outputs").iterdir()):
         return run_dir / "outputs"
     if (run_dir / "scratch" / "outputs").is_dir():
         return run_dir / "scratch" / "outputs"
     if (run_dir / "outputs").is_dir():
         return run_dir / "outputs"
-    return raster_file.parent if raster_file is not None else run_dir
+    return run_dir
 
 
 def resolve_primary_workspace_raster(run_dir: Path) -> Optional[Path]:
@@ -433,10 +440,10 @@ def _collect_sibling_rasters(
     siblings: List[Dict[str, Any]] = []
     if not outputs_dir.is_dir():
         return siblings
+    import numpy as np
+
     tifs = sorted(outputs_dir.glob("*.tif")) + sorted(outputs_dir.glob("*.tiff"))
     for tf in tifs[:14]:
-        if tf.resolve() == active_file.resolve():
-            continue
         # Skip raw RGB animation frames if thematic rasters exist
         if len(tifs) > 4 and any(k in tf.stem.lower() for k in ("rgb_frame", "truecolor_frame")):
             continue
@@ -445,15 +452,49 @@ def _collect_sibling_rasters(
                 btags = src.tags(1) or {}
                 tags = src.tags() or {}
                 unit = btags.get("units") or tags.get("units") or ""
-                siblings.append({
+                entry: Dict[str, Any] = {
                     "file_name": tf.name,
+                    "is_active": tf.resolve() == active_file.resolve(),
                     "title": humanize_key(tf.stem),
                     "description": desc_map.get(tf.name, ""),
                     "bands": src.count,
                     "dimensions": [src.width, src.height],
                     "dtype": str(src.dtypes[0]),
                     "unit": str(unit) if unit else "",
-                })
+                }
+                # Real per-layer statistics so the LLM can ground thresholds & recipes in actual data
+                scale = min(1.0, 256 / max(src.height, src.width))
+                arr = src.read(
+                    1,
+                    out_shape=(max(1, int(src.height * scale)), max(1, int(src.width * scale))),
+                    resampling=rasterio.enums.Resampling.nearest,
+                    masked=True,
+                )
+                vals = np.asarray(arr.compressed(), dtype=np.float64)
+                vals = vals[np.isfinite(vals)]
+                if vals.size:
+                    p02, p50, p98 = [float(x) for x in np.percentile(vals, [2, 50, 98])]
+                    entry.update({
+                        "valid_pct": round(100.0 * vals.size / max(1, arr.size), 1),
+                        "min": round(float(vals.min()), 5),
+                        "max": round(float(vals.max()), 5),
+                        "mean": round(float(vals.mean()), 5),
+                        "p02": round(p02, 5),
+                        "median": round(p50, 5),
+                        "p98": round(p98, 5),
+                    })
+                    uniq = np.unique(vals)
+                    if uniq.size <= 24 and bool(np.all(uniq == np.floor(uniq))):
+                        labels: Dict[str, str] = {}
+                        for tk, tv in {**tags, **btags}.items():
+                            mk = re.match(r"^(?:class|label|category|cat|val|value|code)[_-]?(-?\d+)$", str(tk).strip(), re.I)
+                            if mk and str(tv).strip():
+                                labels[mk.group(1)] = str(tv).strip()[:40]
+                        entry["categorical"] = True
+                        entry["class_values"] = [int(u) for u in uniq.tolist()]
+                        if labels:
+                            entry["class_labels"] = {k: v for k, v in labels.items() if int(k) in entry["class_values"]}
+                siblings.append(entry)
         except Exception:
             continue
     return siblings
@@ -538,14 +579,52 @@ def _collect_geojson_vectors(run_dir: Path, outputs_dir: Path) -> List[Dict[str,
     return vectors_out
 
 
-def _clean_transition_label(raw_key: str) -> str:
-    """Clean coded transition keys like '1:Green vegetation -> 3:Bare soil' into readable labels."""
+def _collect_outputs_class_map(outputs_dir: Path) -> Dict[int, str]:
+    """Read integer class/transition labels dynamically from sibling GeoTIFF tags in `outputs_dir`."""
+    cmap: Dict[int, str] = {}
+    if not outputs_dir.is_dir():
+        return cmap
+    try:
+        import rasterio
+    except Exception:
+        return cmap
+    for tf in sorted(outputs_dir.glob("*.tif"))[:12]:
+        try:
+            with rasterio.open(tf) as src:
+                for tag_dict in (src.tags() or {}, src.tags(1) if src.count >= 1 else {}):
+                    for tk, tv in tag_dict.items():
+                        if not tv or not str(tv).strip():
+                            continue
+                        mk = re.match(r"^(?:class|label|category|cat|val|value|code)[_-]?(-?\d+)$", str(tk).strip(), re.I)
+                        if mk:
+                            cid = int(mk.group(1))
+                            lbl = str(tv).strip()
+                            lbl = re.sub(r"\s+to\s+", " → ", lbl, flags=re.I)
+                            if cid not in cmap:
+                                cmap[cid] = lbl[0].upper() + lbl[1:]
+        except Exception:
+            continue
+    return cmap
+
+
+def _clean_transition_label(raw_key: str, class_map: Optional[Dict[int, str]] = None) -> str:
+    """Clean coded transition keys like '1:Green -> 3:Bare' or '3_to_2' into readable labels."""
     s = str(raw_key or "").strip()
     if "->" in s or "→" in s:
         sep = "->" if "->" in s else "→"
         parts = [re.sub(r"^\d+\s*:\s*", "", p.strip()) for p in s.split(sep)]
         parts = [re.sub(r"\s+proxy$", "", p, flags=re.I).strip() for p in parts]
         return " → ".join(parts)
+    m_to = re.match(r"^(\d+)\s*(?:_to_|to|-)\s*(\d+)$", s, re.I)
+    if m_to:
+        f_id, t_id = int(m_to.group(1)), int(m_to.group(2))
+        if class_map:
+            tc = f_id * 10 + t_id
+            if tc in class_map:
+                return class_map[tc]
+            if f_id in class_map and t_id in class_map:
+                return f"{class_map[f_id]} → {class_map[t_id]}"
+        return f"{f_id} → {t_id}"
     return humanize_key(s)
 
 
@@ -576,6 +655,8 @@ def _extract_result_science(
     res_path = outputs_dir / "result.json"
     if not res_path.is_file():
         return science, named_datasets
+
+    outputs_class_map = _collect_outputs_class_map(outputs_dir)
 
     try:
         rj = json.loads(res_path.read_text(encoding="utf-8", errors="ignore"))
@@ -708,13 +789,21 @@ def _extract_result_science(
                     lbl = f"({float(r['latitude']):.3f}°, {float(r['longitude']):.3f}°)"
                 else:
                     lbl = f"Item #{idx_r + 1}"
-                bar_items.append({
+                item_dict: Dict[str, Any] = {
                     "id": f"{ds_name}_{idx_r}",
                     "label": lbl,
                     "value": round(float(r[val_col]), 2),
                     "unit": unit,
                     "color": _PALETTE[idx_r % len(_PALETTE)],
-                })
+                }
+                lat_v = r.get("centroid_lat", r.get("latitude", r.get("lat")))
+                lon_v = r.get("centroid_lon", r.get("longitude", r.get("lon")))
+                if isinstance(lat_v, (int, float)) and isinstance(lon_v, (int, float)):
+                    item_dict["lat"] = float(lat_v)
+                    item_dict["lon"] = float(lon_v)
+                if isinstance(r.get("bbox"), list) and len(r["bbox"]) >= 4:
+                    item_dict["bbox"] = [float(x) for x in r["bbox"][:4]]
+                bar_items.append(item_dict)
             if bar_items:
                 named_datasets[ds_name] = {
                     "kind": "bars",
@@ -854,9 +943,14 @@ def _extract_result_science(
                         lbl = f"{f_s} → {t_s}"
                         is_same = f_s.lower() == t_s.lower()
                     else:
-                        lbl = _clean_transition_label(rk)
+                        lbl = _clean_transition_label(rk, outputs_class_map)
                         parts_arrow = [x.strip().lower() for x in lbl.split("→")]
-                        is_same = len(parts_arrow) == 2 and parts_arrow[0] == parts_arrow[1]
+                        m_same_code = re.match(r"^(\d+)\s*(?:_to_|to|-)\s*(\d+)$", str(rk).strip(), re.I)
+                        is_same = (
+                            (len(parts_arrow) == 2 and parts_arrow[0] == parts_arrow[1])
+                            or (bool(m_same_code) and m_same_code.group(1) == m_same_code.group(2))
+                            or ("persistent" in lbl.lower())
+                        )
                     items.append({
                         "id": f"tr_{idx_k}",
                         "label": lbl,
@@ -1142,6 +1236,7 @@ def collect_scientific_evidence(
                 "metric": ds["metric"],
                 "unit": ds["unit"],
                 "item_count": len(ds["items"]),
+                "has_coordinates": any(("lat" in it and "lon" in it) or "bbox" in it for it in ds["items"]),
                 "preview": ds["items"][:4],
             })
         elif ds["kind"] == "series":
