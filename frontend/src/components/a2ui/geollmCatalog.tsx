@@ -239,14 +239,20 @@ const GridImpl = createBinderlessComponentImplementation(
     const p = getRawProps(context);
     const cols = Math.min(4, Math.max(1, Number(p.columns) || 2));
     const ids = extractChildIds(p.children);
-    const gridCls =
-      cols === 1
-        ? 'grid-cols-1'
-        : cols === 2
-        ? 'grid-cols-2'
-        : cols === 3
-        ? 'grid-cols-3'
-        : 'grid-cols-4';
+    const surfaceComps = (context as any)?.surfaceComponents as Map<string, any> | undefined;
+    const isCardGrid =
+      ids.length > 0 &&
+      surfaceComps instanceof Map &&
+      ids.every((id) => surfaceComps.get(id)?.type === 'Card');
+    const gridCls = isCardGrid
+      ? 'grid-cols-[repeat(auto-fit,minmax(240px,1fr))]'
+      : cols === 1
+      ? 'grid-cols-1'
+      : cols === 2
+      ? 'grid-cols-2'
+      : cols === 3
+      ? 'grid-cols-3'
+      : 'grid-cols-4';
     return (
       <div className={`grid ${gridCls} gap-2 items-start min-w-0`}>
         {ids.map((id) => (
@@ -360,6 +366,17 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
     if (typeof p.dataPath === 'string') {
       const resolved = resolvePointer(hud.dataModel, p.dataPath);
       if (Array.isArray(resolved)) return resolved;
+      // Fallback when LLM passes '/vectors/<Label>' instead of '/vectors'
+      if (p.dataPath.startsWith('/vectors/')) {
+        const vecs = resolvePointer(hud.dataModel, '/vectors');
+        if (Array.isArray(vecs)) {
+          const target = p.dataPath.slice('/vectors/'.length).toLowerCase().replace(/[^a-z0-9]/g, '');
+          const matched = vecs.filter((v: any) =>
+            String(v?.label || '').toLowerCase().replace(/[^a-z0-9]/g, '').includes(target)
+          );
+          return matched.length > 0 ? matched : vecs;
+        }
+      }
     }
     if (Array.isArray(p.items)) return p.items;
     return [];
@@ -385,8 +402,24 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
     return <div className="text-[10.5px] text-muted-foreground italic">No items available</div>;
   }
 
+  const autoDatasetTitle =
+    typeof p.dataPath === 'string' && p.dataPath.startsWith('/datasets/')
+      ? p.dataPath
+          .slice('/datasets/'.length)
+          .replace(/_/g, ' ')
+          .replace(/\b\w/g, (c) => c.toUpperCase())
+      : null;
+
   return (
     <div className="flex flex-col gap-1.5">
+      {autoDatasetTitle && (
+        <div className="flex items-center justify-between pt-1">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+            {autoDatasetTitle}
+          </span>
+          <span className="text-[9.5px] font-mono text-muted-foreground">{rawItems.length}</span>
+        </div>
+      )}
       {(p.searchable || rawItems.length > 8) && (
         <div className="relative">
           <Search className="w-3 h-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />

@@ -142,6 +142,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   const [overlayLoadingId, setOverlayLoadingId] = useState<string | null>(null);
   const [overlayError, setOverlayError] = useState<string | null>(null);
   const [rasterCmap, setRasterCmap] = useState<string>('viridis');
+  const rasterCmapRef = useRef<string>('viridis');
+  rasterCmapRef.current = rasterCmap;
   const [rasterStretch, setRasterStretch] = useState<{ vmin?: number; vmax?: number }>({});
 
   const [fileTab, setFileTab] = useState<'all' | 'rasters' | 'images' | 'data'>('all');
@@ -582,6 +584,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     requestSeqRef.current += 1;
     setOverlayLoadingId(null);
     setOverlayError(null);
+    setRasterCmap('viridis');
+    rasterCmapRef.current = 'viridis';
     setFileTab('all');
     setHiddenClasses([]);
     setMaskBelow(null);
@@ -707,7 +711,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         if (map.getSource('src-timeline-anim-layer')) map.removeSource('src-timeline-anim-layer');
         setStopPlaybackNonce((n) => n + 1);
 
-        const pngUrl = data.png_url || api.getRasterPngUrl(fullPath);
+        const pngUrl = api.getRasterPngUrl(fullPath, { cmap: rasterCmapRef.current });
+        setAnalysisOverlay(null);
         map.addSource(sourceId, {
           type: 'image',
           url: pngUrl,
@@ -1351,7 +1356,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
 
       {/* Explainable AI Pixel Explanation Floating Card */}
       {(explainLoading || explainedPixel) && (
-        <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-[19] w-[340px] max-w-[90vw] bg-card border border-sky-400/50 rounded-lg p-3 shadow-2xl pointer-events-auto text-[11px]">
+        <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-30 w-[340px] max-w-[90vw] max-h-[calc(100vh-290px)] overflow-y-auto no-scrollbar bg-card border border-sky-400/50 rounded-lg p-3 shadow-2xl pointer-events-auto text-[11px]">
           <div className="flex items-center justify-between gap-2 mb-1.5 pb-1 border-b border-border">
             <span className="inline-flex items-center gap-1.5 font-semibold text-sky-400">
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
@@ -1508,14 +1513,36 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
               if (typeof ctx.band === 'number') handleBandChange(ctx.band);
               break;
             case 'toggle_vector': {
-              const path = String(ctx.path || '');
-              if (path) {
-                const vecName = String(ctx.label || path.split('/').pop() || 'Vector');
+              const rawPath = String(ctx.path || '').trim();
+              const rawLabel = String(ctx.label || '').trim();
+              const vectorsList: Array<any> = Array.isArray((dataModel as any)?.vectors)
+                ? (dataModel as any).vectors
+                : [];
+              const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+              const tail = rawPath.split('/').pop() || rawPath;
+              const matched = vectorsList.find((v) => {
+                const vid = String(v?.id || '');
+                const vpath = String(v?.path || '');
+                const vurl = String(v?.url || '');
+                const vlabel = String(v?.label || '');
+                return (
+                  (rawPath && (vid === rawPath || vpath === rawPath || vurl === rawPath)) ||
+                  (tail && (norm(vlabel) === norm(tail) || norm(vpath).includes(norm(tail)))) ||
+                  (rawLabel && norm(vlabel) === norm(rawLabel))
+                );
+              });
+              const resolvedPath = String(matched?.path || matched?.id || rawPath);
+              const resolvedUrl =
+                (typeof matched?.url === 'string' && matched.url) ||
+                (typeof ctx.url === 'string' && ctx.url) ||
+                (resolvedPath && resolvedPath.includes('.') ? `/${resolvedPath.replace(/^\/+/, '')}` : '');
+              if (resolvedPath && resolvedUrl) {
+                const vecName = String(matched?.label || rawLabel || resolvedPath.split('/').pop() || 'Vector');
                 const vecObj: FileHudVectorOption = {
-                  id: path,
+                  id: resolvedPath,
                   name: vecName,
                   label: vecName,
-                  url: typeof ctx.url === 'string' && ctx.url ? ctx.url : `/${path.replace(/^\/+/, '')}`,
+                  url: resolvedUrl,
                 };
                 void handleToggleVector(vecObj);
               }

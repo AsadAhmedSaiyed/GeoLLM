@@ -66,7 +66,8 @@ export type ScientificToolResult =
       layer_a: string;
       layer_b: string;
       is_categorical?: boolean;
-      transitions?: Array<{ label: string; ha: number; pct: number; color: string }>;
+      transitions_title?: string;
+      transitions?: Array<{ label: string; ha: number; pct: number; color: string; sub?: string }>;
       mean_a: number;
       mean_b: number;
       mean_delta: number;
@@ -119,6 +120,15 @@ export type ScientificToolResult =
       selected_pct?: number;
       signature?: Array<{ layer: string; layer_name?: string; inside: number; outside: number; delta: number }>;
       stats?: { min: number; max: number; mean: number; median: number; std: number; p02: number; p98: number };
+      change_breakdown?: {
+        gain_ha: number;
+        gain_pct: number;
+        loss_ha: number;
+        loss_pct: number;
+        net_ha: number;
+        unchanged_ha: number;
+        unchanged_pct: number;
+      };
       groups?: Array<{ value: number; label: string; area_ha: number; pct: number; means: Record<string, number> }>;
     };
 
@@ -126,62 +136,104 @@ type RecipeResult = Extract<ScientificToolResult, { kind: 'recipe' }>;
 
 const fmtArea = (ha: number) => (ha >= 1000 ? `${(ha / 100).toLocaleString(undefined, { maximumFractionDigits: 1 })} km²` : `${ha.toLocaleString()} ha`);
 
-/** Interactive analysis-recipe workbench: editable expression, live re-run, real statistics. */
+const toFieldName = (fname: string) => {
+  const clean = fname.replace(/\.tiff?$/i, '').replace(/[^a-zA-Z0-9_]/g, '_');
+  return /^\d/.test(clean) ? `f_${clean}` : clean;
+};
+
+const fmtNum = (v: number | string | undefined | null) => {
+  if (v === undefined || v === null || v === '') return '—';
+  const n = Number(v);
+  if (Number.isNaN(n)) return String(v);
+  const abs = Math.abs(n);
+  if (abs >= 100) return n.toLocaleString(undefined, { maximumFractionDigits: 1 });
+  if (abs >= 1) return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  return n.toLocaleString(undefined, { maximumFractionDigits: 3 });
+};
+
+/** Clean, layman-friendly scientific result panel with optional collapsible formula editor. */
 const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> = ({ r, onRun }) => {
-  const [expr, setExpr] = useState(r.expr);
+  const aliases = useMemo(() => Object.keys(r.layers || {}), [r.layers]);
+
+  const aliasToField = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const a of aliases) {
+      map[a] = toFieldName(r.layers[a] || a);
+    }
+    return map;
+  }, [aliases, r.layers]);
+
+  const expandToFields = (raw: string) => {
+    let out = raw || '';
+    for (const a of aliases) {
+      const fld = aliasToField[a];
+      if (fld && fld !== a) {
+        out = out.replace(new RegExp(`\\b${a}\\b`, 'g'), fld);
+      }
+    }
+    return out;
+  };
+
+  const [expr, setExpr] = useState(() => expandToFields(r.expr));
+  const [showFormula, setShowFormula] = useState(false);
   const [justRan, setJustRan] = useState(false);
   useEffect(() => {
-    setExpr(r.expr);
+    setExpr(expandToFields(r.expr));
+    if (r.runError) setShowFormula(true);
     setJustRan(true);
-    const t = setTimeout(() => setJustRan(false), 2600);
+    const t = setTimeout(() => setJustRan(false), 2400);
     return () => clearTimeout(t);
-  }, [r.expr, r.title, r.selected_area_ha, r.stats]);
-  const aliases = Object.keys(r.layers || {});
+  }, [r.expr, r.title, r.selected_area_ha, r.stats, r.runError]);
+
   const maxGroupArea = Math.max(1e-6, ...(r.groups || []).map((g) => g.area_ha));
 
-  const plainWordsFormula = useMemo(() => {
-    if (!expr) return '';
-    let translated = expr;
-    for (const a of aliases) {
-      const readable = (r.layers[a] || a).replace(/\.tiff?$/i, '').replace(/_/g, ' ');
-      translated = translated.replace(new RegExp(`\\b${a}\\b`, 'g'), `[${readable}]`);
-    }
-    // Also annotate == 1 and == 0 for binary rasters
-    const hasBinaryLayers = aliases.every((a) => {
-      const m = r.layers_meta?.[a];
-      return m && m.p02 === 0 && m.p98 === 1;
-    });
-    if (hasBinaryLayers) {
-      if (expr.trim() === 'a == 1 and b == 0') {
-        return `Net Water Loss: [${(r.layers['a'] || 'a').replace(/\.tiff?$/i, '').replace(/_/g, ' ')}] was Water (1) AND [${(r.layers['b'] || 'b').replace(/\.tiff?$/i, '').replace(/_/g, ' ')}] is Dry Land (0)`;
-      }
-      if (expr.trim() === 'a == 0 and b == 1') {
-        return `Net Water Gain: [${(r.layers['a'] || 'a').replace(/\.tiff?$/i, '').replace(/_/g, ' ')}] was Dry Land (0) AND [${(r.layers['b'] || 'b').replace(/\.tiff?$/i, '').replace(/_/g, ' ')}] is Flooded Water (1)`;
-      }
-      if (expr.trim() === 'a == 1 and b == 1') {
-        return `Persistent Water: Water in both timeframes`;
-      }
-    }
-    return translated;
-  }, [expr, aliases, r.layers, r.layers_meta]);
-
-  const hasBinaryPair = aliases.length === 2 && aliases.every((a) => {
-    const m = r.layers_meta?.[a];
-    return m && m.p02 === 0 && m.p98 === 1;
-  });
-
   return (
-    <div className="flex flex-col gap-2 text-[10px]">
-      {r.expr !== undefined && (r.expr || r.result_kind !== 'groups') && (
-        <div className="flex flex-col gap-1.5">
+    <div className="flex flex-col gap-2 text-[10.5px]">
+      {/* Compact Status / Legend + Formula Toggle Row */}
+      {(r.result_kind === 'mask' || (r.expr !== undefined && (r.expr || r.result_kind !== 'groups'))) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {r.result_kind === 'mask' && (
+              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[10px]">
+                <span className="w-2.5 h-2.5 rounded-sm bg-amber-400 border border-amber-200 shrink-0" />
+                <span>Highlighted in amber on globe</span>
+              </div>
+            )}
+            {r.change_breakdown && (
+              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-teal-500/15 border border-teal-500/40 text-teal-200 text-[10px]">
+                <span>Change map: Loss vs Gain across {fmtArea(r.valid_area_ha)}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 ml-auto">
+            {justRan && !r.isRunning && (
+              <span className="text-emerald-300 text-[9.5px] font-medium">✓ Updated</span>
+            )}
+            {r.expr !== undefined && (r.expr || r.result_kind !== 'groups') && (
+              <button
+                type="button"
+                onClick={() => setShowFormula((s) => !s)}
+                className="px-2 py-0.5 rounded-md bg-muted hover:bg-secondary border border-border text-[9.5px] text-muted-foreground hover:text-foreground cursor-pointer"
+              >
+                {showFormula ? 'Hide formula' : 'Edit formula'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Formula Editor (for advanced users) */}
+      {showFormula && r.expr !== undefined && (
+        <div className="flex flex-col gap-1.5 rounded-md bg-muted/50 border border-border p-2">
           <div className="flex items-center gap-1.5">
             <input
               value={expr}
               onChange={(e) => setExpr(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && !r.isRunning && onRun(expr)}
               spellCheck={false}
-              placeholder="Enter raster expression (e.g. water_area_2019 == 1 and water_area_2023 == 0)"
-              className="flex-1 h-7 rounded-md bg-muted border border-border px-2 font-mono text-[10.5px] text-teal-200 focus:outline-none focus:border-teal-500/60"
+              placeholder="Enter custom raster condition..."
+              className="flex-1 h-7 rounded-md bg-background border border-border px-2 font-mono text-[10.5px] text-teal-200 focus:outline-none focus:border-teal-500/60"
             />
             <button
               type="button"
@@ -194,184 +246,116 @@ const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> 
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-1 text-[9.5px]">
-            <span className="text-muted-foreground mr-0.5">Quick Presets:</span>
-            {hasBinaryPair ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = 'a == 1 and b == 0';
-                    setExpr(next);
-                    onRun(next);
-                  }}
-                  className={`px-1.5 py-0.5 rounded border text-[9px] font-mono cursor-pointer transition-colors ${
-                    expr.trim() === 'a == 1 and b == 0'
-                      ? 'bg-rose-500/25 border-rose-500/60 text-rose-200 font-semibold'
-                      : 'bg-muted hover:bg-secondary border-border text-muted-foreground'
-                  }`}
-                  title="Pixels where a=1 (water) and b=0 (dry)"
-                >
-                  Water Loss (a=1, b=0)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = 'a == 0 and b == 1';
-                    setExpr(next);
-                    onRun(next);
-                  }}
-                  className={`px-1.5 py-0.5 rounded border text-[9px] font-mono cursor-pointer transition-colors ${
-                    expr.trim() === 'a == 0 and b == 1'
-                      ? 'bg-teal-500/25 border-teal-500/60 text-teal-200 font-semibold'
-                      : 'bg-muted hover:bg-secondary border-border text-muted-foreground'
-                  }`}
-                  title="Pixels where a=0 (dry) and b=1 (flood)"
-                >
-                  Water Gain (a=0, b=1)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = 'a == 1 and b == 1';
-                    setExpr(next);
-                    onRun(next);
-                  }}
-                  className={`px-1.5 py-0.5 rounded border text-[9px] font-mono cursor-pointer transition-colors ${
-                    expr.trim() === 'a == 1 and b == 1'
-                      ? 'bg-sky-500/25 border-sky-500/60 text-sky-200 font-semibold'
-                      : 'bg-muted hover:bg-secondary border-border text-muted-foreground'
-                  }`}
-                  title="Pixels where water persisted across both years"
-                >
-                  Persistent Water (a=1, b=1)
-                </button>
-              </>
-            ) : null}
-            <span className="text-muted-foreground ml-1 mr-0.5">Insert:</span>
+            <span className="text-muted-foreground">Insert field:</span>
             {aliases.map((a) => {
-              const readable = (r.layers[a] || a).replace(/\.tiff?$/i, '').replace(/_/g, ' ');
+              const fld = aliasToField[a];
+              const m = r.layers_meta?.[a];
               return (
                 <button
                   key={a}
                   type="button"
-                  onClick={() => setExpr((prev) => `${prev} ${a}`.trim())}
+                  onClick={() => setExpr((prev) => `${prev} ${fld}`.trim())}
                   className="px-1.5 py-0.5 rounded bg-muted hover:bg-secondary border border-border text-sky-300 font-mono cursor-pointer"
-                  title={`Insert ${r.layers[a]}`}
+                  title={m ? `Range: ${fmtNum(m.p02)} to ${fmtNum(m.p98)}` : fld}
                 >
-                  + {readable} ({a})
+                  + {fld}
                 </button>
               );
             })}
-            <button
-              type="button"
-              onClick={() => setExpr((prev) => `${prev} == 1`.trim())}
-              className="px-1.5 py-0.5 rounded bg-muted hover:bg-secondary border border-border font-mono text-muted-foreground cursor-pointer"
-            >
-              == 1
-            </button>
-            <button
-              type="button"
-              onClick={() => setExpr((prev) => `${prev} == 0`.trim())}
-              className="px-1.5 py-0.5 rounded bg-muted hover:bg-secondary border border-border font-mono text-muted-foreground cursor-pointer"
-            >
-              == 0
-            </button>
-            <button
-              type="button"
-              onClick={() => setExpr((prev) => `${prev} and `.trim())}
-              className="px-1.5 py-0.5 rounded bg-muted hover:bg-secondary border border-border font-mono text-muted-foreground cursor-pointer"
-            >
-              and
-            </button>
-            {justRan && (
-              <span className="ml-auto text-emerald-300 font-mono text-[9.5px] animate-pulse">
-                ✓ Evaluated & updated globe overlay
-              </span>
-            )}
           </div>
-        </div>
-      )}
-      {plainWordsFormula && plainWordsFormula !== expr && (
-        <div className="text-[10px] text-muted-foreground leading-snug rounded bg-secondary/40 border border-border/60 px-2 py-1">
-          <span className="text-teal-300 font-semibold mr-1">Condition in words:</span>
-          <span className="font-mono text-foreground/90">{plainWordsFormula}</span>
-        </div>
-      )}
-      {r.runError && (
-        <div className="rounded-md bg-rose-500/15 border border-rose-500/40 px-2.5 py-1 text-[10px] text-rose-200 font-mono">
-          {r.runError}
-        </div>
-      )}
-      {r.result_kind === 'mask' && (
-        <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-200">
-          <span className="w-3.5 h-3.5 rounded bg-amber-400 border border-amber-200 shadow-sm shrink-0" />
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
-            <span className="font-semibold text-foreground">Globe Overlay Legend:</span>
-            <span>Golden / amber overlay highlights all matching pixels on 3D globe</span>
-            <span className="font-mono text-amber-300 font-semibold">({fmtArea(r.selected_area_ha || 0)} · {r.selected_pct}% coverage)</span>
-          </div>
-        </div>
-      )}
-      <div className="flex flex-wrap gap-1.5">
-        {aliases.map((a) => {
-          const m = r.layers_meta?.[a];
-          const readable = r.layers[a].replace(/\.tiff?$/i, '').replace(/_/g, ' ');
-          return (
-            <span key={a} title={r.layers[a]} className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-muted-foreground">
-              <span className="text-sky-300 font-semibold">{a}</span> = <span className="text-foreground/90">{readable}</span>
-              {m ? <span className="text-muted-foreground"> (range {m.p02} … {m.p98})</span> : null}
-            </span>
-          );
-        })}
-      </div>
-      {r.summary && (
-        <div className="rounded-md bg-teal-500/10 border border-teal-500/30 px-2.5 py-1.5 text-[10.5px] text-teal-100 leading-snug">
-          {r.summary}
         </div>
       )}
 
+      {r.runError && (
+        <div className="rounded-md bg-rose-500/15 border border-rose-500/40 px-2.5 py-1.5 text-[10px] text-rose-200 font-mono">
+          {r.runError}
+        </div>
+      )}
+
+      {/* Clean KPI Row */}
       {r.result_kind === 'mask' && (
-        <div className="grid grid-cols-3 gap-1.5">
-          <div className="rounded-md bg-muted border border-border px-2 py-1">
-            <div className="text-muted-foreground text-[9px]">Selected area</div>
-            <div className="font-mono font-semibold text-amber-300">{fmtArea(r.selected_area_ha || 0)}</div>
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
+            <div className="text-muted-foreground text-[9.5px]">Highlighted Area</div>
+            <div className="font-mono text-[12px] font-semibold text-amber-300">{fmtArea(r.selected_area_ha || 0)}</div>
           </div>
-          <div className="rounded-md bg-muted border border-border px-2 py-1">
-            <div className="text-muted-foreground text-[9px]">Share of valid area</div>
-            <div className="font-mono font-semibold text-teal-300">{r.selected_pct}%</div>
+          <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
+            <div className="text-muted-foreground text-[9.5px]">Share of Study Area</div>
+            <div className="font-mono text-[12px] font-semibold text-teal-300">{r.selected_pct}%</div>
           </div>
-          <div className="rounded-md bg-muted border border-border px-2 py-1">
-            <div className="text-muted-foreground text-[9px]">Valid area analysed</div>
-            <div className="font-mono font-semibold text-foreground">{fmtArea(r.valid_area_ha)}</div>
+          <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
+            <div className="text-muted-foreground text-[9.5px]">Total Analysed</div>
+            <div className="font-mono text-[12px] font-semibold text-foreground">{fmtArea(r.valid_area_ha)}</div>
           </div>
         </div>
       )}
+
       {r.result_kind === 'mask' && r.signature && r.signature.length > 0 && (
-        <div className="rounded-md border border-border overflow-hidden">
-          <div className="grid grid-cols-4 bg-muted px-2 py-1 text-[9px] text-muted-foreground font-semibold">
-            <span>Layer (alias)</span><span>Inside zone</span><span>Outside zone</span><span>Δ (In − Out)</span>
+        <div className="rounded-md border border-border overflow-hidden text-[10px]">
+          <div className="grid grid-cols-4 bg-muted px-2.5 py-1 text-[9.5px] text-muted-foreground font-semibold">
+            <span>Layer</span><span>Inside Highlight</span><span>Outside</span><span>Difference</span>
           </div>
           {r.signature.map((s) => {
-            const readable = s.layer_name || (r.layers?.[s.layer] || s.layer).replace(/\.tiff?$/i, '').replace(/_/g, ' ');
+            const readable = (s.layer_name || (r.layers?.[s.layer] || s.layer).replace(/\.tiff?$/i, '').replace(/_/g, ' '))
+              .replace(/\b\w/g, (c) => c.toUpperCase());
             return (
-              <div key={s.layer} className="grid grid-cols-4 px-2 py-1 font-mono border-t border-border/60 items-center">
-                <span className="text-sky-300 truncate" title={`${s.layer} = ${readable}`}>
-                  {readable} <span className="text-muted-foreground">({s.layer})</span>
+              <div key={s.layer} className="grid grid-cols-4 px-2.5 py-1 font-mono border-t border-border/60 items-center">
+                <span className="text-sky-300 truncate font-sans font-medium" title={readable}>
+                  {readable}
                 </span>
-                <span>{s.inside}</span>
-                <span className="text-muted-foreground">{s.outside}</span>
-                <span className={s.delta >= 0 ? 'text-teal-300' : 'text-rose-300'}>{s.delta >= 0 ? '+' : ''}{s.delta}</span>
+                <span>{fmtNum(s.inside)}</span>
+                <span className="text-muted-foreground">{fmtNum(s.outside)}</span>
+                <span className={s.delta >= 0 ? 'text-teal-300' : 'text-rose-300'}>
+                  {s.delta >= 0 ? '+' : ''}{fmtNum(s.delta)}
+                </span>
               </div>
             );
           })}
         </div>
       )}
-      {r.result_kind === 'index' && r.stats && (
-        <div className="grid grid-cols-4 gap-1.5">
-          {([['Mean', r.stats.mean], ['Median', r.stats.median], ['Std dev', r.stats.std], ['p2 … p98', `${r.stats.p02} … ${r.stats.p98}`]] as Array<[string, string | number]>).map(([k, v]) => (
-            <div key={k} className="rounded-md bg-muted border border-border px-2 py-1">
-              <div className="text-muted-foreground text-[9px]">{k}</div>
-              <div className="font-mono font-semibold text-foreground">{v}</div>
+
+      {r.result_kind === 'index' && r.change_breakdown ? (
+        <div className="grid grid-cols-4 gap-2">
+          <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
+            <div className="text-muted-foreground text-[9.5px]">Area Gained</div>
+            <div className="font-mono text-[12px] font-semibold text-teal-300">
+              +{fmtArea(r.change_breakdown.gain_ha)}
+            </div>
+            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.gain_pct}% of area</div>
+          </div>
+          <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
+            <div className="text-muted-foreground text-[9.5px]">Area Lost</div>
+            <div className="font-mono text-[12px] font-semibold text-rose-300">
+              -{fmtArea(r.change_breakdown.loss_ha)}
+            </div>
+            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.loss_pct}% of area</div>
+          </div>
+          <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
+            <div className="text-muted-foreground text-[9.5px]">Net Change</div>
+            <div className={`font-mono text-[12px] font-semibold ${r.change_breakdown.net_ha >= 0 ? 'text-teal-300' : 'text-rose-300'}`}>
+              {r.change_breakdown.net_ha >= 0 ? '+' : '-'}{fmtArea(Math.abs(r.change_breakdown.net_ha))}
+            </div>
+            <div className="text-[9px] text-muted-foreground">Gain minus Loss</div>
+          </div>
+          <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
+            <div className="text-muted-foreground text-[9.5px]">Unchanged</div>
+            <div className="font-mono text-[12px] font-semibold text-foreground">
+              {fmtArea(r.change_breakdown.unchanged_ha)}
+            </div>
+            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.unchanged_pct}% of area</div>
+          </div>
+        </div>
+      ) : r.result_kind === 'index' && r.stats && (
+        <div className="grid grid-cols-4 gap-2">
+          {([
+            ['Average', fmtNum(r.stats.mean)],
+            ['Median', fmtNum(r.stats.median)],
+            ['Spread (Std)', fmtNum(r.stats.std)],
+            ['Typical Range', `${fmtNum(r.stats.p02)} – ${fmtNum(r.stats.p98)}`],
+          ] as Array<[string, string]>).map(([k, v]) => (
+            <div key={k} className="rounded-md bg-muted border border-border px-2.5 py-1.5">
+              <div className="text-muted-foreground text-[9.5px]">{k}</div>
+              <div className="font-mono text-[12px] font-semibold text-foreground">{v}</div>
             </div>
           ))}
         </div>
@@ -884,7 +868,7 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
                 : '76px',
             right: 'calc(16px + clamp(276px, 21vw, 332px) + 12px)',
           }}
-          className="fixed bottom-3 z-20 max-h-[260px] overflow-y-auto no-scrollbar pointer-events-none transition-all duration-200 flex flex-col gap-2 [&_.grid]:items-stretch [&_.grid>div]:max-h-[210px] [&_.grid>div]:overflow-y-auto"
+          className="fixed bottom-3 z-20 max-h-[260px] overflow-y-auto no-scrollbar pointer-events-none transition-all duration-200 flex flex-col gap-2"
         >
           {scientificResult && (
             <div className="pointer-events-auto rounded-lg bg-card border border-teal-500/40 shadow-2xl p-3 text-foreground">
@@ -1093,21 +1077,28 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
                     </div>
                   </div>
                   {Array.isArray(scientificResult.transitions) && scientificResult.transitions.length > 0 ? (
-                    <div className="flex flex-col gap-1 pt-0.5">
-                      <div className="text-[9.5px] font-semibold text-muted-foreground flex items-center justify-between">
-                        <span>Categorical Transition Dynamics</span>
-                        <span className="font-mono text-[9px] text-teal-400">Class Change Matrix</span>
+                    <div className="flex flex-col gap-1.5 pt-0.5">
+                      <div className="text-[9.5px] font-semibold text-muted-foreground flex items-center justify-between gap-2">
+                        <span className="truncate">{scientificResult.transitions_title || 'Class Breakdown'}</span>
+                        <span className="font-mono text-[9px] text-teal-400 shrink-0">Area · Share</span>
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5">
+                      <div className="grid grid-cols-2 gap-1.5 max-h-[115px] overflow-y-auto no-scrollbar">
                         {scientificResult.transitions.map((t, idx) => (
-                          <div key={idx} className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-muted/60 border border-border text-[9.5px]">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: t.color }} />
-                              <span className="truncate text-foreground/90">{t.label}</span>
+                          <div key={idx} className="flex flex-col gap-0.5 px-2 py-1 rounded bg-muted/60 border border-border text-[9.5px]">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: t.color }} />
+                                <span className="truncate text-foreground/90 font-medium" title={t.label}>{t.label}</span>
+                              </div>
+                              <span className="font-mono font-medium text-teal-300 shrink-0">
+                                {fmtArea(t.ha)} · {t.pct}%
+                              </span>
                             </div>
-                            <span className="font-mono font-medium text-teal-300 shrink-0">
-                              {fmtArea(t.ha)} · {t.pct}%
-                            </span>
+                            {t.sub && (
+                              <div className="text-[8.5px] text-muted-foreground pl-4 truncate" title={t.sub}>
+                                {t.sub}
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -1118,25 +1109,59 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
                     const ys = pts.map((p) => p[1]);
                     const minX = Math.min(...xs), maxX = Math.max(...xs), spanX = maxX - minX || 1;
                     const minY = Math.min(...ys), maxY = Math.max(...ys), spanY = maxY - minY || 1;
-                    const w = 320, h = 48;
-                    const sx = (v: number) => 6 + ((v - minX) / spanX) * (w - 12);
-                    const sy = (v: number) => h - 5 - ((v - minY) / spanY) * (h - 10);
+                    const w = 360, h = 92;
+                    const padL = 36, padR = 10, padT = 8, padB = 20;
+                    const plotW = w - padL - padR;
+                    const plotH = h - padT - padB;
+                    const sx = (v: number) => padL + ((v - minX) / spanX) * plotW;
+                    const sy = (v: number) => padT + plotH - ((v - minY) / spanY) * plotH;
                     const m = scientificResult.slope ?? 0;
                     const b = scientificResult.intercept ?? 0;
+                    const labelA = (scientificResult.layer_a || 'Layer A').replace(/\.tiff?$/i, '').replace(/_/g, ' ');
+                    const labelB = (scientificResult.layer_b || 'Layer B').replace(/\.tiff?$/i, '').replace(/_/g, ' ');
                     return (
-                      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[48px] rounded bg-muted/60 border border-border">
-                        {pts.map(([px, py], i) => (
-                          <circle key={i} cx={sx(px)} cy={sy(py)} r="2" fill="#38bdf8" opacity="0.7" />
-                        ))}
-                        <line
-                          x1={sx(minX)}
-                          y1={Math.max(2, Math.min(h - 2, sy(m * minX + b)))}
-                          x2={sx(maxX)}
-                          y2={Math.max(2, Math.min(h - 2, sy(m * maxX + b)))}
-                          stroke="#f59e0b"
-                          strokeWidth="1.5"
-                        />
-                      </svg>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center justify-between text-[9px] text-muted-foreground">
+                          <span className="font-medium text-foreground/80 truncate">
+                            {labelB} (Y) vs {labelA} (X)
+                          </span>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <span className="inline-flex items-center gap-1">
+                              <span className="w-2 h-2 rounded-full bg-sky-400 inline-block" />
+                              Sampled pixels
+                            </span>
+                            <span className="inline-flex items-center gap-1">
+                              <span className="w-3 h-0.5 bg-amber-400 inline-block" />
+                              Trend (r={scientificResult.pearson_r})
+                            </span>
+                          </div>
+                        </div>
+                        <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[92px] rounded bg-muted/60 border border-border">
+                          {/* Subtle gridlines */}
+                          <line x1={padL} y1={padT} x2={padL} y2={padT + plotH} stroke="#475569" strokeWidth="0.7" />
+                          <line x1={padL} y1={padT + plotH} x2={padL + plotW} y2={padT + plotH} stroke="#475569" strokeWidth="0.7" />
+                          <line x1={padL} y1={padT + plotH / 2} x2={padL + plotW} y2={padT + plotH / 2} stroke="#334155" strokeWidth="0.5" strokeDasharray="3,3" />
+                          {/* Y-axis ticks */}
+                          <text x={padL - 4} y={padT + 4} textAnchor="end" fill="#94a3b8" fontSize="7.5" fontFamily="monospace">{fmtNum(maxY)}</text>
+                          <text x={padL - 4} y={padT + plotH} textAnchor="end" fill="#94a3b8" fontSize="7.5" fontFamily="monospace">{fmtNum(minY)}</text>
+                          {/* X-axis ticks */}
+                          <text x={padL} y={h - 5} textAnchor="start" fill="#94a3b8" fontSize="7.5" fontFamily="monospace">{fmtNum(minX)}</text>
+                          <text x={padL + plotW / 2} y={h - 5} textAnchor="middle" fill="#cbd5e1" fontSize="7.5">{labelA}</text>
+                          <text x={padL + plotW} y={h - 5} textAnchor="end" fill="#94a3b8" fontSize="7.5" fontFamily="monospace">{fmtNum(maxX)}</text>
+                          {/* Scatter points & OLS trend line */}
+                          {pts.map(([px, py], i) => (
+                            <circle key={i} cx={sx(px)} cy={sy(py)} r="2.2" fill="#38bdf8" opacity="0.75" />
+                          ))}
+                          <line
+                            x1={sx(minX)}
+                            y1={Math.max(padT, Math.min(padT + plotH, sy(m * minX + b)))}
+                            x2={sx(maxX)}
+                            y2={Math.max(padT, Math.min(padT + plotH, sy(m * maxX + b)))}
+                            stroke="#f59e0b"
+                            strokeWidth="1.6"
+                          />
+                        </svg>
+                      </div>
                     );
                   })()}
                 </div>
@@ -1314,7 +1339,11 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
               })()}
             </div>
           )}
-          {bottomSurface && <A2uiSurface key={`bottom_${surfaceVersion}`} surface={bottomSurface} />}
+          {!scientificResult && bottomSurface && (
+            <div className="[&_.grid]:items-stretch [&_.bg-card]:h-full [&_.bg-card]:max-h-[220px] [&_.bg-card]:overflow-y-auto [&_button]:py-1 [&_button]:text-[10.5px]">
+              <A2uiSurface key={`bottom_${surfaceVersion}`} surface={bottomSurface} />
+            </div>
+          )}
         </div>
       )}
 

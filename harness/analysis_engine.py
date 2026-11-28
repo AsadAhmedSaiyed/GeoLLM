@@ -86,6 +86,26 @@ def _collect_names(tree: ast.AST) -> List[str]:
     return sorted({n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id not in _FUNCS})
 
 
+def _parse_band_attr(attr: str) -> Optional[int]:
+    m = re.fullmatch(r"(?:band_?|b)(\d+)", attr.strip().lower())
+    return int(m.group(1)) if m else None
+
+
+def _collect_band_refs(tree: ast.AST) -> Dict[str, List[int]]:
+    """Collect 1-indexed band numbers referenced via `layer.band_N`, `layer.bN`, or `layer[N]`."""
+    refs: Dict[str, set] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            bidx = _parse_band_attr(node.attr)
+            if bidx is not None:
+                refs.setdefault(node.value.id, set()).add(bidx)
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            sl = node.slice
+            if isinstance(sl, ast.Constant) and isinstance(sl.value, int) and not isinstance(sl.value, bool):
+                refs.setdefault(node.value.id, set()).add(int(sl.value))
+    return {k: sorted(v) for k, v in refs.items()}
+
+
 def _as_bool(v: Any) -> np.ndarray:
     a = np.asarray(v)
     if a.dtype == bool:
@@ -120,6 +140,15 @@ def _eval(node: ast.AST, env: Dict[str, np.ndarray], budget: List[int]) -> Any:
         a = _eval(node.left, env, budget)
         b = _eval(node.right, env, budget)
         op = node.op
+        if isinstance(op, (ast.Add, ast.Sub, ast.Mult, ast.Mod)):
+            if isinstance(a, np.ndarray) and a.dtype == bool:
+                a = a.astype(np.float64)
+            elif isinstance(a, bool):
+                a = float(a)
+            if isinstance(b, np.ndarray) and b.dtype == bool:
+                b = b.astype(np.float64)
+            elif isinstance(b, bool):
+                b = float(b)
         if isinstance(op, ast.Add):
             return a + b
         if isinstance(op, ast.Sub):
@@ -169,6 +198,21 @@ def _eval(node: ast.AST, env: Dict[str, np.ndarray], budget: List[int]) -> Any:
             result = r if result is None else np.logical_and(result, r)
             left = right
         return result
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name):
+            bidx = _parse_band_attr(node.attr)
+            key = f"{node.value.id}__band_{bidx}" if bidx is not None else ""
+            if key and key in env:
+                return env[key]
+            raise AnalysisError(f"Unsupported band attribute '{node.value.id}.{node.attr}'.")
+        raise AnalysisError("Unsupported attribute syntax.")
+    if isinstance(node, ast.Subscript):
+        if isinstance(node.value, ast.Name) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+            key = f"{node.value.id}__band_{int(node.slice.value)}"
+            if key in env:
+                return env[key]
+            raise AnalysisError(f"Band {node.slice.value} is not available for '{node.value.id}'.")
+        raise AnalysisError("Unsupported subscript syntax.")
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or node.func.id not in _FUNCS or node.keywords:
             raise AnalysisError("Only abs, sqrt, log, log10, exp, square, minimum, maximum, clip, where are allowed.")
@@ -294,7 +338,25 @@ def run_analysis(
 
     first_alias = next(iter(paths))
     arrays: Dict[str, np.ndarray] = {}
+    band_arrays: Dict[Tuple[str, int], np.ndarray] = {}
     metas: Dict[str, Dict[str, Any]] = {}
+
+    # Map clean filename stems (e.g. water_mask_2019, spectral_features) to their declared alias
+    stem_to_alias: Dict[str, str] = {}
+    for alias, fname in list(layers.items()):
+        stem_clean = re.sub(r"[^a-zA-Z0-9_]", "_", Path(fname).stem)
+        if stem_clean and stem_clean[0].isdigit():
+            stem_clean = f"f_{stem_clean}"
+        if stem_clean:
+            stem_to_alias[stem_clean] = alias
+
+    band_refs_raw = _collect_band_refs(tree) if tree is not None else {}
+    bands_needed: Dict[str, set] = {}
+    for name, bidxs in band_refs_raw.items():
+        al = name if name in paths else stem_to_alias.get(name)
+        if al:
+            bands_needed.setdefault(al, set()).update(bidxs)
+
     with rasterio.open(paths[first_alias]) as ref:
         scale = min(1.0, MAX_GRID_DIM / max(ref.height, ref.width))
         out_h, out_w = max(2, int(ref.height * scale)), max(2, int(ref.width * scale))
@@ -304,30 +366,50 @@ def run_analysis(
         for alias, p in paths.items():
             with rasterio.open(p) as ds:
                 is_int = np.issubdtype(np.dtype(ds.dtypes[0]), np.integer)
-                dst = np.full((out_h, out_w), np.nan, dtype=np.float32)
-                reproject(
-                    source=rasterio.band(ds, 1), destination=dst, src_transform=ds.transform, src_crs=ds.crs,
-                    src_nodata=ds.nodata, dst_transform=grid_t, dst_crs=ref.crs, dst_nodata=np.nan,
-                    resampling=Resampling.nearest if (is_int or alias == group_alias) else Resampling.bilinear,
-                )
-                dst[~np.isfinite(dst)] = np.nan
-                arrays[alias] = dst
+                req_bands = sorted({1} | bands_needed.get(alias, set()))
+                for bidx in req_bands:
+                    if bidx < 1 or bidx > ds.count:
+                        raise AnalysisError(
+                            f"Band {bidx} requested for '{p.name}', but file only has {ds.count} band(s)."
+                        )
+                    dst = np.full((out_h, out_w), np.nan, dtype=np.float32)
+                    reproject(
+                        source=rasterio.band(ds, bidx), destination=dst, src_transform=ds.transform, src_crs=ds.crs,
+                        src_nodata=ds.nodata, dst_transform=grid_t, dst_crs=ref.crs, dst_nodata=np.nan,
+                        resampling=Resampling.nearest if (is_int or alias == group_alias) else Resampling.bilinear,
+                    )
+                    dst[~np.isfinite(dst)] = np.nan
+                    if bidx == 1:
+                        arrays[alias] = dst
+                    band_arrays[(alias, bidx)] = dst
         ref_meta_overlay = None
 
         used = _collect_names(tree) if tree is not None else []
+        resolved_used: List[str] = []
         for n in used:
-            if n not in arrays:
-                raise AnalysisError(f"Unknown layer '{n}'. Declared layers: {', '.join(layers.keys())}")
-        valid_aliases = used or [first_alias]
+            if n in arrays:
+                resolved_used.append(n)
+            elif n in stem_to_alias and stem_to_alias[n] in arrays:
+                resolved_used.append(stem_to_alias[n])
+            else:
+                avail = sorted(set(stem_to_alias.keys()) | set(layers.keys()))
+                raise AnalysisError(f"Unknown field '{n}'. Available fields: {', '.join(avail)}")
+        valid_aliases = resolved_used or [first_alias]
         valid = np.ones((out_h, out_w), dtype=bool)
         for n in valid_aliases:
-            valid &= np.isfinite(arrays[n])
+            bset = sorted(bands_needed.get(n, set()))
+            if bset:
+                for bidx in bset:
+                    valid &= np.isfinite(band_arrays[(n, bidx)])
+            else:
+                valid &= np.isfinite(arrays[n])
         n_valid = int(valid.sum())
         if n_valid < 10:
             raise AnalysisError("The selected layers have no overlapping valid pixels.")
 
         for alias in layers:
-            a = arrays[alias]
+            bset = sorted(bands_needed.get(alias, set()))
+            a = band_arrays[(alias, bset[0])] if len(bset) == 1 else arrays[alias]
             v = a[np.isfinite(a)]
             if v.size:
                 metas[alias] = {
@@ -340,12 +422,17 @@ def run_analysis(
         boolean = False
         if tree is not None:
             env = {k: np.asarray(v, dtype=np.float64) for k, v in arrays.items() if k != "__group__"}
-            # Allow referencing layers by their actual filename stems (e.g. `water_area_2019 == 1 and water_area_2023 == 0`)
-            # in addition to single-letter aliases (`a`, `b`)
-            for alias, fname in list(layers.items()):
-                stem_clean = re.sub(r'[^a-zA-Z0-9_]', '_', Path(fname).stem)
-                if stem_clean and stem_clean not in env and alias in env:
+            for stem_clean, alias in stem_to_alias.items():
+                if stem_clean not in env and alias in env:
                     env[stem_clean] = env[alias]
+            for (alias, bidx), barr in band_arrays.items():
+                if alias == "__group__":
+                    continue
+                arr64 = np.asarray(barr, dtype=np.float64)
+                env[f"{alias}__band_{bidx}"] = arr64
+                for stem_clean, al in stem_to_alias.items():
+                    if al == alias:
+                        env[f"{stem_clean}__band_{bidx}"] = arr64
             res = _eval(tree, env, [0])
             res = np.asarray(res)
             if res.ndim == 0:
@@ -386,20 +473,35 @@ def run_analysis(
             # per-layer signature inside vs outside the selection
             sig = []
             for alias in layers:
-                a = arrays[alias]
-                ins = a[sel_mask & np.isfinite(a)]
-                outs = a[valid & ~sel_mask & np.isfinite(a)]
-                if ins.size and outs.size:
-                    sig.append({
-                        "layer": alias,
-                        "layer_name": Path(layers[alias]).stem.replace("_", " "),
-                        "inside": round(float(ins.mean()), 5),
-                        "outside": round(float(outs.mean()), 5),
-                        "delta": round(float(ins.mean() - outs.mean()), 5),
-                    })
+                bset = sorted(bands_needed.get(alias, set()))
+                if bset:
+                    for bidx in bset:
+                        a = band_arrays[(alias, bidx)]
+                        ins = a[sel_mask & np.isfinite(a)]
+                        outs = a[valid & ~sel_mask & np.isfinite(a)]
+                        if ins.size and outs.size:
+                            sig.append({
+                                "layer": f"{alias}.band_{bidx}",
+                                "layer_name": f"{Path(layers[alias]).stem.replace('_', ' ')} (Band {bidx})",
+                                "inside": round(float(ins.mean()), 5),
+                                "outside": round(float(outs.mean()), 5),
+                                "delta": round(float(ins.mean() - outs.mean()), 5),
+                            })
+                else:
+                    a = arrays[alias]
+                    ins = a[sel_mask & np.isfinite(a)]
+                    outs = a[valid & ~sel_mask & np.isfinite(a)]
+                    if ins.size and outs.size:
+                        sig.append({
+                            "layer": alias,
+                            "layer_name": Path(layers[alias]).stem.replace("_", " "),
+                            "inside": round(float(ins.mean()), 5),
+                            "outside": round(float(outs.mean()), 5),
+                            "delta": round(float(ins.mean() - outs.mean()), 5),
+                        })
             out["signature"] = sig
             sig_parts = [
-                f"{s['layer_name']} ({s['layer']}): inside={s['inside']} vs outside={s['outside']} (Δ={s['delta']:+g})"
+                f"{s['layer_name']}: inside={s['inside']} vs outside={s['outside']} (Δ={s['delta']:+g})"
                 for s in sig[:3]
             ]
             out["summary"] = (
@@ -424,6 +526,25 @@ def run_analysis(
                     "std": round(float(vals.std()), 5), "p02": st_p02, "p98": st_p98,
                 },
             })
+            # Detect ternary change rasters (-1 = loss, 0 = unchanged, +1 = gain)
+            uniq_vals = np.unique(vals)
+            if uniq_vals.size <= 3 and np.all(np.isin(uniq_vals, [-1.0, 0.0, 1.0])) and (-1.0 in uniq_vals or 1.0 in uniq_vals):
+                gain_cnt = int(np.count_nonzero(vals == 1.0))
+                loss_cnt = int(np.count_nonzero(vals == -1.0))
+                unch_cnt = int(np.count_nonzero(vals == 0.0))
+                tot_cnt = max(1, int(vals.size))
+                gain_ha = _area_ha(gain_cnt)
+                loss_ha = _area_ha(loss_cnt)
+                unch_ha = _area_ha(unch_cnt)
+                out["change_breakdown"] = {
+                    "gain_ha": gain_ha,
+                    "gain_pct": round(100.0 * gain_cnt / tot_cnt, 2),
+                    "loss_ha": loss_ha,
+                    "loss_pct": round(100.0 * loss_cnt / tot_cnt, 2),
+                    "net_ha": round(gain_ha - loss_ha, 2),
+                    "unchanged_ha": unch_ha,
+                    "unchanged_pct": round(100.0 * unch_cnt / tot_cnt, 2),
+                }
             u_str = f" {unit}" if unit else ""
             out["summary"] = (
                 f"Continuous index across {_fmt_area_str(out['valid_area_ha'])}: "

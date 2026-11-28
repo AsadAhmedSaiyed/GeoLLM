@@ -116,6 +116,87 @@ def _namespace_widget_components(
     return out
 
 
+def _rebalance_bottom_button_cards(bottom_bucket: List[CompiledSemanticWidget]) -> None:
+    """
+    If `bottom_bucket` contains 2 pure-button `analysis` cards with an imbalanced button split
+    (e.g. 2 buttons vs 5–6 buttons), move excess buttons from the heavier card to the lighter
+    card so both side-by-side bottom cards have balanced density and zero empty space.
+    """
+    if len(bottom_bucket) != 2:
+        return
+
+    def _inspect_button_card(w: CompiledSemanticWidget):
+        if w.role != "analysis":
+            return None
+        by_id = {c["id"]: c for c in w.components if "id" in c}
+        root = by_id.get("root") or (w.components[0] if w.components else None)
+        if not root or root.get("component") != "Card":
+            return None
+        col = by_id.get(root.get("child", ""))
+        if not col or col.get("component") != "Column":
+            return None
+        children = col.get("children")
+        if not isinstance(children, list):
+            return None
+        btn_ids = []
+        for cid in children:
+            comp = by_id.get(cid)
+            if not comp:
+                continue
+            ctype = comp.get("component")
+            if ctype == "Button":
+                btn_ids.append(cid)
+            elif ctype not in ("Text", "Divider"):
+                return None  # Not a pure button card
+        return (col, by_id, btn_ids)
+
+    info0 = _inspect_button_card(bottom_bucket[0])
+    info1 = _inspect_button_card(bottom_bucket[1])
+    if not info0 or not info1:
+        return
+
+    col0, by0, btns0 = info0
+    col1, by1, btns1 = info1
+    if abs(len(btns0) - len(btns1)) < 2:
+        return
+
+    if len(btns0) > len(btns1):
+        heavy_w, heavy_col, heavy_by, heavy_btns = bottom_bucket[0], col0, by0, btns0
+        light_w, light_col, light_by, light_btns = bottom_bucket[1], col1, by1, btns1
+    else:
+        heavy_w, heavy_col, heavy_by, heavy_btns = bottom_bucket[1], col1, by1, btns1
+        light_w, light_col, light_by, light_btns = bottom_bucket[0], col0, by0, btns0
+
+    move_count = (len(heavy_btns) - len(light_btns)) // 2
+    if move_count <= 0:
+        return
+
+    def _collect_subtree(cid: str, src_map: Dict[str, Dict[str, Any]], acc: List[str]) -> None:
+        if cid in acc or cid not in src_map:
+            return
+        acc.append(cid)
+        comp = src_map[cid]
+        if isinstance(comp.get("child"), str):
+            _collect_subtree(comp["child"], src_map, acc)
+        if isinstance(comp.get("children"), list):
+            for ch in comp["children"]:
+                if isinstance(ch, str):
+                    _collect_subtree(ch, src_map, acc)
+
+    to_move = heavy_btns[-move_count:]
+    move_ids: List[str] = []
+    for bid in to_move:
+        _collect_subtree(bid, heavy_by, move_ids)
+    move_id_set = set(move_ids)
+
+    heavy_col["children"] = [c for c in heavy_col["children"] if c not in to_move]
+    light_col["children"].extend(to_move)
+
+    moved_comps = [c for c in heavy_w.components if c.get("id") in move_id_set]
+    heavy_w.components = [c for c in heavy_w.components if c.get("id") not in move_id_set]
+    light_w.components.extend(moved_comps)
+
+
 def _build_surface_wire_messages(
     surface_id: str,
     widgets: List[CompiledSemanticWidget],
@@ -240,45 +321,107 @@ def layout_semantic_widgets(
         else:
             right_bucket.append(spill)
 
-    # 3. Rebalance ONLY if right column genuinely overflows (keep legend & controls on the right)
-    while len(right_bucket) > 2 and sum(x.estimated_height_px for x in right_bucket) > right_budget_px:
-        # Prefer keeping `controls` and interactive `legend` in right_bucket and moving `metadata`
-        move_idx = next(
-            (i for i in range(len(right_bucket) - 1, -1, -1) if right_bucket[i].role not in ("controls", "legend")),
-            next(
-                (i for i in range(len(right_bucket) - 1, -1, -1) if right_bucket[i].role != "controls"),
-                len(right_bucket) - 1,
-            ),
-        )
-        moved = right_bucket.pop(move_idx)
-        if len(bottom_bucket) < max_bottom_cols and moved.estimated_height_px <= 235:
-            bottom_bucket.append(moved)
-        else:
-            left_bucket.append(moved)
+    def _is_visible_on_active_raster(w: CompiledSemanticWidget) -> bool:
+        """Estimate whether a widget will actually render on the current active raster (generic data_model check)."""
+        for c in w.components:
+            dp = c.get("dataPath")
+            if dp == "/classes" and not data_model.get("classes"):
+                return False
+            if dp == "/histogram" and not data_model.get("histogram"):
+                return False
+        return True
 
-    # 4. Rebalance if left column overflows its vertical budget OR if bottom tray is completely empty on a multi-card workspace;
-    # never push tall vertical `findings` / `metadata` Callout cards into `globe_bottom`.
-    while (
-        len(bottom_bucket) < max_bottom_cols
-        and len(left_bucket) >= 2
-        and (
-            sum(x.estimated_height_px for x in left_bucket) > left_budget_px
-            or (len(bottom_bucket) == 0 and len(left_bucket) >= 3 and sum(x.estimated_height_px for x in left_bucket) > 460)
+    def _visible_height(bucket: List[CompiledSemanticWidget]) -> int:
+        return sum(x.estimated_height_px for x in bucket if _is_visible_on_active_raster(x))
+
+    # 3. Rebalance if right column genuinely overflows (counting only visible cards) AND left column has free room.
+    # Never spill small right cards into globe_bottom (avoids empty stretched gaps); spill into globe_left first so
+    # all 3 zones fill before any column scrolls!
+    while len(right_bucket) > 2 and _visible_height(right_bucket) > right_budget_px:
+        left_h = _visible_height(left_bucket)
+        # Prefer moving metadata first, then a non-appearance control/legend card that fits in globe_left without overflowing it
+        move_idx = next(
+            (
+                i
+                for i in range(len(right_bucket) - 1, -1, -1)
+                if _is_visible_on_active_raster(right_bucket[i])
+                and right_bucket[i].role not in ("controls", "legend")
+            ),
+            None,
         )
-    ):
+        if move_idx is None:
+            # If right still overflows and left has room, move a secondary visible card (never the last/appearance card)
+            move_idx = next(
+                (
+                    i
+                    for i in range(len(right_bucket) - 2, -1, -1)
+                    if _is_visible_on_active_raster(right_bucket[i])
+                    and left_h + right_bucket[i].estimated_height_px <= left_budget_px
+                ),
+                None,
+            )
+        if move_idx is None:
+            break
+        moved = right_bucket.pop(move_idx)
+        left_bucket.append(moved)
+
+    # 4. Fill globe_bottom up to max_bottom_cols BEFORE allowing globe_left to overflow/scroll.
+    # Keep tall `findings` cards in globe_left unless globe_left genuinely overflows AND stays well-filled.
+    while len(bottom_bucket) < max_bottom_cols and len(left_bucket) >= 2:
+        # First pass: prefer moving interactive `analysis` cards (non-Callout) into globe_bottom
         cand_idx = next(
             (
                 i
                 for i in range(len(left_bucket) - 1, 0, -1)
-                if left_bucket[i].role not in ("findings", "metadata")
+                if left_bucket[i].role == "analysis"
                 and not any(c.get("component") == "Callout" for c in left_bucket[i].components)
-                and left_bucket[i].estimated_height_px <= 230
+                and left_bucket[i].estimated_height_px <= 380
             ),
             None,
         )
+        # Second pass: if left column genuinely overflows AND still has >= 280px left after moving, move a non-Callout card
+        if cand_idx is None and _visible_height(left_bucket) > left_budget_px:
+            cand_idx = next(
+                (
+                    i
+                    for i in range(len(left_bucket) - 1, 0, -1)
+                    if left_bucket[i].role != "metadata"
+                    and not any(c.get("component") == "Callout" for c in left_bucket[i].components)
+                    and (_visible_height(left_bucket) - left_bucket[i].estimated_height_px) >= 280
+                ),
+                None,
+            )
         if cand_idx is None:
             break
         bottom_bucket.append(left_bucket.pop(cand_idx))
+
+    # 4a. Second-chance right->left rebalance after bottom took analysis cards from left:
+    # if right STILL overflows and left now has free space, shift a visible secondary right card to left
+    # (or to an open bottom slot if it's a substantial card >= 160px like a histogram/filter).
+    while len(right_bucket) > 2 and _visible_height(right_bucket) > right_budget_px:
+        left_h = _visible_height(left_bucket)
+        move_idx = next(
+            (
+                i
+                for i in range(len(right_bucket) - 2, -1, -1)
+                if _is_visible_on_active_raster(right_bucket[i])
+                and (
+                    left_h + right_bucket[i].estimated_height_px <= left_budget_px
+                    or (len(bottom_bucket) < max_bottom_cols and right_bucket[i].estimated_height_px >= 160)
+                )
+            ),
+            None,
+        )
+        if move_idx is None:
+            break
+        moved = right_bucket.pop(move_idx)
+        if len(bottom_bucket) < max_bottom_cols and moved.estimated_height_px >= 160:
+            bottom_bucket.append(moved)
+        else:
+            left_bucket.append(moved)
+
+    # 4b. Balance pure-button analysis cards placed side-by-side in globe_bottom (prevents 2 vs 6 button empty gaps)
+    _rebalance_bottom_button_cards(bottom_bucket)
 
     # 5. Assemble official A2UI v0.9 wire messages for all populated surfaces
     wire_messages: List[Dict[str, Any]] = []

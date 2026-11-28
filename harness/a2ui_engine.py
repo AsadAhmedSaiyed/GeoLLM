@@ -340,14 +340,15 @@ def _build_active_layer_dynamic_blocks(
 ]))''',
         ))
 
-    # 2b. Continuous Distribution & Threshold Mask (`analysis`) — auto-shown whenever active file has a continuous histogram
+    # 2b. Continuous Distribution & Threshold Mask (`controls`) — lives in globe_right alongside Layer Classes & Appearance
+    # so auto-hiding on categorical rasters collapses cleanly to 0px without leaving an empty bottom column.
     if has_any_continuous:
         rmin = float(ar.get("min") if isinstance(ar.get("min"), (int, float)) else 0.0)
         rmax = float(ar.get("max") if isinstance(ar.get("max"), (int, float)) else 1.0)
         if rmax <= rmin:
             rmax = rmin + 1.0
         blocks.append((
-            "analysis",
+            "controls",
             "standard",
             f'''root = Card(Column([
   Row([Text("Distribution & Threshold Filter", variant="h4"), Badge({{"path": "/raster/title"}}, tone="sky")]),

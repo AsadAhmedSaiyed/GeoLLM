@@ -3454,52 +3454,90 @@ async def get_raster_diff_stats(path_a: str, path_b: str, band_a: int = 1, band_
             loss_ha = round((int(np.count_nonzero(diff < -1e-6)) * scale_ratio * pixel_area_m2) / 10000.0, 2)
             disagree_pct = round((int(np.count_nonzero(np.abs(diff) > 1e-6)) / max(1, va.size)) * 100.0, 1)
 
-            # Check if categorical / binary (e.g. water masks 0/1)
+            # Check if categorical / discrete (zero hardcoding — reads real class labels from GeoTIFF / result.json)
+            from harness.analysis_engine import _class_labels
+
             u_a = np.unique(va)
             u_b = np.unique(vb)
-            is_categorical = bool(
-                u_a.size <= 5
-                and u_b.size <= 5
-                and np.all(np.equal(np.mod(u_a, 1), 0))
-                and np.all(np.equal(np.mod(u_b, 1), 0))
-            )
+            is_int_a = bool(u_a.size <= 16 and np.all(np.equal(np.mod(u_a, 1), 0)))
+            is_int_b = bool(u_b.size <= 16 and np.all(np.equal(np.mod(u_b, 1), 0)))
+            is_binary_a = bool(is_int_a and np.all(np.isin(u_a, [0, 1])))
+            is_binary_b = bool(is_int_b and np.all(np.isin(u_b, [0, 1])))
+            is_categorical = bool(is_int_a and (is_int_b or u_a.size <= 12))
+
+            tot = max(1, va.size)
+            def _ha(cnt):
+                return round((cnt * scale_ratio * pixel_area_m2) / 10000.0, 2)
+
             transitions = None
-            if is_categorical:
+            transitions_title = None
+            name_a_clean = pa.stem.replace("_", " ").title()
+            name_b_clean = pb.stem.replace("_", " ").title()
+
+            if is_binary_a and is_binary_b:
+                labels_a = _class_labels(pa)
+                labels_b = _class_labels(pb)
+                lbl_1 = labels_a.get(1) or labels_b.get(1) or "Active Class"
+                lbl_0 = labels_a.get(0) or labels_b.get(0) or "Background"
                 both_1 = int(np.count_nonzero((va == 1) & (vb == 1)))
                 loss_10 = int(np.count_nonzero((va == 1) & (vb == 0)))
                 gain_01 = int(np.count_nonzero((va == 0) & (vb == 1)))
                 both_0 = int(np.count_nonzero((va == 0) & (vb == 0)))
-                tot = max(1, va.size)
-
-                def _ha(cnt):
-                    return round((cnt * scale_ratio * pixel_area_m2) / 10000.0, 2)
-
+                transitions_title = f"Class Transition Matrix ({name_a_clean} → {name_b_clean})"
                 transitions = [
                     {
-                        "label": "Persistent Water (Both Dates)",
+                        "label": f"Persistent {lbl_1}",
                         "ha": _ha(both_1),
                         "pct": round(100.0 * both_1 / tot, 1),
                         "color": "#38bdf8",
                     },
                     {
-                        "label": "Water Loss (Dried Up)",
+                        "label": f"Loss ({lbl_1} → {lbl_0})",
                         "ha": _ha(loss_10),
                         "pct": round(100.0 * loss_10 / tot, 1),
                         "color": "#f43f5e",
                     },
                     {
-                        "label": "Water Gain (New Flooding)",
+                        "label": f"Gain ({lbl_0} → {lbl_1})",
                         "ha": _ha(gain_01),
                         "pct": round(100.0 * gain_01 / tot, 1),
                         "color": "#2dd4bf",
                     },
                     {
-                        "label": "Unchanged Non-water / Land",
+                        "label": f"Unchanged {lbl_0}",
                         "ha": _ha(both_0),
                         "pct": round(100.0 * both_0 / tot, 1),
                         "color": "#64748b",
                     },
                 ]
+            elif is_int_a:
+                labels_a = _class_labels(pa)
+                labels_b = _class_labels(pb)
+                palette = ["#38bdf8", "#2dd4bf", "#f59e0b", "#a78bfa", "#f43f5e", "#34d399", "#fb7185", "#94a3b8"]
+                b_active_lbl = labels_b.get(1) or name_b_clean
+                rows = []
+                for idx_c, c_val in enumerate(u_a.astype(int).tolist()):
+                    m_c = va == c_val
+                    cnt = int(np.count_nonzero(m_c))
+                    if cnt == 0:
+                        continue
+                    c_lbl = labels_a.get(c_val) or f"Class {c_val}"
+                    if is_binary_b:
+                        ov_pct = round(100.0 * float(np.count_nonzero(m_c & (vb == 1))) / cnt, 1)
+                        sub = f"{ov_pct}% in {b_active_lbl}"
+                    else:
+                        mean_b_c = round(float(np.mean(vb[m_c])), 3)
+                        sub = f"avg {name_b_clean}: {mean_b_c}"
+                    rows.append({
+                        "label": c_lbl,
+                        "ha": _ha(cnt),
+                        "pct": round(100.0 * cnt / tot, 1),
+                        "sub": sub,
+                        "color": palette[idx_c % len(palette)],
+                    })
+                rows.sort(key=lambda r: r["ha"], reverse=True)
+                transitions = rows[:8]
+                transitions_title = f"Per-Class Breakdown ({name_a_clean} vs {name_b_clean})"
 
             std_a = float(np.std(va))
             std_b = float(np.std(vb))
@@ -3518,6 +3556,7 @@ async def get_raster_diff_stats(path_a: str, path_b: str, band_a: int = 1, band_
                 "layer_a": pa.name,
                 "layer_b": pb.name,
                 "is_categorical": is_categorical,
+                "transitions_title": transitions_title,
                 "transitions": transitions,
                 "mean_a": round(float(np.mean(va)), 4),
                 "mean_b": round(float(np.mean(vb)), 4),
