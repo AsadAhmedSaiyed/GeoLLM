@@ -17,6 +17,7 @@ import {
   Search,
   Mountain,
 } from 'lucide-react';
+import { EChartBox } from './EChartBox';
 
 const COLORMAP_STOPS: Record<string, string[]> = {
   viridis: ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'],
@@ -41,6 +42,18 @@ function sampleColormapHex(cmap: string, index: number, total: number): string {
   const lo = Math.floor(pos);
   const hi = Math.min(stops.length - 1, Math.ceil(pos));
   return stops[pos - lo < 0.5 ? lo : hi];
+}
+
+function fmtCompact(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return '—';
+  const n = Number(v);
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (abs >= 10_000) return n.toLocaleString(undefined, { maximumFractionDigits: 0 });
+  if (abs >= 100) return n.toFixed(1);
+  if (abs >= 1) return n.toFixed(2);
+  if (abs === 0) return '0';
+  return n.toFixed(3);
 }
 
 export const GEOLLM_CATALOG_ID = 'https://geollm.local/a2ui/v0_9/catalog.json';
@@ -96,6 +109,13 @@ function decodeEscapedUnicode(str: string): string {
   return str.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
+function resolvePointer(obj: any, pointer?: string): any {
+  if (!pointer || !obj) return undefined;
+  const clean = pointer.replace(/^\/+/, '');
+  if (!clean) return obj;
+  return clean.split('/').reduce((acc, part) => (acc != null ? acc[part] : undefined), obj);
+}
+
 function resolveDynamicString(val: any, dataModel: Record<string, any>): string {
   if (val == null) return '';
   if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
@@ -109,13 +129,6 @@ function resolveDynamicString(val: any, dataModel: Record<string, any>): string 
     }
   }
   return '';
-}
-
-function resolvePointer(obj: any, pointer?: string): any {
-  if (!pointer || !obj) return undefined;
-  const clean = pointer.replace(/^\/+/, '');
-  if (!clean) return obj;
-  return clean.split('/').reduce((acc, part) => (acc != null ? acc[part] : undefined), obj);
 }
 
 function extractChildIds(childrenProp: any): string[] {
@@ -136,62 +149,23 @@ function extractEventAction(actionProp: any): GeoHudAction | null {
   return null;
 }
 
-const anySchema = z.object({}).passthrough() as any;
+// Strict Zod schemas (allowing protocol metadata via passthrough)
+const dynString = z.union([z.string(), z.number(), z.boolean(), z.object({ path: z.string().optional(), literalString: z.string().optional() }).passthrough()]);
+const baseSchema = z.object({}).passthrough() as any;
+const gridSchema = z.object({ columns: z.number().min(1).max(4).optional(), children: z.any() }).passthrough() as any;
+const chartBaseSchema = z.object({ title: dynString.optional(), dataPath: z.string().optional(), unit: dynString.optional(), height: z.number().optional() }).passthrough() as any;
+const metricSchema = z.object({ label: dynString.optional(), value: dynString.optional(), sub: dynString.optional(), tone: z.string().optional() }).passthrough() as any;
 
-// 1. Card (auto-hides incompatible file-type cards like `/classes` on RGB/continuous or `/histogram` on categorical)
+// 1. Card (matches exact Analysis Overlays styling: solid bg-card, border-border, rounded-lg, p-3, shadow-2xl)
 const CardImpl = createBinderlessComponentImplementation(
-  { name: 'Card', schema: anySchema },
+  { name: 'Card', schema: baseSchema },
   ({ context, buildChild }) => {
-    const hud = useGeoHud();
     const p = getRawProps(context);
     const childId = typeof p.child === 'string' ? p.child : undefined;
     const childIds = childId ? [childId] : extractChildIds(p.children);
 
-    // Inspect descendants in this surface to hide cards whose bound active-file data is empty/inapplicable
-    const surfaceComps: { get?: (id: string) => any } | undefined =
-      (context as any)?.surfaceComponents || (context as any)?.surface?.componentsModel?.components;
-    if (surfaceComps && typeof surfaceComps.get === 'function') {
-      const queue = [...childIds];
-      const visited = new Set<string>();
-      let needsClasses = false;
-      let needsHistogram = false;
-      let needsVectors = false;
-      let isPaletteOnly = false;
-      while (queue.length > 0) {
-        const cid = queue.shift()!;
-        if (visited.has(cid)) continue;
-        visited.add(cid);
-        const node = surfaceComps.get(cid);
-        if (!node) continue;
-        const props = (node.properties || {}) as Record<string, any>;
-        if (node.type === 'BarList') {
-          if (props.dataPath === '/classes') needsClasses = true;
-          if (props.dataPath === '/vectors') needsVectors = true;
-        } else if (node.type === 'Histogram' && (!props.dataPath || props.dataPath === '/histogram')) {
-          needsHistogram = true;
-        } else if (node.type === 'ChoicePicker') {
-          const lbl = String(props.label || '').toLowerCase();
-          if (lbl.includes('palette') || lbl.includes('color')) isPaletteOnly = true;
-        }
-        if (typeof props.child === 'string') queue.push(props.child);
-        for (const subId of extractChildIds(props.children)) queue.push(subId);
-      }
-      if (needsClasses && (!Array.isArray(hud.dataModel?.classes) || hud.dataModel.classes.length === 0)) {
-        return null;
-      }
-      if (needsHistogram && (!Array.isArray(hud.dataModel?.histogram) || hud.dataModel.histogram.length === 0)) {
-        return null;
-      }
-      if (needsVectors && (!Array.isArray(hud.dataModel?.vectors) || hud.dataModel.vectors.length === 0)) {
-        return null;
-      }
-      if (isPaletteOnly && hud.dataModel?.raster?.is_rgb) {
-        return null;
-      }
-    }
-
     return (
-      <div className="pointer-events-auto shrink-0 flex flex-col rounded-lg bg-card border border-border shadow-2xl p-3 text-foreground">
+      <div className="pointer-events-auto flex flex-col w-full h-full min-h-0 bg-card border border-border rounded-lg p-3 shadow-2xl text-foreground">
         {childIds.map((id) => (
           <React.Fragment key={id}>{buildChild(id)}</React.Fragment>
         ))}
@@ -202,12 +176,12 @@ const CardImpl = createBinderlessComponentImplementation(
 
 // 2. Column
 const ColumnImpl = createBinderlessComponentImplementation(
-  { name: 'Column', schema: anySchema },
+  { name: 'Column', schema: baseSchema },
   ({ context, buildChild }) => {
     const p = getRawProps(context);
     const ids = extractChildIds(p.children);
     return (
-      <div className="flex flex-col gap-2 min-w-0">
+      <div className="flex flex-col gap-2 min-w-0 flex-1">
         {ids.map((id) => (
           <React.Fragment key={id}>{buildChild(id)}</React.Fragment>
         ))}
@@ -218,7 +192,7 @@ const ColumnImpl = createBinderlessComponentImplementation(
 
 // 3. Row
 const RowImpl = createBinderlessComponentImplementation(
-  { name: 'Row', schema: anySchema },
+  { name: 'Row', schema: baseSchema },
   ({ context, buildChild }) => {
     const p = getRawProps(context);
     const ids = extractChildIds(p.children);
@@ -234,27 +208,21 @@ const RowImpl = createBinderlessComponentImplementation(
 
 // 4. Grid
 const GridImpl = createBinderlessComponentImplementation(
-  { name: 'Grid', schema: anySchema },
+  { name: 'Grid', schema: gridSchema },
   ({ context, buildChild }) => {
     const p = getRawProps(context);
     const cols = Math.min(4, Math.max(1, Number(p.columns) || 2));
     const ids = extractChildIds(p.children);
-    const surfaceComps = (context as any)?.surfaceComponents as Map<string, any> | undefined;
-    const isCardGrid =
-      ids.length > 0 &&
-      surfaceComps instanceof Map &&
-      ids.every((id) => surfaceComps.get(id)?.type === 'Card');
-    const gridCls = isCardGrid
-      ? 'grid-cols-[repeat(auto-fit,minmax(240px,1fr))]'
-      : cols === 1
-      ? 'grid-cols-1'
-      : cols === 2
-      ? 'grid-cols-2'
-      : cols === 3
-      ? 'grid-cols-3'
-      : 'grid-cols-4';
+    const gridCls =
+      cols === 1
+        ? 'grid-cols-1'
+        : cols === 2
+        ? 'grid-cols-2'
+        : cols === 3
+        ? 'grid-cols-3'
+        : 'grid-cols-4';
     return (
-      <div className={`grid ${gridCls} gap-2 items-start min-w-0`}>
+      <div className={`grid ${gridCls} gap-1.5 items-stretch min-w-0`}>
         {ids.map((id) => (
           <React.Fragment key={id}>{buildChild(id)}</React.Fragment>
         ))}
@@ -265,43 +233,34 @@ const GridImpl = createBinderlessComponentImplementation(
 
 // 5. Divider
 const DividerImpl = createBinderlessComponentImplementation(
-  { name: 'Divider', schema: anySchema },
+  { name: 'Divider', schema: baseSchema },
   () => <div className="h-px w-full bg-border my-0.5" />
 );
 
-// 6. Text
+// 6. Text (distinct typographic hierarchy)
 const TextImpl = createBinderlessComponentImplementation(
-  { name: 'Text', schema: anySchema },
+  { name: 'Text', schema: baseSchema },
   ({ context }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
     const text = resolveDynamicString(p.text, hud.dataModel);
     const variant = p.variant || 'body';
-    if (variant === 'h1' || variant === 'h2' || variant === 'h3' || variant === 'h4') {
-      return (
-        <div className="text-[12px] font-semibold tracking-tight text-foreground leading-snug break-words">
-          {text}
-        </div>
-      );
+    if (variant === 'h1' || variant === 'h2') {
+      return <div className="text-[13px] font-semibold tracking-tight text-foreground leading-snug break-words">{text}</div>;
+    }
+    if (variant === 'h3' || variant === 'h4') {
+      return <div className="text-[11.5px] font-semibold text-foreground leading-snug break-words">{text}</div>;
     }
     if (variant === 'caption') {
-      return (
-        <div className="text-[10px] font-mono text-muted-foreground leading-snug">
-          {text}
-        </div>
-      );
+      return <div className="text-[10px] font-mono text-muted-foreground leading-snug">{text}</div>;
     }
-    return (
-      <div className="text-[11px] text-muted-foreground leading-relaxed">
-        {text}
-      </div>
-    );
+    return <div className="text-[11px] text-muted-foreground leading-relaxed">{text}</div>;
   }
 );
 
 // 7. Badge
 const BadgeImpl = createBinderlessComponentImplementation(
-  { name: 'Badge', schema: anySchema },
+  { name: 'Badge', schema: baseSchema },
   ({ context }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -328,7 +287,7 @@ const BadgeImpl = createBinderlessComponentImplementation(
 
 // 8. Metric
 const MetricImpl = createBinderlessComponentImplementation(
-  { name: 'Metric', schema: anySchema },
+  { name: 'Metric', schema: metricSchema },
   ({ context }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -344,18 +303,874 @@ const MetricImpl = createBinderlessComponentImplementation(
       default: 'text-foreground',
     };
     return (
-      <div className="rounded-md bg-muted border border-border px-2.5 py-1.5 min-w-0">
-        <div className="text-[10px] text-muted-foreground leading-tight break-words">{label}</div>
-        <div className={`text-[13px] font-mono font-semibold leading-tight break-words mt-0.5 ${valCls[tone] || valCls.sky}`}>
+      <div className="rounded-md bg-muted/80 border border-border px-2.5 py-1.5 min-w-0 flex flex-col justify-center">
+        <div className="text-[9.5px] uppercase tracking-wider text-muted-foreground leading-tight truncate">{label}</div>
+        <div className={`text-[12.5px] font-mono font-semibold leading-tight break-words mt-0.5 ${valCls[tone] || valCls.sky}`}>
           {value}
         </div>
-        {sub && <div className="text-[9.5px] font-mono text-muted-foreground leading-tight break-words mt-0.5">{sub}</div>}
+        {sub && <div className="text-[9.5px] font-mono text-muted-foreground leading-tight truncate mt-0.5">{sub}</div>}
       </div>
     );
   }
 );
 
-// 9. BarList (Interactive for classes & vectors, read-only for transitions/rankings)
+// 9. StatStrip (dense scientific statistical summary strip)
+const StatStripImpl = createBinderlessComponentImplementation(
+  { name: 'StatStrip', schema: chartBaseSchema },
+  ({ context }) => {
+    const hud = useGeoHud();
+    const p = getRawProps(context);
+    const unit = resolveDynamicString(p.unit, hud.dataModel);
+    const uSuffix = unit ? ` ${unit}` : '';
+
+    const items = useMemo(() => {
+      if (Array.isArray(p.items) && p.items.length > 0) {
+        return p.items.map((it: any) => ({
+          label: String(it?.label || ''),
+          value: String(it?.value ?? '—'),
+          tone: String(it?.tone || 'default'),
+        }));
+      }
+      const resolved = typeof p.dataPath === 'string' ? resolvePointer(hud.dataModel, p.dataPath) : null;
+      if (resolved && typeof resolved === 'object' && !Array.isArray(resolved)) {
+        const out: Array<{ label: string; value: string; tone: string }> = [];
+        if (resolved.mean !== undefined) out.push({ label: 'Mean', value: `${fmtCompact(resolved.mean)}${uSuffix}`, tone: 'sky' });
+        if (resolved.median !== undefined) out.push({ label: 'Median', value: `${fmtCompact(resolved.median)}${uSuffix}`, tone: 'teal' });
+        if (resolved.std !== undefined) out.push({ label: 'Std σ', value: `${fmtCompact(resolved.std)}${uSuffix}`, tone: 'amber' });
+        if (resolved.iqr !== undefined) out.push({ label: 'IQR', value: `${fmtCompact(resolved.iqr)}${uSuffix}`, tone: 'default' });
+        if (resolved.p05 !== undefined && resolved.p95 !== undefined) {
+          out.push({ label: 'p5–p95', value: `${fmtCompact(resolved.p05)}–${fmtCompact(resolved.p95)}`, tone: 'default' });
+        }
+        return out;
+      }
+      return [];
+    }, [p.items, p.dataPath, hud.dataModel, uSuffix]);
+
+    if (items.length === 0) return null;
+
+    const toneCls: Record<string, string> = {
+      sky: 'text-sky-300',
+      teal: 'text-teal-300',
+      amber: 'text-amber-300',
+      rose: 'text-rose-300',
+      default: 'text-foreground',
+    };
+
+    return (
+      <div className="flex flex-wrap items-center divide-x divide-border/70 rounded-lg bg-muted/60 border border-border/80 px-1 py-1">
+        {items.map((it: { label: string; value: string; tone: string }, idx: number) => (
+          <div key={idx} className="px-2 py-0.5 flex-1 min-w-[60px]">
+            <div className="text-[8.5px] uppercase tracking-wider text-muted-foreground leading-none">{it.label}</div>
+            <div className={`text-[10.5px] font-mono font-semibold leading-tight mt-0.5 truncate ${toneCls[it.tone] || toneCls.default}`}>
+              {it.value}
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+);
+
+// 10. DistributionChart (ECharts Histogram + Gaussian KDE + Mean/Median/Percentile Markers)
+const DistributionChartView: React.FC<{ context: ComponentContext; fallbackPath?: string }> = ({
+  context,
+  fallbackPath = '/distribution',
+}) => {
+  const hud = useGeoHud();
+  const p = getRawProps(context);
+  const dataPath = typeof p.dataPath === 'string' ? p.dataPath : fallbackPath;
+  const raw = resolvePointer(hud.dataModel, dataPath);
+
+  // Support both rich `/distribution` object AND legacy `/histogram` array
+  const distObj = useMemo(() => {
+    if (raw && typeof raw === 'object' && Array.isArray(raw.bins)) {
+      return raw;
+    }
+    if (Array.isArray(raw) && raw.length > 0) {
+      // Fallback: if `/histogram` was passed, prefer `/distribution` if available for richer KDE
+      const rich = resolvePointer(hud.dataModel, '/distribution');
+      if (rich && Array.isArray(rich.bins) && rich.bins.length > 0) return rich;
+      return { bins: raw, kde: null, summary: null, unit: '' };
+    }
+    const fallbackBins = resolvePointer(hud.dataModel, '/histogram');
+    if (Array.isArray(fallbackBins) && fallbackBins.length > 0) {
+      return { bins: fallbackBins, kde: null, summary: null, unit: '' };
+    }
+    return null;
+  }, [raw, hud.dataModel]);
+
+  const unit = resolveDynamicString(p.unit, hud.dataModel) || distObj?.unit || '';
+  const showKde = p.showKde !== false;
+  const showPercentiles = p.showPercentiles !== false;
+  const height = Number(p.height) || 170;
+
+  const maskMin = hud.maskRange.min;
+  const maskMax = hud.maskRange.max;
+  const activeCmap = hud.activeCmap || 'viridis';
+
+  const option = useMemo(() => {
+    if (!distObj || !Array.isArray(distObj.bins) || distObj.bins.length === 0) return null;
+    const bins: Array<{ label: string; min: number; max: number; mid?: number; pct: number }> = distObj.bins;
+    const labels = bins.map((b) => b.label);
+
+    const barData = bins.map((b, i) => {
+      const dimmed =
+        (maskMin !== undefined && b.max < maskMin) ||
+        (maskMax !== undefined && b.min > maskMax);
+      return {
+        value: Number(b.pct) || 0,
+        itemStyle: {
+          color: dimmed ? 'rgba(100,116,139,0.22)' : sampleColormapHex(activeCmap, i, bins.length),
+          borderRadius: [2, 2, 0, 0],
+        },
+        _bin: b,
+      };
+    });
+
+    const series: any[] = [
+      {
+        name: 'Frequency (%)',
+        type: 'bar',
+        barCategoryGap: '8%',
+        data: barData,
+      },
+    ];
+
+    // Overlay Gaussian KDE interpolated onto bin centers
+    if (showKde && distObj.kde && Array.isArray(distObj.kde.x) && distObj.kde.x.length >= 4) {
+      const kx: number[] = distObj.kde.x;
+      const ky: number[] = distObj.kde.y;
+      const kdeAligned = bins.map((b) => {
+        const mid = typeof b.mid === 'number' ? b.mid : (b.min + b.max) / 2;
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let j = 0; j < kx.length; j++) {
+          const d = Math.abs(kx[j] - mid);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = j;
+          }
+        }
+        return ky[bestIdx] ?? 0;
+      });
+      series.push({
+        name: 'KDE Density',
+        type: 'line',
+        smooth: 0.4,
+        showSymbol: false,
+        lineStyle: { width: 2, color: '#f8fafc' },
+        data: kdeAligned,
+        z: 5,
+      });
+    }
+
+    // MarkLines for mean & median
+    if (showPercentiles && distObj.summary) {
+      const markData: any[] = [];
+      const findBinIdx = (val: number) => {
+        const idx = bins.findIndex((b) => val >= b.min && val <= b.max);
+        return idx >= 0 ? idx : null;
+      };
+      if (typeof distObj.summary.mean === 'number') {
+        const mi = findBinIdx(distObj.summary.mean);
+        if (mi !== null) {
+          markData.push({
+            xAxis: mi,
+            name: 'Mean',
+            lineStyle: { color: '#38bdf8', type: 'dashed', width: 1.4 },
+            label: { formatter: `μ ${fmtCompact(distObj.summary.mean)}`, color: '#38bdf8', fontSize: 9, position: 'insideEndTop' },
+          });
+        }
+      }
+      if (typeof distObj.summary.median === 'number') {
+        const medi = findBinIdx(distObj.summary.median);
+        if (medi !== null) {
+          markData.push({
+            xAxis: medi,
+            name: 'Median',
+            lineStyle: { color: '#2dd4bf', type: 'dotted', width: 1.4 },
+            label: { formatter: `M ${fmtCompact(distObj.summary.median)}`, color: '#2dd4bf', fontSize: 9, position: 'insideMiddleTop' },
+          });
+        }
+      }
+      if (markData.length > 0) {
+        series[0].markLine = { symbol: 'none', silent: true, data: markData };
+      }
+    }
+
+    return {
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        formatter: (params: any) => {
+          const p0 = Array.isArray(params) ? params[0] : params;
+          const b = p0?.data?._bin;
+          if (!b) return '';
+          const u = unit ? ` ${unit}` : '';
+          return `<div style="font-family:monospace;font-size:10px"><b>${fmtCompact(b.min)} – ${fmtCompact(b.max)}${u}</b><br/>Share: <b>${b.pct}%</b></div>`;
+        },
+      },
+      xAxis: {
+        type: 'category',
+        data: labels,
+        axisLine: { lineStyle: { color: 'rgba(148,163,184,0.25)' } },
+        axisLabel: { fontSize: 9, interval: Math.max(0, Math.floor(labels.length / 5) - 1) },
+      },
+      yAxis: {
+        type: 'value',
+        name: '%',
+        nameTextStyle: { fontSize: 9, padding: [0, 0, 0, -14] },
+        splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } },
+        axisLabel: { fontSize: 9 },
+      },
+      series,
+    };
+  }, [distObj, maskMin, maskMax, activeCmap, showKde, showPercentiles, unit]);
+
+  if (!option) {
+    return <div className="text-[10.5px] text-muted-foreground italic py-2">No continuous distribution available</div>;
+  }
+
+  return (
+    <div className="flex flex-col gap-1 min-h-0 flex-1">
+      <div className="rounded-lg bg-muted/50 border border-border/80 p-1.5 flex-1 flex flex-col min-h-0">
+        <EChartBox option={option} height={height} fill />
+      </div>
+      {(maskMin !== undefined || maskMax !== undefined) && hud.filteredStats && (
+        <div className="px-1 flex items-center justify-between text-[10px] font-mono text-teal-300">
+          <span>
+            Filtered: {hud.filteredStats.area_ha >= 1000 ? `${hud.filteredStats.area_km2} km²` : `${hud.filteredStats.area_ha} ha`} ({hud.filteredStats.pct_valid}%)
+          </span>
+          {hud.filteredStats.mean != null && (
+            <span className="text-sky-300">
+              Mean: {hud.filteredStats.mean} {unit}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const DistributionChartImpl = createBinderlessComponentImplementation(
+  { name: 'DistributionChart', schema: chartBaseSchema },
+  ({ context }) => <DistributionChartView context={context} fallbackPath="/distribution" />
+);
+
+const HistogramImpl = createBinderlessComponentImplementation(
+  { name: 'Histogram', schema: chartBaseSchema },
+  ({ context }) => <DistributionChartView context={context} fallbackPath="/histogram" />
+);
+
+// 11. TimeSeriesChart & SparkChart (ECharts interactive temporal trajectory + trend + timeline playhead)
+const TimeSeriesChartView: React.FC<{ context: ComponentContext; defaultHeight?: number }> = ({
+  context,
+  defaultHeight = 160,
+}) => {
+  const hud = useGeoHud();
+  const p = getRawProps(context);
+  const title = resolveDynamicString(p.title, hud.dataModel);
+  const bindTimeline = Boolean(p.bindTimeline);
+  const showTrend = p.showTrend !== false;
+  const height = Number(p.height) || defaultHeight;
+
+  const resolved = typeof p.dataPath === 'string' ? resolvePointer(hud.dataModel, p.dataPath) : null;
+  const values: number[] = Array.isArray(resolved?.values)
+    ? resolved.values.map(Number)
+    : Array.isArray(p.values)
+    ? p.values.map(Number)
+    : [];
+  const labels: string[] = Array.isArray(resolved?.labels)
+    ? resolved.labels.map(String)
+    : Array.isArray(p.labels)
+    ? p.labels.map(String)
+    : [];
+  const unit = resolveDynamicString(p.unit, hud.dataModel) || resolved?.unit || '';
+
+  const activeIdx = bindTimeline ? Math.min(values.length - 1, Math.max(0, hud.timelineIndex)) : values.length - 1;
+
+  const option = useMemo(() => {
+    if (values.length < 2) return null;
+    const xLabels = labels.length === values.length ? labels : values.map((_, i) => `#${i + 1}`);
+
+    const series: any[] = [
+      {
+        name: title || 'Value',
+        type: 'line',
+        smooth: 0.25,
+        symbol: 'circle',
+        symbolSize: (_: any, params: any) => (params.dataIndex === activeIdx ? 8 : 5),
+        lineStyle: { width: 2, color: '#2dd4bf' },
+        itemStyle: {
+          color: (params: any) => (params.dataIndex === activeIdx ? '#38bdf8' : '#2dd4bf'),
+          borderColor: '#0f172a',
+          borderWidth: 1.5,
+        },
+        areaStyle: {
+          color: {
+            type: 'linear',
+            x: 0,
+            y: 0,
+            x2: 0,
+            y2: 1,
+            colorStops: [
+              { offset: 0, color: 'rgba(45, 212, 191, 0.28)' },
+              { offset: 1, color: 'rgba(45, 212, 191, 0.02)' },
+            ],
+          },
+        },
+        data: values,
+        ...(bindTimeline
+          ? {
+              markLine: {
+                symbol: 'none',
+                silent: true,
+                lineStyle: { color: '#38bdf8', type: 'dashed', width: 1.5 },
+                data: [{ xAxis: activeIdx }],
+              },
+            }
+          : {}),
+      },
+    ];
+
+    // Linear OLS trend overlay when >= 3 points
+    if (showTrend && values.length >= 3) {
+      const n = values.length;
+      const mx = (n - 1) / 2;
+      const my = values.reduce((a, b) => a + b, 0) / n;
+      let num = 0;
+      let den = 0;
+      for (let i = 0; i < n; i++) {
+        num += (i - mx) * (values[i] - my);
+        den += (i - mx) * (i - mx);
+      }
+      const slope = den > 0 ? num / den : 0;
+      const intercept = my - slope * mx;
+      series.push({
+        name: 'Linear Trend',
+        type: 'line',
+        showSymbol: false,
+        lineStyle: { width: 1.3, type: 'dashed', color: '#f59e0b' },
+        data: values.map((_, i) => Number((intercept + slope * i).toFixed(3))),
+      });
+    }
+
+    return {
+      tooltip: {
+        trigger: 'axis',
+        valueFormatter: (v: any) => `${fmtCompact(v)}${unit ? ` ${unit}` : ''}`,
+      },
+      xAxis: {
+        type: 'category',
+        data: xLabels,
+        axisLine: { lineStyle: { color: 'rgba(148,163,184,0.25)' } },
+        axisLabel: { fontSize: 9 },
+      },
+      yAxis: {
+        type: 'value',
+        scale: true,
+        name: unit,
+        nameTextStyle: { fontSize: 9 },
+        splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } },
+        axisLabel: { fontSize: 9 },
+      },
+      series,
+    };
+  }, [values, labels, title, unit, activeIdx, bindTimeline, showTrend]);
+
+  if (!option) {
+    return <div className="text-[10.5px] text-muted-foreground italic">Insufficient series points</div>;
+  }
+
+  return (
+    <div className="rounded-lg bg-muted/50 border border-border/80 p-1.5 flex flex-col flex-1 min-h-0">
+      <div className="flex items-center justify-between text-[10px] font-mono px-1 mb-0.5">
+        <span className="text-muted-foreground truncate">{title || 'Temporal Series'}</span>
+        <span className="text-teal-300 font-semibold shrink-0">
+          {labels[activeIdx] || `#${activeIdx + 1}`}: {fmtCompact(values[activeIdx])} {unit}
+        </span>
+      </div>
+      <EChartBox
+        option={option}
+        height={height}
+        fill
+        onPointClick={(params) => {
+          const i = Number(params?.dataIndex);
+          if (!Number.isFinite(i)) return;
+          if (bindTimeline) {
+            hud.dispatch({ name: 'timeline_seek', context: { index: i } });
+          } else {
+            hud.dispatch({
+              name: 'select_chart_date',
+              context: { label: labels[i] || `${i + 1}`, value: values[i], index: i },
+            });
+          }
+        }}
+      />
+    </div>
+  );
+};
+
+const TimeSeriesChartImpl = createBinderlessComponentImplementation(
+  { name: 'TimeSeriesChart', schema: chartBaseSchema },
+  ({ context }) => <TimeSeriesChartView context={context} defaultHeight={160} />
+);
+
+const SparkChartImpl = createBinderlessComponentImplementation(
+  { name: 'SparkChart', schema: chartBaseSchema },
+  ({ context }) => <TimeSeriesChartView context={context} defaultHeight={140} />
+);
+
+// 12. MatrixChart (ECharts 2D Transition / Confusion Matrix Heatmap)
+const MatrixChartImpl = createBinderlessComponentImplementation(
+  { name: 'MatrixChart', schema: chartBaseSchema },
+  ({ context }) => {
+    const hud = useGeoHud();
+    const p = getRawProps(context);
+    const ds = typeof p.dataPath === 'string' ? resolvePointer(hud.dataModel, p.dataPath) : null;
+    const unit = resolveDynamicString(p.unit, hud.dataModel) || ds?.unit || '';
+    const height = Number(p.height) || 195;
+
+    const option = useMemo(() => {
+      if (!ds || !Array.isArray(ds.row_labels) || !Array.isArray(ds.col_labels) || !Array.isArray(ds.cells)) {
+        return null;
+      }
+      return {
+        tooltip: {
+          position: 'top',
+          formatter: (params: any) => {
+            const [ci, ri, val] = params.data || [];
+            return `<div style="font-family:monospace;font-size:10px"><b>${ds.row_labels[ri]} → ${ds.col_labels[ci]}</b><br/>${fmtCompact(val)} ${unit}</div>`;
+          },
+        },
+        grid: { left: 8, right: 10, top: 8, bottom: 26, containLabel: true },
+        xAxis: {
+          type: 'category',
+          data: ds.col_labels.map((s: string) => s.slice(0, 14)),
+          splitArea: { show: true },
+          axisLabel: { fontSize: 9, rotate: ds.col_labels.length > 4 ? 22 : 0 },
+        },
+        yAxis: {
+          type: 'category',
+          data: ds.row_labels.map((s: string) => s.slice(0, 14)),
+          splitArea: { show: true },
+          axisLabel: { fontSize: 9 },
+        },
+        visualMap: ds.diverging
+          ? {
+              min: Number.isFinite(Number(ds.min_val)) ? Number(ds.min_val) : -1,
+              max: Number.isFinite(Number(ds.max_val)) ? Number(ds.max_val) : 1,
+              show: false,
+              inRange: {
+                color: ['#f43f5e', '#fb7185', '#1e293b', '#38bdf8', '#2dd4bf'],
+              },
+            }
+          : {
+              min: 0,
+              max: Math.max(1e-6, Number(ds.max_val) || 1),
+              show: false,
+              inRange: {
+                color: ['#0f172a', '#134e4a', '#0d9488', '#2dd4bf', '#fbbf24'],
+              },
+            },
+        series: [
+          {
+            type: 'heatmap',
+            data: ds.cells,
+            label: {
+              show: ds.row_labels.length <= 6 && ds.col_labels.length <= 6,
+              fontSize: 9,
+              color: '#f8fafc',
+              formatter: (params: any) => {
+                const v = params.data?.[2];
+                return v > 0 ? fmtCompact(v) : '';
+              },
+            },
+            emphasis: {
+              itemStyle: { shadowBlur: 8, shadowColor: 'rgba(56, 189, 248, 0.5)' },
+            },
+          },
+        ],
+      };
+    }, [ds, unit]);
+
+    if (!option) {
+      return <div className="text-[10.5px] text-muted-foreground italic">No 2D matrix dataset available</div>;
+    }
+
+    return (
+      <div className="rounded-lg bg-muted/50 border border-border/80 p-1.5 flex-1 flex flex-col min-h-0">
+        <EChartBox option={option} height={height} fill />
+      </div>
+    );
+  }
+);
+
+// 13. ScatterChart (ECharts Bivariate Scatter + OLS Regression Line)
+const ScatterChartImpl = createBinderlessComponentImplementation(
+  { name: 'ScatterChart', schema: chartBaseSchema },
+  ({ context }) => {
+    const hud = useGeoHud();
+    const p = getRawProps(context);
+    const ds = typeof p.dataPath === 'string' ? resolvePointer(hud.dataModel, p.dataPath) : null;
+    const height = Number(p.height) || 180;
+
+    const option = useMemo(() => {
+      if (!ds || !Array.isArray(ds.points) || ds.points.length < 4) return null;
+      const pts: Array<[number, number]> = ds.points;
+      const xs = pts.map((pt) => pt[0]);
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const slope = Number(ds.slope) || 0;
+      const intercept = Number(ds.intercept) || 0;
+
+      return {
+        tooltip: {
+          trigger: 'item',
+          formatter: (params: any) => {
+            const [x, y] = params.data || [];
+            return `<div style="font-family:monospace;font-size:10px">${ds.x_label || 'X'}: <b>${fmtCompact(x)}</b><br/>${ds.y_label || 'Y'}: <b>${fmtCompact(y)}</b></div>`;
+          },
+        },
+        xAxis: {
+          type: 'value',
+          scale: true,
+          name: (ds.x_label || '').slice(0, 18),
+          nameLocation: 'middle',
+          nameGap: 18,
+          nameTextStyle: { fontSize: 9 },
+          splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } },
+          axisLabel: { fontSize: 9 },
+        },
+        yAxis: {
+          type: 'value',
+          scale: true,
+          name: (ds.y_label || '').slice(0, 16),
+          nameTextStyle: { fontSize: 9 },
+          splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } },
+          axisLabel: { fontSize: 9 },
+        },
+        series: [
+          {
+            name: 'Sampled Pixels',
+            type: 'scatter',
+            symbolSize: 4.5,
+            itemStyle: { color: 'rgba(56, 189, 248, 0.72)' },
+            data: pts,
+          },
+          {
+            name: `OLS Fit (R²=${ds.r2 ?? ''})`,
+            type: 'line',
+            showSymbol: false,
+            lineStyle: { color: '#f59e0b', width: 2 },
+            data: [
+              [minX, slope * minX + intercept],
+              [maxX, slope * maxX + intercept],
+            ],
+          },
+        ],
+      };
+    }, [ds]);
+
+    if (!option) {
+      return <div className="text-[10.5px] text-muted-foreground italic">No bivariate scatter data</div>;
+    }
+
+    return (
+      <div className="rounded-lg bg-muted/50 border border-border/80 p-1.5 flex-1 flex flex-col min-h-0">
+        <div className="flex items-center justify-between text-[9.5px] font-mono px-1 text-muted-foreground">
+          <span className="truncate">{ds.y_label} vs {ds.x_label}</span>
+          <span className="text-amber-300 shrink-0">r={ds.pearson_r} · R²={ds.r2}</span>
+        </div>
+        <EChartBox option={option} height={height} fill />
+      </div>
+    );
+  }
+);
+
+// 14. BoxPlotChart (ECharts Multi-Band / Multi-Class 5-Number Spread)
+const BoxPlotChartImpl = createBinderlessComponentImplementation(
+  { name: 'BoxPlotChart', schema: chartBaseSchema },
+  ({ context }) => {
+    const hud = useGeoHud();
+    const p = getRawProps(context);
+    const ds = typeof p.dataPath === 'string' ? resolvePointer(hud.dataModel, p.dataPath) : null;
+    const unit = resolveDynamicString(p.unit, hud.dataModel) || ds?.unit || '';
+    const height = Number(p.height) || 175;
+
+    const option = useMemo(() => {
+      if (!ds || !Array.isArray(ds.categories) || !Array.isArray(ds.boxes) || ds.boxes.length === 0) {
+        return null;
+      }
+      return {
+        tooltip: { trigger: 'item' },
+        xAxis: {
+          type: 'category',
+          data: ds.categories,
+          axisLabel: { fontSize: 9 },
+        },
+        yAxis: {
+          type: 'value',
+          scale: true,
+          name: unit,
+          nameTextStyle: { fontSize: 9 },
+          splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } },
+          axisLabel: { fontSize: 9 },
+        },
+        series: [
+          {
+            name: 'p5–p95 Spread',
+            type: 'boxplot',
+            data: ds.boxes,
+            itemStyle: { color: 'rgba(45, 212, 191, 0.25)', borderColor: '#2dd4bf', borderWidth: 1.5 },
+          },
+          ...(Array.isArray(ds.means)
+            ? [
+                {
+                  name: 'Mean',
+                  type: 'scatter',
+                  symbolSize: 6,
+                  itemStyle: { color: '#f59e0b' },
+                  data: ds.means,
+                },
+              ]
+            : []),
+        ],
+      };
+    }, [ds, unit]);
+
+    if (!option) {
+      return <div className="text-[10.5px] text-muted-foreground italic">No multi-band boxplot data</div>;
+    }
+
+    return (
+      <div className="rounded-lg bg-muted/50 border border-border/80 p-1.5 flex-1 flex flex-col min-h-0">
+        <EChartBox option={option} height={height} fill />
+      </div>
+    );
+  }
+);
+
+// 15. ProfileChart (ECharts Elevation / Spatial Cross-Section Transect)
+const ProfileChartImpl = createBinderlessComponentImplementation(
+  { name: 'ProfileChart', schema: chartBaseSchema },
+  ({ context }) => {
+    const hud = useGeoHud();
+    const p = getRawProps(context);
+    const ds = typeof p.dataPath === 'string' ? resolvePointer(hud.dataModel, p.dataPath) : null;
+    const unit = resolveDynamicString(p.unit, hud.dataModel) || ds?.unit || '';
+    const height = Number(p.height) || 150;
+
+    const option = useMemo(() => {
+      if (!ds || !Array.isArray(ds.values) || ds.values.length < 2) return null;
+      return {
+        tooltip: {
+          trigger: 'axis',
+          valueFormatter: (v: any) => `${fmtCompact(v)}${unit ? ` ${unit}` : ''}`,
+        },
+        xAxis: {
+          type: 'category',
+          data: ds.labels || ds.values.map((_: any, i: number) => `${i}`),
+          axisLabel: { fontSize: 9 },
+        },
+        yAxis: {
+          type: 'value',
+          scale: true,
+          name: unit,
+          nameTextStyle: { fontSize: 9 },
+          splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } },
+          axisLabel: { fontSize: 9 },
+        },
+        series: [
+          {
+            name: ds.title || 'Profile',
+            type: 'line',
+            smooth: 0.2,
+            showSymbol: false,
+            lineStyle: { width: 2, color: '#38bdf8' },
+            areaStyle: { color: 'rgba(56, 189, 248, 0.18)' },
+            data: ds.values,
+          },
+        ],
+      };
+    }, [ds, unit]);
+
+    if (!option) return null;
+    return (
+      <div className="rounded-lg bg-muted/50 border border-border/80 p-1.5 flex-1 flex flex-col min-h-0">
+        <EChartBox option={option} height={height} fill />
+      </div>
+    );
+  }
+);
+
+// 15b. CumulativeChart (ECharts Empirical CDF & Exceedance Percentiles)
+const CumulativeChartImpl = createBinderlessComponentImplementation(
+  { name: 'CumulativeChart', schema: chartBaseSchema },
+  ({ context }) => {
+    const hud = useGeoHud();
+    const p = getRawProps(context);
+    const dataPath = typeof p.dataPath === 'string' ? p.dataPath : '/cdf';
+    const ds = resolvePointer(hud.dataModel, dataPath);
+    const unit = resolveDynamicString(p.unit, hud.dataModel) || ds?.unit || '';
+    const height = Number(p.height) || 195;
+
+    const option = useMemo(() => {
+      if (!ds || !Array.isArray(ds.x) || !Array.isArray(ds.y) || ds.x.length < 4) return null;
+      const pts = ds.x.map((xv: number, i: number) => [xv, ds.y[i]]);
+      const markData: any[] = [];
+      if (ds.markers && typeof ds.markers === 'object') {
+        if (typeof ds.markers.p50 === 'number') {
+          markData.push({
+            xAxis: ds.markers.p50,
+            lineStyle: { color: '#2dd4bf', type: 'dashed', width: 1.4 },
+            label: { formatter: `p50: ${fmtCompact(ds.markers.p50)}`, color: '#2dd4bf', fontSize: 9, position: 'insideEndTop' },
+          });
+        }
+        if (typeof ds.markers.p90 === 'number') {
+          markData.push({
+            xAxis: ds.markers.p90,
+            lineStyle: { color: '#f59e0b', type: 'dotted', width: 1.4 },
+            label: { formatter: `p90: ${fmtCompact(ds.markers.p90)}`, color: '#f59e0b', fontSize: 9, position: 'insideMiddleTop' },
+          });
+        }
+      }
+      return {
+        tooltip: {
+          trigger: 'axis',
+          formatter: (params: any) => {
+            const p0 = Array.isArray(params) ? params[0] : params;
+            const [x, y] = p0?.data || [];
+            return `<div style="font-family:monospace;font-size:10px">Value: <b>${fmtCompact(x)} ${unit}</b><br/>Cumulative: <b>${y}%</b></div>`;
+          },
+        },
+        xAxis: {
+          type: 'value',
+          scale: true,
+          name: unit,
+          nameTextStyle: { fontSize: 9 },
+          axisLabel: { fontSize: 9 },
+          splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } },
+        },
+        yAxis: {
+          type: 'value',
+          min: 0,
+          max: 100,
+          name: '%',
+          nameTextStyle: { fontSize: 9 },
+          axisLabel: { fontSize: 9 },
+          splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } },
+        },
+        series: [
+          {
+            name: 'Empirical CDF',
+            type: 'line',
+            smooth: 0.25,
+            showSymbol: false,
+            lineStyle: { width: 2.2, color: '#38bdf8' },
+            areaStyle: {
+              color: {
+                type: 'linear',
+                x: 0,
+                y: 0,
+                x2: 0,
+                y2: 1,
+                colorStops: [
+                  { offset: 0, color: 'rgba(56, 189, 248, 0.25)' },
+                  { offset: 1, color: 'rgba(56, 189, 248, 0.02)' },
+                ],
+              },
+            },
+            data: pts,
+            ...(markData.length ? { markLine: { symbol: 'none', silent: true, data: markData } } : {}),
+          },
+        ],
+      };
+    }, [ds, unit]);
+
+    if (!option) {
+      return <div className="text-[10.5px] text-muted-foreground italic">No CDF curve available</div>;
+    }
+
+    return (
+      <div className="rounded-md bg-muted/80 border border-border p-1.5 flex-1 flex flex-col min-h-0">
+        <EChartBox option={option} height={height} fill />
+      </div>
+    );
+  }
+);
+
+// 15c. OutputFilesTable (Interactive file & metrics table — click any raster row to switch dashboard file)
+const OutputFilesTableImpl = createBinderlessComponentImplementation(
+  { name: 'OutputFilesTable', schema: baseSchema },
+  ({ context }) => {
+    const hud = useGeoHud();
+    const p = getRawProps(context);
+    const dataPath = typeof p.dataPath === 'string' ? p.dataPath : '/output_files';
+    const files: Array<Record<string, any>> = resolvePointer(hud.dataModel, dataPath) || [];
+
+    if (!Array.isArray(files) || files.length === 0) {
+      return <div className="text-[10.5px] text-muted-foreground italic">No output files found</div>;
+    }
+
+    return (
+      <div className="rounded-md border border-border overflow-hidden text-[10.5px] flex-1 flex flex-col min-h-0">
+        <div className="grid grid-cols-12 bg-muted px-2.5 py-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0">
+          <span className="col-span-5">File</span>
+          <span className="col-span-3">Type</span>
+          <span className="col-span-2 text-right">Mean / Count</span>
+          <span className="col-span-2 text-right">Range</span>
+        </div>
+        <div className="divide-y divide-border/60 overflow-y-auto no-scrollbar max-h-[240px]">
+          {files.map((f, idx) => {
+            const isRaster = String(f.kind || '').includes('raster');
+            const isActive = Boolean(f.is_active);
+            const statMain =
+              f.mean != null
+                ? `${fmtCompact(f.mean)}${f.unit ? ` ${f.unit}` : ''}`
+                : f.feature_count != null
+                ? `${f.feature_count} feat`
+                : f.row_count != null
+                ? `${f.row_count} rows`
+                : '—';
+            const rangeStr =
+              f.min != null && f.max != null
+                ? `${fmtCompact(f.min)}–${fmtCompact(f.max)}`
+                : f.valid_pct != null
+                ? `${f.valid_pct}% valid`
+                : '—';
+            return (
+              <button
+                key={`${f.file_name}_${idx}`}
+                type="button"
+                onClick={() => {
+                  if (isRaster && f.path) {
+                    hud.dispatch({ name: 'select_dashboard_file', context: { path: f.path, file_name: f.file_name } });
+                  }
+                }}
+                className={`w-full grid grid-cols-12 items-center px-2.5 py-1.5 text-left transition-colors ${
+                  isRaster ? 'cursor-pointer hover:bg-secondary/60' : 'cursor-default'
+                } ${isActive ? 'bg-teal-500/15 text-foreground' : 'bg-card text-foreground/90'}`}
+              >
+                <span className="col-span-5 font-mono truncate pr-2 flex items-center gap-1.5" title={f.file_name}>
+                  {isActive && <span className="w-1.5 h-1.5 rounded-full bg-teal-400 shrink-0" />}
+                  <span className="truncate">{f.file_name}</span>
+                </span>
+                <span className="col-span-3 text-[9.5px] text-muted-foreground truncate">
+                  {String(f.kind || '').replace(/_/g, ' ')}
+                </span>
+                <span className="col-span-2 font-mono text-right text-sky-300 truncate">{statMain}</span>
+                <span className="col-span-2 font-mono text-right text-muted-foreground truncate">{rangeStr}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+);
+
+// 16. BarList (Preserves real class colors when provided; interactive class/vector/feature toggles)
 const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
   const hud = useGeoHud();
   const p = getRawProps(context);
@@ -366,7 +1181,6 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
     if (typeof p.dataPath === 'string') {
       const resolved = resolvePointer(hud.dataModel, p.dataPath);
       if (Array.isArray(resolved)) return resolved;
-      // Fallback when LLM passes '/vectors/<Label>' instead of '/vectors'
       if (p.dataPath.startsWith('/vectors/')) {
         const vecs = resolvePointer(hud.dataModel, '/vectors');
         if (Array.isArray(vecs)) {
@@ -402,24 +1216,8 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
     return <div className="text-[10.5px] text-muted-foreground italic">No items available</div>;
   }
 
-  const autoDatasetTitle =
-    typeof p.dataPath === 'string' && p.dataPath.startsWith('/datasets/')
-      ? p.dataPath
-          .slice('/datasets/'.length)
-          .replace(/_/g, ' ')
-          .replace(/\b\w/g, (c) => c.toUpperCase())
-      : null;
-
   return (
     <div className="flex flex-col gap-1.5">
-      {autoDatasetTitle && (
-        <div className="flex items-center justify-between pt-1">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-            {autoDatasetTitle}
-          </span>
-          <span className="text-[9.5px] font-mono text-muted-foreground">{rawItems.length}</span>
-        </div>
-      )}
       {(p.searchable || rawItems.length > 8) && (
         <div className="relative">
           <Search className="w-3 h-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />
@@ -448,10 +1246,11 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
           const isHiddenClass = isClass && hud.hiddenClasses.includes(numId);
           const isVectorOn = isVector && hud.activeVectors.includes(String(item?.path || item?.id));
 
-          // Every non-vector list follows the ACTIVE colour palette so legend colours match the map
-          const barColor = isVector
-            ? item?.color || '#38bdf8'
-            : sampleColormapHex(hud.activeCmap || 'viridis', idx, Math.max(1, rawItems.length));
+          // Preserve real class/item colors when provided; fall back to active colormap
+          const barColor =
+            typeof item?.color === 'string' && item.color.trim()
+              ? item.color
+              : sampleColormapHex(hud.activeCmap || 'viridis', idx, Math.max(1, rawItems.length));
 
           const handleClick = () => {
             if (isClass && !Number.isNaN(numId)) {
@@ -464,12 +1263,7 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
             } else if (isFocus) {
               hud.dispatch({
                 name: 'focus_feature',
-                context: {
-                  lat: item?.lat,
-                  lon: item?.lon,
-                  bbox: item?.bbox,
-                  label: item?.label,
-                },
+                context: { lat: item?.lat, lon: item?.lon, bbox: item?.bbox, label: item?.label },
               });
             }
           };
@@ -497,9 +1291,7 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
                       })
                   : undefined
               }
-              onMouseLeave={
-                isFocus ? () => hud.dispatch({ name: 'hover_feature_clear' }) : undefined
-              }
+              onMouseLeave={isFocus ? () => hud.dispatch({ name: 'hover_feature_clear' }) : undefined}
               className={`w-full text-left rounded-md px-2.5 py-1.5 border transition-colors ${
                 interactive ? 'cursor-pointer hover:border-sky-400/50' : 'cursor-default'
               } ${
@@ -507,7 +1299,7 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
                   ? 'opacity-40 bg-muted border-border'
                   : isVector && isVectorOn
                   ? 'bg-teal-500/15 border-teal-500/40'
-                  : 'bg-muted border-border'
+                  : 'bg-muted/70 border-border/80'
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-[10.5px]">
@@ -522,10 +1314,7 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
                     />
                   )}
                   {isFocus && <Crosshair className="w-3 h-3 text-sky-400 shrink-0" />}
-                  <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: barColor }}
-                  />
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: barColor }} />
                   <span className="truncate text-foreground/95">{String(item?.label || '')}</span>
                 </div>
                 <span className="font-mono text-[10px] text-muted-foreground shrink-0">
@@ -533,11 +1322,8 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
                   {item?.unit ? ` ${item.unit}` : ''}
                 </span>
               </div>
-              <div className="mt-1 h-1 w-full rounded-full bg-secondary overflow-hidden">
-                <div
-                  className="h-full rounded-full transition-all"
-                  style={{ width: `${pctWidth}%`, backgroundColor: barColor }}
-                />
+              <div className="mt-1 h-1.5 w-full rounded-full bg-secondary overflow-hidden">
+                <div className="h-full rounded-full transition-all" style={{ width: `${pctWidth}%`, backgroundColor: barColor }} />
               </div>
             </button>
           );
@@ -566,163 +1352,11 @@ const BarListView: React.FC<{ context: ComponentContext }> = ({ context }) => {
 };
 
 const BarListImpl = createBinderlessComponentImplementation(
-  { name: 'BarList', schema: anySchema },
+  { name: 'BarList', schema: baseSchema },
   ({ context }) => <BarListView context={context} />
 );
 
-// 10. Histogram
-const HistogramImpl = createBinderlessComponentImplementation(
-  { name: 'Histogram', schema: anySchema },
-  ({ context }) => {
-    const hud = useGeoHud();
-    const p = getRawProps(context);
-    const dataPath = typeof p.dataPath === 'string' ? p.dataPath : '/histogram';
-    const bins: Array<{ label: string; min: number; max: number; pct: number; norm?: number }> =
-      resolvePointer(hud.dataModel, dataPath) || [];
-    const unit = resolveDynamicString(p.unit, hud.dataModel);
-
-    if (!Array.isArray(bins) || bins.length === 0) {
-      return <div className="text-[10.5px] text-muted-foreground italic">No distribution bins</div>;
-    }
-
-    const maxPct = Math.max(1e-6, ...bins.map((b) => Number(b.pct) || 0));
-    const maskMin = hud.maskRange.min;
-    const maskMax = hud.maskRange.max;
-
-    return (
-      <div className="rounded-md bg-muted border border-border p-2">
-        <div className="flex items-end gap-1 h-[54px]">
-          {bins.map((b, i) => {
-            const h = Math.max(6, Math.round(((Number(b.pct) || 0) / maxPct) * 100));
-            const dimmed =
-              (maskMin !== undefined && b.max < maskMin) ||
-              (maskMax !== undefined && b.min > maskMax);
-            const barHex = sampleColormapHex(hud.activeCmap || 'viridis', i, Math.max(1, bins.length));
-            return (
-              <div
-                key={i}
-                title={`${b.min}–${b.max} ${unit} (${b.pct}%)`}
-                className={`flex-1 rounded-t-sm transition-all ${
-                  dimmed ? 'bg-secondary opacity-30' : 'opacity-90 hover:opacity-100'
-                }`}
-                style={{
-                  height: `${h}%`,
-                  backgroundColor: dimmed ? undefined : barHex,
-                }}
-              />
-            );
-          })}
-        </div>
-        <div className="flex justify-between text-[9.5px] font-mono text-muted-foreground mt-1">
-          <span>{bins[0]?.label}</span>
-          <span>{bins[Math.floor(bins.length / 2)]?.label}</span>
-          <span>
-            {bins[bins.length - 1]?.label} {unit}
-          </span>
-        </div>
-        {(maskMin !== undefined || maskMax !== undefined) && hud.filteredStats && (
-          <div className="mt-1.5 pt-1.5 border-t border-border flex items-center justify-between text-[10px] font-mono text-teal-300">
-            <span>
-              Filtered: {hud.filteredStats.area_ha >= 1000 ? `${hud.filteredStats.area_km2} km²` : `${hud.filteredStats.area_ha} ha`} ({hud.filteredStats.pct_valid}%)
-            </span>
-            {hud.filteredStats.mean != null && (
-              <span className="text-sky-300">
-                Mean: {hud.filteredStats.mean} {unit}
-              </span>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-);
-
-// 11. SparkChart (Time-Series / Spectral / Profile SVG Chart)
-const SparkChartImpl = createBinderlessComponentImplementation(
-  { name: 'SparkChart', schema: anySchema },
-  ({ context }) => {
-    const hud = useGeoHud();
-    const p = getRawProps(context);
-    const title = resolveDynamicString(p.title, hud.dataModel);
-    const bindTimeline = Boolean(p.bindTimeline);
-
-    const resolved = typeof p.dataPath === 'string' ? resolvePointer(hud.dataModel, p.dataPath) : null;
-    const values: number[] = Array.isArray(resolved?.values)
-      ? resolved.values.map(Number)
-      : Array.isArray(p.values)
-      ? p.values.map(Number)
-      : [];
-    const labels: string[] = Array.isArray(resolved?.labels)
-      ? resolved.labels.map(String)
-      : Array.isArray(p.labels)
-      ? p.labels.map(String)
-      : [];
-    const unit = resolveDynamicString(p.unit, hud.dataModel) || resolved?.unit || '';
-
-    if (values.length < 2) {
-      return <div className="text-[10.5px] text-muted-foreground italic">Insufficient series points</div>;
-    }
-
-    const w = 280;
-    const h = 56;
-    const padX = 6;
-    const padY = 6;
-    const minV = Math.min(...values);
-    const maxV = Math.max(...values);
-    const span = maxV - minV || 1;
-
-    const pts = values.map((v, i) => {
-      const x = padX + (i / (values.length - 1)) * (w - padX * 2);
-      const y = h - padY - ((v - minV) / span) * (h - padY * 2);
-      return { x, y, v, label: labels[i] || `${i + 1}` };
-    });
-
-    const lineD = pts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
-    const areaD = `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${h - padY} L${pts[0].x.toFixed(1)},${h - padY} Z`;
-    const activeIdx = bindTimeline ? Math.min(pts.length - 1, Math.max(0, hud.timelineIndex)) : pts.length - 1;
-    const activePt = pts[activeIdx];
-
-    return (
-      <div className="rounded-md bg-muted border border-border p-2">
-        <div className="flex items-center justify-between text-[10px] font-mono mb-1">
-          <span className="text-muted-foreground truncate">{title || 'Series'}</span>
-          <span className="text-teal-300 font-semibold">
-            {activePt.label}: {activePt.v.toFixed(2)} {unit}
-          </span>
-        </div>
-        <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[56px] overflow-visible">
-          <path d={areaD} fill="rgba(45, 212, 191, 0.14)" />
-          <path d={lineD} fill="none" stroke="#2dd4bf" strokeWidth="1.75" />
-          {pts.map((pt, i) => (
-            <circle
-              key={i}
-              cx={pt.x}
-              cy={pt.y}
-              r={i === activeIdx ? 4 : 2.2}
-              fill={i === activeIdx ? '#38bdf8' : '#2dd4bf'}
-              className="cursor-pointer"
-              onClick={
-                bindTimeline
-                  ? () => hud.dispatch({ name: 'timeline_seek', context: { index: i } })
-                  : () =>
-                      hud.dispatch({
-                        name: 'select_chart_date',
-                        context: { label: pt.label, value: pt.v, index: i },
-                      })
-              }
-            />
-          ))}
-        </svg>
-        <div className="flex justify-between text-[9.5px] font-mono text-muted-foreground mt-0.5">
-          <span>{labels[0] || ''}</span>
-          <span>{labels[labels.length - 1] || ''}</span>
-        </div>
-      </div>
-    );
-  }
-);
-
-// 12. Callout
+// 17. Callout
 const CalloutView: React.FC<{ context: ComponentContext }> = ({ context }) => {
   const hud = useGeoHud();
   const [expanded, setExpanded] = useState(false);
@@ -733,10 +1367,10 @@ const CalloutView: React.FC<{ context: ComponentContext }> = ({ context }) => {
   const canExpand = text.length > 135;
   const cls =
     tone === 'warn'
-      ? 'bg-muted border-amber-500/40 text-amber-200'
+      ? 'bg-muted/70 border-amber-500/40 text-amber-200'
       : tone === 'neutral'
-      ? 'bg-muted border-border text-muted-foreground'
-      : 'bg-muted border-sky-500/40 text-sky-200';
+      ? 'bg-muted/70 border-border text-muted-foreground'
+      : 'bg-muted/70 border-sky-500/40 text-sky-200';
   return (
     <div
       onClick={canExpand ? () => setExpanded((e) => !e) : undefined}
@@ -768,13 +1402,13 @@ const CalloutView: React.FC<{ context: ComponentContext }> = ({ context }) => {
 };
 
 const CalloutImpl = createBinderlessComponentImplementation(
-  { name: 'Callout', schema: anySchema },
+  { name: 'Callout', schema: baseSchema },
   ({ context }) => <CalloutView context={context} />
 );
 
-// 13. Button
+// 18. Button
 const ButtonImpl = createBinderlessComponentImplementation(
-  { name: 'Button', schema: anySchema },
+  { name: 'Button', schema: baseSchema },
   ({ context, buildChild }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -814,7 +1448,7 @@ const ButtonImpl = createBinderlessComponentImplementation(
             ? 'bg-teal-500/15 border-teal-500/40 text-teal-200 hover:bg-teal-500/25'
             : action?.name === 'ask_ai'
             ? 'bg-sky-500/15 border-sky-500/35 text-sky-200 hover:bg-sky-500/25'
-            : 'bg-muted border-border text-foreground hover:bg-secondary'
+            : 'bg-muted/80 border-border text-foreground hover:bg-secondary'
         }`}
       >
         {icon}
@@ -824,9 +1458,9 @@ const ButtonImpl = createBinderlessComponentImplementation(
   }
 );
 
-// 14. Slider (Auto-wires to Hide Below/Above, Stretch Min/Max, Timeline Frame)
+// 19. Slider
 const SliderImpl = createBinderlessComponentImplementation(
-  { name: 'Slider', schema: anySchema },
+  { name: 'Slider', schema: baseSchema },
   ({ context }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -843,7 +1477,6 @@ const SliderImpl = createBinderlessComponentImplementation(
       return null;
     }
 
-    // Dynamically track the active raster's live min/max when switching `.tif` files!
     const liveMin = Number(hud.dataModel?.raster?.min);
     const liveMax = Number(hud.dataModel?.raster?.max);
     const useLiveRange =
@@ -870,17 +1503,11 @@ const SliderImpl = createBinderlessComponentImplementation(
     const step = isTimeline ? 1 : (max - min) / 100 || 0.01;
 
     const handleChange = (v: number) => {
-      if (isTimeline) {
-        hud.dispatch({ name: 'timeline_seek', context: { index: Math.round(v) } });
-      } else if (isMaskBelow) {
-        hud.dispatch({ name: 'set_mask_below', context: { value: v } });
-      } else if (isMaskAbove) {
-        hud.dispatch({ name: 'set_mask_above', context: { value: v } });
-      } else if (isStretchMin) {
-        hud.dispatch({ name: 'set_stretch_min', context: { value: v } });
-      } else if (isStretchMax) {
-        hud.dispatch({ name: 'set_stretch_max', context: { value: v } });
-      }
+      if (isTimeline) hud.dispatch({ name: 'timeline_seek', context: { index: Math.round(v) } });
+      else if (isMaskBelow) hud.dispatch({ name: 'set_mask_below', context: { value: v } });
+      else if (isMaskAbove) hud.dispatch({ name: 'set_mask_above', context: { value: v } });
+      else if (isStretchMin) hud.dispatch({ name: 'set_stretch_min', context: { value: v } });
+      else if (isStretchMax) hud.dispatch({ name: 'set_stretch_max', context: { value: v } });
     };
 
     const timelineLabels: string[] = hud.dataModel?.timeline?.labels || [];
@@ -890,7 +1517,7 @@ const SliderImpl = createBinderlessComponentImplementation(
 
     return (
       <div className="flex flex-col gap-1">
-        <div className="flex items-center justify-between text-[10.5px]">
+        <div className="flex items-center justify-between text-[10px]">
           <span className="text-muted-foreground">{label}</span>
           <span className="font-mono text-foreground">{readout}</span>
         </div>
@@ -908,9 +1535,9 @@ const SliderImpl = createBinderlessComponentImplementation(
   }
 );
 
-// 15. ChoicePicker (Auto-wires to Color Palette, Band, Timeline Speed)
+// 20. ChoicePicker
 const ChoicePickerImpl = createBinderlessComponentImplementation(
-  { name: 'ChoicePicker', schema: anySchema },
+  { name: 'ChoicePicker', schema: baseSchema },
   ({ context }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -991,9 +1618,9 @@ const ChoicePickerImpl = createBinderlessComponentImplementation(
   }
 );
 
-// 16–21. Basic catalog fallbacks (CheckBox, Tabs, List, TextField, Icon, Image)
+// Basic catalog fallbacks
 const CheckBoxImpl = createBinderlessComponentImplementation(
-  { name: 'CheckBox', schema: anySchema },
+  { name: 'CheckBox', schema: baseSchema },
   ({ context }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -1008,7 +1635,7 @@ const CheckBoxImpl = createBinderlessComponentImplementation(
 );
 
 const TabsImpl = createBinderlessComponentImplementation(
-  { name: 'Tabs', schema: anySchema },
+  { name: 'Tabs', schema: baseSchema },
   ({ context, buildChild }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -1038,7 +1665,7 @@ const TabsImpl = createBinderlessComponentImplementation(
 );
 
 const ListImpl = createBinderlessComponentImplementation(
-  { name: 'List', schema: anySchema },
+  { name: 'List', schema: baseSchema },
   ({ context, buildChild }) => {
     const p = getRawProps(context);
     const ids = extractChildIds(p.children);
@@ -1053,7 +1680,7 @@ const ListImpl = createBinderlessComponentImplementation(
 );
 
 const TextFieldImpl = createBinderlessComponentImplementation(
-  { name: 'TextField', schema: anySchema },
+  { name: 'TextField', schema: baseSchema },
   ({ context }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -1069,12 +1696,12 @@ const TextFieldImpl = createBinderlessComponentImplementation(
 );
 
 const IconImpl = createBinderlessComponentImplementation(
-  { name: 'Icon', schema: anySchema },
+  { name: 'Icon', schema: baseSchema },
   () => <Layers className="w-3.5 h-3.5 text-sky-400 shrink-0" />
 );
 
 const ImageImpl = createBinderlessComponentImplementation(
-  { name: 'Image', schema: anySchema },
+  { name: 'Image', schema: baseSchema },
   ({ context }) => {
     const hud = useGeoHud();
     const p = getRawProps(context);
@@ -1095,6 +1722,15 @@ export const geollmCatalog: Catalog<ReactCatalogComponent> = new Catalog<ReactCa
     TextImpl,
     BadgeImpl,
     MetricImpl,
+    StatStripImpl,
+    DistributionChartImpl,
+    TimeSeriesChartImpl,
+    MatrixChartImpl,
+    ScatterChartImpl,
+    BoxPlotChartImpl,
+    ProfileChartImpl,
+    CumulativeChartImpl,
+    OutputFilesTableImpl,
     BarListImpl,
     HistogramImpl,
     SparkChartImpl,

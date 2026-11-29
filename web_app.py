@@ -1894,18 +1894,62 @@ async def stream_ag_ui_hud(req: AgUiHudRequest):
                     snapshot=hud["data_model"],
                 )
             )
-            # 2. Official AG-UI CustomEvent carrying A2UI v0.9 wire messages
-            yield encoder.encode(
-                CustomEvent(
-                    type=EventType.CUSTOM,
-                    name="a2ui_messages",
-                    value={
-                        "catalogId": hud["catalogId"],
-                        "messages": hud["wire_messages"],
-                        "meta": hud["meta"],
-                    },
+            # 2. Progressive AG-UI CustomEvents: stream each widget surface incrementally
+            layout_plan = hud.get("layout_plan") or (hud.get("meta") or {}).get("layout_plan") or []
+            all_msgs = hud.get("wire_messages") or []
+            if layout_plan and all_msgs:
+                # Group wire messages by surfaceId so each widget renders as it streams in
+                by_surface: Dict[str, List[Dict[str, Any]]] = {}
+                for m in all_msgs:
+                    sid = (
+                        (m.get("createSurface") or {}).get("surfaceId")
+                        or (m.get("updateComponents") or {}).get("surfaceId")
+                        or (m.get("updateDataModel") or {}).get("surfaceId")
+                        or ""
+                    )
+                    if sid:
+                        by_surface.setdefault(sid, []).append(m)
+
+                yield encoder.encode(
+                    CustomEvent(
+                        type=EventType.CUSTOM,
+                        name="a2ui_layout_plan",
+                        value={
+                            "catalogId": hud["catalogId"],
+                            "layout_plan": layout_plan,
+                            "meta": hud["meta"],
+                        },
+                    )
                 )
-            )
+                for item in layout_plan:
+                    sid = item.get("surfaceId", "")
+                    s_msgs = by_surface.get(sid)
+                    if not s_msgs:
+                        continue
+                    yield encoder.encode(
+                        CustomEvent(
+                            type=EventType.CUSTOM,
+                            name="a2ui_messages",
+                            value={
+                                "catalogId": hud["catalogId"],
+                                "surfaceId": sid,
+                                "messages": s_msgs,
+                                "meta": hud["meta"],
+                            },
+                        )
+                    )
+            else:
+                yield encoder.encode(
+                    CustomEvent(
+                        type=EventType.CUSTOM,
+                        name="a2ui_messages",
+                        value={
+                            "catalogId": hud["catalogId"],
+                            "messages": all_msgs,
+                            "meta": hud["meta"],
+                        },
+                    )
+                )
             yield encoder.encode(
                 RunFinishedEvent(
                     type=EventType.RUN_FINISHED,
@@ -2001,6 +2045,168 @@ async def get_ag_ui_file_data(task_id: str, path: str = "", band: int = 1):
         return JSONResponse(payload, status_code=200)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+class AgUiDashboardRequest(BaseModel):
+    file_path: Optional[str] = ""
+    band: int = 1
+    force_refresh: bool = False
+
+
+@app.post("/api/ag-ui/dashboard/{task_id}")
+async def stream_ag_ui_scientific_dashboard(task_id: str, req: AgUiDashboardRequest):
+    """
+    Dedicated, full-screen, file-specific, 100% LLM-generated A2UI v0.9 + AG-UI SSE
+    Scientific Dashboard endpoint (no 3D globe). Dynamically adapts per task AND per selected file.
+    """
+    import uuid
+    from ag_ui.core import (
+        CustomEvent,
+        EventType,
+        RunErrorEvent,
+        RunFinishedEvent,
+        RunStartedEvent,
+        StateSnapshotEvent,
+    )
+    from ag_ui.encoder import EventEncoder
+    from harness.a2ui_dashboard import generate_scientific_dashboard
+    from harness.evidence_collector import resolve_primary_workspace_raster
+    from harness.workspace import load_conversation
+
+    encoder = EventEncoder()
+    run_id = f"dash_{uuid.uuid4().hex[:10]}"
+    thread_id = task_id
+
+    async def event_stream():
+        yield encoder.encode(
+            RunStartedEvent(type=EventType.RUN_STARTED, thread_id=thread_id, run_id=run_id)
+        )
+        try:
+            ts = task_manager.get_task(task_id)
+            run_dir_str = (
+                (ts.state.get("run_dir") if ts else None)
+                or (ts.result.get("run_dir") if (ts and isinstance(ts.result, dict)) else None)
+                or str(RUNS_DIR / task_id)
+            )
+            run_dir = Path(run_dir_str)
+            user_question = (
+                (getattr(ts, "question", "") if ts else "")
+                or (ts.state.get("question") if ts else "")
+                or ""
+            )
+            conv_turns = (
+                (getattr(ts, "chat_messages", None) if ts else None)
+                or (ts.state.get("conversation_turns") if ts else None)
+                or load_conversation(task_id, runs_dir=RUNS_DIR)
+                or []
+            )
+
+            eff_path = (req.file_path or "").strip()
+            p = resolve_raster_path(eff_path) if eff_path else None
+            if p and p.exists():
+                try:
+                    if not p.resolve().is_relative_to(run_dir.resolve()):
+                        p = None
+                except Exception:
+                    p = None
+            if not p or not p.exists():
+                p = await asyncio.to_thread(resolve_primary_workspace_raster, run_dir)
+                if p and p.exists():
+                    try:
+                        eff_path = p.relative_to(APP_DIR).as_posix()
+                    except ValueError:
+                        eff_path = str(p)
+
+            if not p or not p.exists():
+                yield encoder.encode(
+                    RunErrorEvent(
+                        type=EventType.RUN_ERROR,
+                        message=f"No geospatial raster outputs available yet in workspace {task_id}",
+                    )
+                )
+                return
+
+            stats_resp = await get_raster_stats(path=eff_path, band=req.band)
+            stats_data = json.loads(stats_resp.body)
+            if not stats_data.get("ok"):
+                yield encoder.encode(
+                    RunErrorEvent(
+                        type=EventType.RUN_ERROR,
+                        message=str(stats_data.get("error") or "Failed to read raster stats"),
+                    )
+                )
+                return
+
+            dash = await asyncio.to_thread(
+                generate_scientific_dashboard,
+                task_id,
+                run_dir,
+                p,
+                eff_path,
+                stats_data,
+                req.band,
+                user_question,
+                conv_turns,
+                req.force_refresh,
+                list(ts.files or []) if ts else None,
+            )
+
+            yield encoder.encode(
+                StateSnapshotEvent(type=EventType.STATE_SNAPSHOT, snapshot=dash["data_model"])
+            )
+
+            layout_plan = dash.get("layout_plan") or []
+            all_msgs = dash.get("wire_messages") or []
+            by_surface: Dict[str, List[Dict[str, Any]]] = {}
+            for m in all_msgs:
+                sid = (
+                    (m.get("createSurface") or {}).get("surfaceId")
+                    or (m.get("updateComponents") or {}).get("surfaceId")
+                    or (m.get("updateDataModel") or {}).get("surfaceId")
+                    or ""
+                )
+                if sid:
+                    by_surface.setdefault(sid, []).append(m)
+
+            yield encoder.encode(
+                CustomEvent(
+                    type=EventType.CUSTOM,
+                    name="a2ui_dashboard_layout",
+                    value={
+                        "catalogId": dash["catalogId"],
+                        "layout_plan": layout_plan,
+                        "meta": dash["meta"],
+                    },
+                )
+            )
+            for item in layout_plan:
+                sid = item.get("surfaceId", "")
+                s_msgs = by_surface.get(sid)
+                if not s_msgs:
+                    continue
+                yield encoder.encode(
+                    CustomEvent(
+                        type=EventType.CUSTOM,
+                        name="a2ui_messages",
+                        value={
+                            "catalogId": dash["catalogId"],
+                            "surfaceId": sid,
+                            "messages": s_msgs,
+                            "meta": dash["meta"],
+                        },
+                    )
+                )
+            yield encoder.encode(
+                RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=thread_id, run_id=run_id)
+            )
+        except Exception as e:
+            yield encoder.encode(RunErrorEvent(type=EventType.RUN_ERROR, message=str(e)))
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/tasks/{task_id}/file_hud")

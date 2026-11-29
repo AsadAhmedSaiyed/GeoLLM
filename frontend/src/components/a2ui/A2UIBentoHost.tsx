@@ -14,7 +14,67 @@ import {
   type GeoHudAction,
   type GeoHudLiveState,
 } from './geollmCatalog';
+import { EChartBox } from './EChartBox';
 import { TimelineFrame } from '@/types/geospatial';
+
+export interface SpatialLayoutItem {
+  surfaceId: string;
+  widgetId: string;
+  role: string;
+  placement: 'top' | 'bottom' | 'left' | 'right' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'auto';
+  priority: 'hero' | 'standard' | 'compact';
+  size: 'compact' | 'standard' | 'wide' | 'hero';
+  accent?: 'teal' | 'emerald' | 'sky' | 'cyan' | 'amber' | 'rose' | 'violet';
+  variant?: 'hero' | 'analytical' | 'control' | 'compact';
+  frWeight?: number;
+  hasChart?: boolean;
+  estimatedHeightPx?: number;
+  visibleWhen?: 'always' | 'has_classes' | 'has_distribution' | 'has_vectors' | 'non_rgb_raster';
+}
+
+const ACCENT_TOP_BORDER: Record<string, string> = {
+  teal: '[&_.bg-card]:border-t-2 [&_.bg-card]:border-t-teal-400/80',
+  emerald: '[&_.bg-card]:border-t-2 [&_.bg-card]:border-t-emerald-400/80',
+  sky: '[&_.bg-card]:border-t-2 [&_.bg-card]:border-t-sky-400/80',
+  cyan: '[&_.bg-card]:border-t-2 [&_.bg-card]:border-t-cyan-400/80',
+  amber: '[&_.bg-card]:border-t-2 [&_.bg-card]:border-t-amber-400/80',
+  rose: '[&_.bg-card]:border-t-2 [&_.bg-card]:border-t-rose-400/80',
+  violet: '[&_.bg-card]:border-t-2 [&_.bg-card]:border-t-violet-400/80',
+};
+
+const ACCENT_LEFT_BORDER: Record<string, string> = {
+  teal: '[&_.bg-card]:border-l-2 [&_.bg-card]:border-l-teal-400/60',
+  emerald: '[&_.bg-card]:border-l-2 [&_.bg-card]:border-l-emerald-400/60',
+  sky: '[&_.bg-card]:border-l-2 [&_.bg-card]:border-l-sky-400/60',
+  cyan: '[&_.bg-card]:border-l-2 [&_.bg-card]:border-l-cyan-400/60',
+  amber: '[&_.bg-card]:border-l-2 [&_.bg-card]:border-l-amber-400/60',
+  rose: '[&_.bg-card]:border-l-2 [&_.bg-card]:border-l-rose-400/60',
+  violet: '[&_.bg-card]:border-l-2 [&_.bg-card]:border-l-violet-400/60',
+};
+
+const ACCENT_ICON_COLOR: Record<string, string> = {
+  teal: 'text-teal-400',
+  emerald: 'text-emerald-400',
+  sky: 'text-sky-400',
+  cyan: 'text-cyan-400',
+  amber: 'text-amber-400',
+  rose: 'text-rose-400',
+  violet: 'text-violet-400',
+};
+
+function getWidgetStyleClass(item: SpatialLayoutItem): string {
+  const accent = item.accent || 'teal';
+  if (item.variant === 'hero' || item.priority === 'hero') {
+    return ACCENT_TOP_BORDER[accent] || ACCENT_TOP_BORDER.teal;
+  }
+  if (item.variant === 'analytical') {
+    return ACCENT_LEFT_BORDER[accent] || ACCENT_LEFT_BORDER.teal;
+  }
+  if (item.variant === 'compact' || item.size === 'compact') {
+    return '[&_.bg-card]:p-2.5';
+  }
+  return '';
+}
 
 export type ScientificToolResult =
   | { kind: 'loading'; label: string }
@@ -134,7 +194,10 @@ export type ScientificToolResult =
 
 type RecipeResult = Extract<ScientificToolResult, { kind: 'recipe' }>;
 
-const fmtArea = (ha: number) => (ha >= 1000 ? `${(ha / 100).toLocaleString(undefined, { maximumFractionDigits: 1 })} km²` : `${ha.toLocaleString()} ha`);
+const fmtArea = (ha: number) =>
+  ha >= 1000
+    ? `${(ha / 100).toLocaleString(undefined, { maximumFractionDigits: 1 })} km²`
+    : `${ha.toLocaleString()} ha`;
 
 const toFieldName = (fname: string) => {
   const clean = fname.replace(/\.tiff?$/i, '').replace(/[^a-zA-Z0-9_]/g, '_');
@@ -151,10 +214,27 @@ const fmtNum = (v: number | string | undefined | null) => {
   return n.toLocaleString(undefined, { maximumFractionDigits: 3 });
 };
 
-/** Clean, layman-friendly scientific result panel with optional collapsible formula editor. */
+function isItemVisible(item: SpatialLayoutItem, dataModel: Record<string, any>): boolean {
+  switch (item.visibleWhen) {
+    case 'has_classes':
+      return Array.isArray(dataModel?.classes) && dataModel.classes.length > 0;
+    case 'has_distribution':
+      return (
+        (Array.isArray(dataModel?.distribution?.bins) && dataModel.distribution.bins.length > 0) ||
+        (Array.isArray(dataModel?.histogram) && dataModel.histogram.length > 0)
+      );
+    case 'has_vectors':
+      return Array.isArray(dataModel?.vectors) && dataModel.vectors.length > 0;
+    case 'non_rgb_raster':
+      return !dataModel?.raster?.is_rgb;
+    default:
+      return true;
+  }
+}
+
+/** Clean scientific recipe result panel with optional collapsible formula editor. */
 const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> = ({ r, onRun }) => {
   const aliases = useMemo(() => Object.keys(r.layers || {}), [r.layers]);
-
   const aliasToField = useMemo(() => {
     const map: Record<string, string> = {};
     for (const a of aliases) {
@@ -189,7 +269,6 @@ const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> 
 
   return (
     <div className="flex flex-col gap-2 text-[10.5px]">
-      {/* Compact Status / Legend + Formula Toggle Row */}
       {(r.result_kind === 'mask' || (r.expr !== undefined && (r.expr || r.result_kind !== 'groups'))) && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -207,9 +286,7 @@ const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> 
           </div>
 
           <div className="flex items-center gap-2 ml-auto">
-            {justRan && !r.isRunning && (
-              <span className="text-emerald-300 text-[9.5px] font-medium">✓ Updated</span>
-            )}
+            {justRan && !r.isRunning && <span className="text-emerald-300 text-[9.5px] font-medium">✓ Updated</span>}
             {r.expr !== undefined && (r.expr || r.result_kind !== 'groups') && (
               <button
                 type="button"
@@ -223,7 +300,6 @@ const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> 
         </div>
       )}
 
-      {/* Collapsible Formula Editor (for advanced users) */}
       {showFormula && r.expr !== undefined && (
         <div className="flex flex-col gap-1.5 rounded-md bg-muted/50 border border-border p-2">
           <div className="flex items-center gap-1.5">
@@ -272,7 +348,6 @@ const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> 
         </div>
       )}
 
-      {/* Clean KPI Row */}
       {r.result_kind === 'mask' && (
         <div className="grid grid-cols-3 gap-2">
           <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
@@ -293,16 +368,14 @@ const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> 
       {r.result_kind === 'mask' && r.signature && r.signature.length > 0 && (
         <div className="rounded-md border border-border overflow-hidden text-[10px]">
           <div className="grid grid-cols-4 bg-muted px-2.5 py-1 text-[9.5px] text-muted-foreground font-semibold">
-            <span>Layer</span><span>Inside Highlight</span><span>Outside</span><span>Difference</span>
+            <span>Layer</span><span>Inside</span><span>Outside</span><span>Delta</span>
           </div>
           {r.signature.map((s) => {
             const readable = (s.layer_name || (r.layers?.[s.layer] || s.layer).replace(/\.tiff?$/i, '').replace(/_/g, ' '))
               .replace(/\b\w/g, (c) => c.toUpperCase());
             return (
               <div key={s.layer} className="grid grid-cols-4 px-2.5 py-1 font-mono border-t border-border/60 items-center">
-                <span className="text-sky-300 truncate font-sans font-medium" title={readable}>
-                  {readable}
-                </span>
+                <span className="text-sky-300 truncate font-sans font-medium" title={readable}>{readable}</span>
                 <span>{fmtNum(s.inside)}</span>
                 <span className="text-muted-foreground">{fmtNum(s.outside)}</span>
                 <span className={s.delta >= 0 ? 'text-teal-300' : 'text-rose-300'}>
@@ -318,40 +391,34 @@ const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> 
         <div className="grid grid-cols-4 gap-2">
           <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
             <div className="text-muted-foreground text-[9.5px]">Area Gained</div>
-            <div className="font-mono text-[12px] font-semibold text-teal-300">
-              +{fmtArea(r.change_breakdown.gain_ha)}
-            </div>
-            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.gain_pct}% of area</div>
+            <div className="font-mono text-[12px] font-semibold text-teal-300">+{fmtArea(r.change_breakdown.gain_ha)}</div>
+            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.gain_pct}%</div>
           </div>
           <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
             <div className="text-muted-foreground text-[9.5px]">Area Lost</div>
-            <div className="font-mono text-[12px] font-semibold text-rose-300">
-              -{fmtArea(r.change_breakdown.loss_ha)}
-            </div>
-            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.loss_pct}% of area</div>
+            <div className="font-mono text-[12px] font-semibold text-rose-300">-{fmtArea(r.change_breakdown.loss_ha)}</div>
+            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.loss_pct}%</div>
           </div>
           <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
             <div className="text-muted-foreground text-[9.5px]">Net Change</div>
             <div className={`font-mono text-[12px] font-semibold ${r.change_breakdown.net_ha >= 0 ? 'text-teal-300' : 'text-rose-300'}`}>
               {r.change_breakdown.net_ha >= 0 ? '+' : '-'}{fmtArea(Math.abs(r.change_breakdown.net_ha))}
             </div>
-            <div className="text-[9px] text-muted-foreground">Gain minus Loss</div>
+            <div className="text-[9px] text-muted-foreground">Gain − Loss</div>
           </div>
           <div className="rounded-md bg-muted border border-border px-2.5 py-1.5">
             <div className="text-muted-foreground text-[9.5px]">Unchanged</div>
-            <div className="font-mono text-[12px] font-semibold text-foreground">
-              {fmtArea(r.change_breakdown.unchanged_ha)}
-            </div>
-            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.unchanged_pct}% of area</div>
+            <div className="font-mono text-[12px] font-semibold text-foreground">{fmtArea(r.change_breakdown.unchanged_ha)}</div>
+            <div className="text-[9px] text-muted-foreground">{r.change_breakdown.unchanged_pct}%</div>
           </div>
         </div>
       ) : r.result_kind === 'index' && r.stats && (
         <div className="grid grid-cols-4 gap-2">
           {([
-            ['Average', fmtNum(r.stats.mean)],
+            ['Mean', fmtNum(r.stats.mean)],
             ['Median', fmtNum(r.stats.median)],
-            ['Spread (Std)', fmtNum(r.stats.std)],
-            ['Typical Range', `${fmtNum(r.stats.p02)} – ${fmtNum(r.stats.p98)}`],
+            ['Std σ', fmtNum(r.stats.std)],
+            ['p2–p98', `${fmtNum(r.stats.p02)}–${fmtNum(r.stats.p98)}`],
           ] as Array<[string, string]>).map(([k, v]) => (
             <div key={k} className="rounded-md bg-muted border border-border px-2.5 py-1.5">
               <div className="text-muted-foreground text-[9.5px]">{k}</div>
@@ -360,10 +427,11 @@ const RecipePanel: React.FC<{ r: RecipeResult; onRun: (expr: string) => void }> 
           ))}
         </div>
       )}
+
       {r.groups && r.groups.length > 0 && (
         <div className="rounded-md border border-border overflow-hidden">
           <div className="bg-muted px-2 py-1 text-[9px] text-muted-foreground font-semibold">
-            Per-class breakdown{r.group_by ? ` (${r.group_by.replace(/\.tiff?$/i, '')})` : ''} — area and mean of each layer
+            Per-class breakdown{r.group_by ? ` (${r.group_by.replace(/\.tiff?$/i, '')})` : ''}
           </div>
           {r.groups.map((g) => (
             <div key={g.value} className="px-2 py-1 border-t border-border/60">
@@ -395,7 +463,6 @@ export interface A2UIBentoHostProps {
   band: number;
   refreshNonce: number;
   showLeftZone: boolean;
-  /** Live Globe state mirrored into atomic A2UI components */
   activeCmap: string;
   rasterStretch: { vmin?: number; vmax?: number };
   maskRange: { min?: number; max?: number };
@@ -404,10 +471,8 @@ export interface A2UIBentoHostProps {
   highlightNoData: boolean;
   explainMode: boolean;
   stopPlaybackNonce: number;
-  /** Callbacks to drive the live 3D Globe */
   onAction: (action: GeoHudAction, dataModel: Record<string, any>) => void;
   onTimelineFrameChange: (frame: TimelineFrame, idx: number, timeline: any) => void;
-  /** Top of right column (Analysis Overlays card from GlobeView) */
   rightTopContent?: React.ReactNode;
   availableRasters?: Array<{ label: string; path: string }>;
   scientificResult?: ScientificToolResult | null;
@@ -441,39 +506,23 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dataModel, setDataModel] = useState<Record<string, any>>({});
+  const dataModelRef = useRef<Record<string, any>>({});
+  dataModelRef.current = dataModel;
+
   const [meta, setMeta] = useState<Record<string, any>>({});
+  const [layoutPlan, setLayoutPlan] = useState<SpatialLayoutItem[]>([]);
   const [surfaces, setSurfaces] = useState<Record<string, SurfaceModel<ReactCatalogComponent>>>({});
-  const [surfaceVersion, setSurfaceVersion] = useState(0);
   const [forceRefreshCount, setForceRefreshCount] = useState(0);
   const pendingForceRefreshRef = useRef(false);
-  const [viewportBucket, setViewportBucket] = useState(() =>
-    typeof window !== 'undefined'
-      ? `${Math.floor(window.innerWidth / 180)}x${Math.floor(window.innerHeight / 140)}`
-      : '8x6'
-  );
 
-  // Re-layout responsively when viewport bucket changes
-  useEffect(() => {
-    let t: number | undefined;
-    const onResize = () => {
-      window.clearTimeout(t);
-      t = window.setTimeout(() => {
-        const next = `${Math.floor(window.innerWidth / 180)}x${Math.floor(window.innerHeight / 140)}`;
-        setViewportBucket((prev) => (prev === next ? prev : next));
-      }, 250);
-    };
-    window.addEventListener('resize', onResize);
-    return () => {
-      window.clearTimeout(t);
-      window.removeEventListener('resize', onResize);
-    };
-  }, []);
-
-  // Dynamic Time-Series playback state (ONLY active when LLM generated a time-series card)
   const [timelinePlaying, setTimelinePlaying] = useState(false);
   const [timelineIndex, setTimelineIndex] = useState(0);
   const [timelineSpeedMs, setTimelineSpeedMs] = useState(900);
   const [filteredStats, setFilteredStats] = useState<FilteredStatsSummary | null>(null);
+
+  const processorRef = useRef<MessageProcessor<ReactCatalogComponent> | null>(null);
+  const onActionRef = useRef(onAction);
+  onActionRef.current = onAction;
 
   // Live scientific recalculation when threshold sliders or class filters change
   useEffect(() => {
@@ -497,7 +546,7 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
         const d = await r.json();
         if (d?.ok) setFilteredStats(d);
       } catch {
-        // ignore abort/network errors during rapid slider drag
+        // ignore abort during slider drag
       }
     }, 220);
     return () => {
@@ -506,20 +555,15 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
     };
   }, [rasterPath, band, maskRange.min, maskRange.max, hiddenClasses]);
 
-  const processorRef = useRef<MessageProcessor<ReactCatalogComponent> | null>(null);
-
-  // Stop playback when user selects a static file
   useEffect(() => {
     setTimelinePlaying(false);
   }, [stopPlaybackNonce, taskId, rasterPath]);
 
-  // Reset timeline index when dataModel timeline changes
   useEffect(() => {
     setTimelineIndex(0);
     setTimelinePlaying(false);
   }, [dataModel?.timeline?.title, taskId]);
 
-  // Playback timer when timelinePlaying is true
   useEffect(() => {
     const frames: TimelineFrame[] = dataModel?.timeline?.frames || [];
     if (!timelinePlaying || frames.length < 2) return;
@@ -547,10 +591,12 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
   latestBandRef.current = band;
   const loadedTaskKeyRef = useRef<string | null>(null);
 
-  // 1. TASK-LEVEL WIDGET DEFINITION LIFECYCLE (Runs ONCE per task/viewport/manual refresh — NEVER on file clicks!)
+  // 1. TASK-LEVEL PROGRESSIVE AG-UI STREAMING LIFECYCLE
+  // Runs ONCE per task / workspace update / manual refresh — NEVER on window resize or file clicks!
   useEffect(() => {
     if (!taskId || !hasWorkspaceOutputs) {
       setSurfaces({});
+      setLayoutPlan([]);
       setDataModel({});
       setMeta({});
       setError(null);
@@ -565,7 +611,8 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
     const processor = new MessageProcessor<ReactCatalogComponent>(
       [geollmCatalog],
       (action) => {
-        onAction({ name: action.name, context: action.context }, dataModel);
+        // Always read latest dataModelRef (fixes stale closure bug)
+        onActionRef.current({ name: action.name, context: action.context }, dataModelRef.current);
       },
       {
         version: 'v0.9',
@@ -579,7 +626,6 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
     const sub = processor.onSurfaceCreated((surf) => {
       surfaceMap[surf.id] = surf;
       setSurfaces({ ...surfaceMap });
-      setSurfaceVersion((v) => v + 1);
     });
 
     (async () => {
@@ -617,9 +663,7 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
           buffer = chunks.pop() || '';
 
           for (const chunk of chunks) {
-            const line = chunk
-              .split('\n')
-              .find((l) => l.startsWith('data:'));
+            const line = chunk.split('\n').find((l) => l.startsWith('data:'));
             if (!line) continue;
             const rawJson = line.slice(5).trim();
             if (!rawJson) continue;
@@ -633,20 +677,31 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
 
             if (evt.type === EventType.STATE_SNAPSHOT && evt.snapshot) {
               setDataModel(evt.snapshot);
-            } else if (
-              evt.type === EventType.CUSTOM &&
-              evt.name === 'a2ui_messages' &&
-              evt.value?.messages
-            ) {
-              setMeta(evt.value.meta || {});
+            } else if (evt.type === EventType.CUSTOM && evt.name === 'a2ui_layout_plan' && evt.value) {
+              if (Array.isArray(evt.value.layout_plan)) {
+                setLayoutPlan(evt.value.layout_plan);
+              }
+              if (evt.value.meta) setMeta(evt.value.meta);
+            } else if (evt.type === EventType.CUSTOM && evt.name === 'a2ui_messages' && evt.value?.messages) {
+              if (evt.value.meta) {
+                setMeta(evt.value.meta);
+                if (Array.isArray(evt.value.meta.layout_plan) && evt.value.meta.layout_plan.length > 0) {
+                  setLayoutPlan((prev) => (prev.length > 0 ? prev : evt.value.meta.layout_plan));
+                }
+              }
               processor.processMessages(evt.value.messages);
-              // Snapshot all created surfaces in case they were created synchronously
-              for (const zid of ['globe_left', 'globe_bottom', 'globe_right']) {
-                const s = processor.model.getSurface(zid);
-                if (s) surfaceMap[zid] = s;
+              // Snapshot any synchronously created surfaces
+              const targetIds = new Set<string>();
+              if (typeof evt.value.surfaceId === 'string') targetIds.add(evt.value.surfaceId);
+              for (const m of evt.value.messages) {
+                const sid = m?.createSurface?.surfaceId || m?.updateComponents?.surfaceId;
+                if (sid) targetIds.add(sid);
+              }
+              for (const sid of targetIds) {
+                const s = processor.model.getSurface(sid);
+                if (s) surfaceMap[sid] = s;
               }
               setSurfaces({ ...surfaceMap });
-              setSurfaceVersion((v) => v + 1);
             } else if (evt.type === EventType.RUN_ERROR) {
               setError(evt.message || 'HUD generation error');
             }
@@ -667,9 +722,9 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
       controller.abort();
       sub.unsubscribe();
     };
-  }, [taskId, hasWorkspaceOutputs, refreshNonce, forceRefreshCount, viewportBucket]);
+  }, [taskId, hasWorkspaceOutputs, refreshNonce, forceRefreshCount]);
 
-  // 2. FILE-LEVEL DATA LIFECYCLE (Fast zero-LLM update whenever the user selects a different file or band)
+  // 2. FILE-LEVEL LIVE DATA UPDATE (Zero-LLM, updates both React dataModel and A2UI MessageProcessor)
   useEffect(() => {
     if (!taskId || !safeRasterPath) return;
     const fileKey = `${taskId}|${safeRasterPath}|${band}`;
@@ -693,13 +748,32 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
           if (d.meta) {
             setMeta((prev) => ({ ...prev, ...d.meta }));
           }
+          // Sync into A2UI MessageProcessor surfaces
+          const proc = processorRef.current;
+          if (proc) {
+            const updateMsgs = Object.keys(surfaces).map((sid) => ({
+              version: 'v0.9',
+              updateDataModel: {
+                surfaceId: sid,
+                path: '/',
+                value: d.data_model,
+              },
+            }));
+            if (updateMsgs.length > 0) {
+              try {
+                proc.processMessages(updateMsgs as any);
+              } catch {
+                // ignore if surface was disposed
+              }
+            }
+          }
         }
       } catch {
         // ignore aborted requests on rapid file switching
       }
     })();
     return () => ctrl.abort();
-  }, [taskId, safeRasterPath, band]);
+  }, [taskId, safeRasterPath, band]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const dispatch = useMemo(
     () => (action: GeoHudAction) => {
@@ -770,564 +844,505 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
     ]
   );
 
-  const leftSurface = surfaces['globe_left'];
-  const bottomSurface = surfaces['globe_bottom'];
-  const rightSurface = surfaces['globe_right'];
+  // Distribute visible widgets strictly into Left, Right, and Bottom-Middle
+  // so the entire middle (and upper-middle) stays unobstructed for the 3D Globe.
+  const { leftItems, bottomItems, rightItems, visibleCount } = useMemo(() => {
+    const visible = layoutPlan.filter((item) => surfaces[item.surfaceId] && isItemVisible(item, dataModel));
+    const left: SpatialLayoutItem[] = [];
+    const bottom: SpatialLayoutItem[] = [];
+    const right: SpatialLayoutItem[] = [];
+
+    for (const item of visible) {
+      if (item.placement === 'right' || item.placement === 'top-right' || item.placement === 'bottom-right') {
+        right.push(item);
+      } else if (item.placement === 'bottom') {
+        bottom.push(item);
+      } else {
+        // 'left', 'top-left', 'bottom-left', 'top', 'auto' -> left rail (never block upper-middle globe)
+        left.push(item);
+      }
+    }
+
+    return { leftItems: left, bottomItems: bottom, rightItems: right, visibleCount: visible.length };
+  }, [layoutPlan, surfaces, dataModel]);
+
   const hasActiveDashboard = Boolean(
-    taskId && (rasterPath || hasWorkspaceOutputs || leftSurface || bottomSurface || rightSurface)
+    taskId && (rasterPath || hasWorkspaceOutputs || Object.keys(surfaces).length > 0)
   );
+  const taskAccent = String(meta.task_accent || leftItems[0]?.accent || 'teal');
+  const leftHasHero = leftItems.some((it) => it.priority === 'hero' || it.size === 'hero' || it.size === 'wide');
+  const leftCompactOnly = leftItems.length > 0 && leftItems.every((it) => it.size === 'compact' && !it.hasChart);
+  const rightHasHero = rightItems.some((it) => it.priority === 'hero' || it.size === 'wide' || it.hasChart);
+
+  const leftColWidth = leftCollapsed
+    ? '42px'
+    : leftHasHero
+    ? 'clamp(315px, 24.5vw, 405px)'
+    : leftCompactOnly
+    ? 'clamp(265px, 19.5vw, 320px)'
+    : 'clamp(290px, 22vw, 360px)';
+  const rightColWidth = rightHasHero
+    ? 'clamp(310px, 24vw, 395px)'
+    : 'clamp(285px, 21.5vw, 350px)';
+
+  const leftHasExpandable = leftItems.some((it) => it.hasChart || it.priority === 'hero');
+  const rightHasExpandable = rightItems.some((it) => it.hasChart || it.role === 'legend');
+
+  const bottomGridTemplate = useMemo(() => {
+    if (bottomItems.length === 0) return '1fr';
+    const weights = bottomItems.slice(0, 3).map((it) => {
+      const w = typeof it.frWeight === 'number' && it.frWeight > 0 ? it.frWeight : it.priority === 'hero' ? 1.8 : it.size === 'wide' ? 1.45 : it.size === 'compact' ? 0.75 : 1;
+      return `minmax(0, ${w}fr)`;
+    });
+    return weights.join(' ');
+  }, [bottomItems]);
 
   return (
     <GeoHudContext.Provider value={hudLiveState}>
-      {/* 1. LEFT SEMANTIC ZONE (`globe_left`: metrics, analysis, findings) */}
-      {showLeftZone && hasActiveDashboard && (
-        <div
-          className={`fixed left-[60px] top-[58px] bottom-3 z-20 pointer-events-none flex flex-col gap-2 transition-all duration-200 ${
-            leftCollapsed ? 'w-[42px]' : 'w-[clamp(276px,21vw,332px)]'
-          }`}
-        >
-          {/* Compact workspace-level header bar */}
-          <div className="pointer-events-auto flex items-center justify-between rounded-lg bg-card border border-border px-3 py-2 shadow-2xl shrink-0">
-            {!leftCollapsed && (
-              <div className="flex items-center gap-1.5 min-w-0">
-                <Sparkles className="w-3.5 h-3.5 text-teal-400 shrink-0" />
-                <span className="text-[11px] font-semibold text-foreground truncate">
-                  {workspaceName || taskId}
-                </span>
-                {(meta.raster_title || meta.file_name) && (
-                  <span className="text-[10px] font-mono text-sky-400 truncate">
-                    · {meta.raster_title || meta.file_name}
-                  </span>
-                )}
-                {meta.zone_counts?.total ? (
-                  <span className="text-[9.5px] font-mono text-muted-foreground shrink-0">
-                    ({meta.zone_counts.total}w)
-                  </span>
-                ) : null}
-              </div>
-            )}
-            <div className="flex items-center gap-1 shrink-0">
+      {/* Unified CSS Grid: Dynamic-Width Left Rail + Open Center 3D Globe + Asymmetric Bottom-Middle Shelf + Dynamic-Width Right Rail */}
+      <div
+        className={`absolute inset-0 z-20 pointer-events-none grid gap-2 p-3 transition-all duration-200 ${
+          showLeftZone ? 'pl-[58px]' : 'pl-3'
+        }`}
+        style={{
+          gridTemplateColumns:
+            showLeftZone && hasActiveDashboard
+              ? `${leftColWidth} minmax(280px, 1fr) ${rightColWidth}`
+              : `0px minmax(280px, 1fr) ${rightColWidth}`,
+          gridTemplateRows: '1fr auto',
+        }}
+      >
+        {/* LEFT COLUMN (col 1, full height — occupies all vertical space cleanly via CSS flexbox) */}
+        {showLeftZone && hasActiveDashboard && (
+          <div className="col-start-1 row-start-1 row-span-2 flex flex-col gap-2 min-h-0 h-full pointer-events-none">
+            {/* Workspace header matching Analysis Overlays styling + task accent */}
+            <div className="pointer-events-auto flex items-center justify-between rounded-lg bg-card border border-border px-3 py-2 shadow-2xl shrink-0">
               {!leftCollapsed && (
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Sparkles className={`w-3.5 h-3.5 shrink-0 ${ACCENT_ICON_COLOR[taskAccent] || 'text-teal-400'}`} />
+                  <span className="text-[11.5px] font-semibold text-foreground truncate">
+                    {workspaceName || taskId}
+                  </span>
+                  {(meta.raster_title || meta.file_name) && (
+                    <span className="text-[10px] font-mono text-sky-400 truncate">
+                      · {meta.raster_title || meta.file_name}
+                    </span>
+                  )}
+                  {visibleCount > 0 && (
+                    <span className="font-mono text-[10px] text-sky-400 bg-sky-400/15 px-1.5 py-0.5 rounded-md shrink-0">
+                      {visibleCount}
+                    </span>
+                  )}
+                </div>
+              )}
+              <div className="flex items-center gap-1 shrink-0">
+                {!leftCollapsed && (
+                  <button
+                    type="button"
+                    title="Regenerate Dynamic Scientific Dashboard"
+                    onClick={() => {
+                      pendingForceRefreshRef.current = true;
+                      setForceRefreshCount((c) => c + 1);
+                    }}
+                    className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-secondary cursor-pointer"
+                  >
+                    {loading ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-teal-400" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
-                  title="Regenerate Dynamic HUD"
-                  onClick={() => {
-                    pendingForceRefreshRef.current = true;
-                    setForceRefreshCount((c) => c + 1);
-                  }}
+                  title={leftCollapsed ? 'Expand Left Panel' : 'Collapse Left Panel'}
+                  onClick={() => setLeftCollapsed((c) => !c)}
                   className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-secondary cursor-pointer"
                 >
-                  {loading ? (
-                    <Loader2 className="w-3 h-3 animate-spin text-teal-400" />
-                  ) : (
-                    <RefreshCw className="w-3 h-3" />
-                  )}
-                </button>
-              )}
-              <button
-                type="button"
-                title={leftCollapsed ? 'Expand HUD' : 'Collapse HUD'}
-                onClick={() => setLeftCollapsed((c) => !c)}
-                className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-secondary cursor-pointer"
-              >
-                {leftCollapsed ? (
-                  <ChevronRight className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {!leftCollapsed && (
-            <div className="flex-1 overflow-y-auto no-scrollbar space-y-2 pb-1">
-              {loading && !leftSurface && (
-                <div className="pointer-events-auto rounded-lg bg-card border border-border shadow-2xl p-3 flex items-center gap-2 text-[11px] text-muted-foreground">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-400" />
-                  <span>Composing scientific widgets...</span>
-                </div>
-              )}
-              {error && (
-                <div className="pointer-events-auto rounded-lg bg-card border border-rose-500/40 shadow-2xl p-2.5 text-[11px] text-rose-300">
-                  {error}
-                </div>
-              )}
-              {leftSurface && <A2uiSurface key={`left_${surfaceVersion}`} surface={leftSurface} />}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 2. BOTTOM SEMANTIC ZONE (`globe_bottom`: temporal, comparison, wide visualizations — capped height & scrollable) */}
-      {hasActiveDashboard && (bottomSurface || scientificResult) && (
-        <div
-          style={{
-            left:
-              showLeftZone && !leftCollapsed
-                ? 'calc(60px + clamp(276px, 21vw, 332px) + 12px)'
-                : '76px',
-            right: 'calc(16px + clamp(276px, 21vw, 332px) + 12px)',
-          }}
-          className="fixed bottom-3 z-20 max-h-[260px] overflow-y-auto no-scrollbar pointer-events-none transition-all duration-200 flex flex-col gap-2"
-        >
-          {scientificResult && (
-            <div className="pointer-events-auto rounded-lg bg-card border border-teal-500/40 shadow-2xl p-3 text-foreground">
-              <div className="flex items-center justify-between gap-2 mb-2">
-                <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-teal-300">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>
-                    {scientificResult.kind === 'loading'
-                      ? scientificResult.label
-                      : scientificResult.kind === 'error'
-                      ? 'Scientific Tool Notice'
-                      : scientificResult.kind === 'hotspots'
-                      ? `Top Hotspots (≥ p${scientificResult.percentile}${scientificResult.threshold != null ? ` · ${scientificResult.threshold}` : ''})`
-                      : scientificResult.kind === 'profile'
-                      ? scientificResult.title
-                      : scientificResult.kind === 'zonal'
-                      ? 'Zonal Statistics & Exposure Lab'
-                      : scientificResult.kind === 'lisa'
-                      ? `Spatial Autocorrelation (Moran's I = ${scientificResult.global_morans_i})`
-                      : scientificResult.kind === 'temporal_anomaly'
-                      ? `Temporal Rate & Anomalies (${scientificResult.title})`
-                      : scientificResult.kind === 'recipe'
-                      ? scientificResult.title
-                      : `Layer Comparison & Correlation`}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onClearScientificResult?.()}
-                  className="text-muted-foreground hover:text-foreground p-0.5 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
+                  {leftCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronLeft className="w-3.5 h-3.5" />}
                 </button>
               </div>
+            </div>
 
-              {scientificResult.kind === 'loading' && (
-                <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-400" />
-                  <span>Computing directly from raster data...</span>
-                </div>
-              )}
-
-              {scientificResult.kind === 'error' && (
-                <div className="text-[11px] text-amber-300">{scientificResult.message}</div>
-              )}
-
-              {scientificResult.kind === 'zonal' && (
-                <div className="flex flex-col gap-2 text-[10px]">
-                  {scientificResult.interpretation && (
-                    <div className="rounded-md bg-teal-500/10 border border-teal-500/30 px-2.5 py-1.5 text-[10.5px] text-teal-100 leading-snug">
-                      {scientificResult.interpretation}
-                    </div>
-                  )}
-                  <div className="grid grid-cols-4 gap-1.5">
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Area ({scientificResult.pct_valid}% valid)</div>
-                      <div className="font-mono font-semibold text-sky-400">
-                        {scientificResult.area_ha >= 1000 ? `${scientificResult.area_km2} km²` : `${scientificResult.area_ha} ha`}
-                      </div>
-                    </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Zone Mean vs Baseline</div>
-                      <div className="font-mono font-semibold text-teal-400">
-                        {scientificResult.mean ?? '—'}
-                        {scientificResult.baseline_mean != null ? (
-                          <span className="text-muted-foreground font-normal"> / {scientificResult.baseline_mean}</span>
-                        ) : null}
-                      </div>
-                    </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Anomaly (z-score / IQR)</div>
-                      <div className="font-mono font-semibold text-foreground">
-                        {scientificResult.z_score_vs_baseline != null
-                          ? `${scientificResult.z_score_vs_baseline >= 0 ? '+' : ''}${scientificResult.z_score_vs_baseline}σ`
-                          : scientificResult.std ?? '—'}{' '}
-                        / {scientificResult.iqr ?? '—'}
-                      </div>
-                    </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">p10 – p90 Range</div>
-                      <div className="font-mono font-semibold text-foreground">
-                        {scientificResult.p10 ?? scientificResult.min ?? '—'} – {scientificResult.p90 ?? scientificResult.max ?? '—'}
-                      </div>
-                    </div>
+            {!leftCollapsed && (
+              <div className="flex-1 flex flex-col gap-2 min-h-0 overflow-y-auto no-scrollbar">
+                {loading && visibleCount === 0 && (
+                  <div className="pointer-events-auto rounded-lg bg-card border border-border shadow-2xl p-3 flex items-center gap-2 text-[11px] text-muted-foreground shrink-0">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-400" />
+                    <span>Composing scientific visualizations...</span>
                   </div>
-                  {(scientificResult.volume_m3 != null || scientificResult.vector_features_in_zone != null) && (
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {scientificResult.volume_m3 != null && (
-                        <div className="rounded-md bg-muted border border-border px-2 py-1">
-                          <div className="text-muted-foreground text-[9px]">Integrated Physical Volume</div>
-                          <div className="font-mono font-semibold text-amber-300">
-                            {scientificResult.volume_m3 >= 1_000_000
-                              ? `${(scientificResult.volume_m3 / 1_000_000).toFixed(2)}M m³`
-                              : `${scientificResult.volume_m3.toLocaleString()} m³`}
-                          </div>
-                        </div>
-                      )}
-                      {scientificResult.vector_features_in_zone != null && (
-                        <div className="rounded-md bg-muted border border-border px-2 py-1">
-                          <div className="text-muted-foreground text-[9px]">Infrastructure & Vector Exposure in AOI</div>
-                          <div className="font-mono font-semibold text-rose-300">
-                            {scientificResult.vector_summary ||
-                              `${scientificResult.vector_features_in_zone} feat${
-                                scientificResult.vector_line_km ? ` · ${scientificResult.vector_line_km} km` : ''
-                              }`}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {scientificResult.class_breakdown && scientificResult.class_breakdown.length > 0 && (
-                    <div className="rounded-md border border-border overflow-hidden">
-                      <div className="bg-muted px-2 py-1 text-[9px] text-muted-foreground font-semibold">
-                        Mapped Class / Material Breakdown Inside Drawn AOI
-                      </div>
-                      <div className="divide-y divide-border/60 max-h-[120px] overflow-y-auto no-scrollbar">
-                        {scientificResult.class_breakdown.map((cb) => (
-                          <div key={cb.id} className="px-2 py-1 flex items-center justify-between gap-2">
-                            <span className="truncate text-foreground/90">{cb.label}</span>
-                            <span className="font-mono text-teal-300 shrink-0">
-                              {fmtArea(cb.area_ha)} · {cb.pct}%
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {scientificResult.kind === 'diff' && (
-                <div className="flex flex-col gap-2">
-                  {availableRasters.length >= 2 && (() => {
-                    const matchA =
-                      availableRasters.find(
-                        (r) =>
-                          r.path === scientificResult.path_a ||
-                          r.label === scientificResult.layer_a ||
-                          (scientificResult.path_a && (r.path.endsWith(scientificResult.path_a) || scientificResult.path_a.endsWith(r.path)))
-                      )?.path || scientificResult.path_a || '';
-                    const matchB =
-                      availableRasters.find(
-                        (r) =>
-                          r.path === scientificResult.path_b ||
-                          r.label === scientificResult.layer_b ||
-                          (scientificResult.path_b && (r.path.endsWith(scientificResult.path_b) || scientificResult.path_b.endsWith(r.path)))
-                      )?.path || scientificResult.path_b || '';
-                    return (
-                      <div className="flex items-center gap-1.5 text-[10px]">
-                        <select
-                          value={matchA}
-                          onChange={(e) =>
-                            onAction(
-                              { name: 'compare_layers', context: { path_a: e.target.value, path_b: matchB } },
-                              dataModel
-                            )
-                          }
-                          className="flex-1 h-6 rounded bg-muted border border-border px-1.5 text-[10px] font-mono text-foreground"
-                        >
-                          {availableRasters.map((r) => (
-                            <option key={r.path} value={r.path}>{r.label}</option>
-                          ))}
-                        </select>
-                        <span className="text-muted-foreground font-mono">→</span>
-                        <select
-                          value={matchB}
-                          onChange={(e) =>
-                            onAction(
-                              { name: 'compare_layers', context: { path_a: matchA, path_b: e.target.value } },
-                              dataModel
-                            )
-                          }
-                          className="flex-1 h-6 rounded bg-muted border border-border px-1.5 text-[10px] font-mono text-foreground"
-                        >
-                          {availableRasters.map((r) => (
-                            <option key={r.path} value={r.path}>{r.label}</option>
-                          ))}
-                        </select>
-                      </div>
-                    );
-                  })()}
-                  <div className="grid grid-cols-4 gap-1.5 text-[10px]">
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Mean Delta</div>
-                      <div className="font-mono font-semibold text-sky-400">
-                        {scientificResult.mean_delta >= 0 ? '+' : ''}{scientificResult.mean_delta}
-                      </div>
-                    </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Gain / Loss</div>
-                      <div className="font-mono font-semibold text-teal-400">
-                        +{scientificResult.gain_ha} / -{scientificResult.loss_ha} ha
-                      </div>
-                    </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Pearson r / R²</div>
-                      <div className="font-mono font-semibold text-amber-400">
-                        {scientificResult.pearson_r} / {scientificResult.r2}
-                      </div>
-                    </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Disagreement</div>
-                      <div className="font-mono font-semibold text-foreground">
-                        {scientificResult.disagreement_pct ?? '—'}%
-                      </div>
-                    </div>
+                )}
+                {error && (
+                  <div className="pointer-events-auto rounded-lg bg-card border border-rose-500/40 shadow-2xl p-2.5 text-[11px] text-rose-300 shrink-0">
+                    {error}
                   </div>
-                  {Array.isArray(scientificResult.transitions) && scientificResult.transitions.length > 0 ? (
-                    <div className="flex flex-col gap-1.5 pt-0.5">
-                      <div className="text-[9.5px] font-semibold text-muted-foreground flex items-center justify-between gap-2">
-                        <span className="truncate">{scientificResult.transitions_title || 'Class Breakdown'}</span>
-                        <span className="font-mono text-[9px] text-teal-400 shrink-0">Area · Share</span>
+                )}
+                {leftItems.map((item, idx) => {
+                  const isHero = item.priority === 'hero' || item.size === 'hero';
+                  const shouldGrow =
+                    isHero ||
+                    item.hasChart ||
+                    (!leftHasExpandable && idx === leftItems.length - 1);
+                  const styleCls = getWidgetStyleClass(item);
+                  return (
+                    <div
+                      key={item.surfaceId}
+                      className={`${styleCls} ${
+                        isHero
+                          ? 'flex-[2] min-h-[225px] flex flex-col [&>*]:flex-1 [&>*]:flex [&>*]:flex-col'
+                          : shouldGrow
+                          ? 'flex-1 min-h-[185px] flex flex-col [&>*]:flex-1 [&>*]:flex [&>*]:flex-col'
+                          : 'shrink-0'
+                      }`}
+                    >
+                      <A2uiSurface surface={surfaces[item.surfaceId]} />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* MIDDLE / CENTER SAFE-ZONE (col 2, row 1) — 100% open & pointer-events-none for the 3D Globe */}
+
+        {/* BOTTOM-MIDDLE SHELF (col 2, row 2 — occupies full middle width with equal-height cards) */}
+        {hasActiveDashboard && (bottomItems.length > 0 || scientificResult) && (
+          <div className="col-start-2 row-start-2 flex flex-col gap-2 max-h-[290px] overflow-y-auto no-scrollbar pointer-events-none">
+            {scientificResult && (
+              <div className="pointer-events-auto rounded-lg bg-card border border-teal-500/40 shadow-2xl p-3 text-foreground">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-teal-300">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      {scientificResult.kind === 'loading'
+                        ? scientificResult.label
+                        : scientificResult.kind === 'error'
+                        ? 'Scientific Tool Notice'
+                        : scientificResult.kind === 'hotspots'
+                        ? `Top Hotspots (≥ p${scientificResult.percentile}${scientificResult.threshold != null ? ` · ${scientificResult.threshold}` : ''})`
+                        : scientificResult.kind === 'profile'
+                        ? scientificResult.title
+                        : scientificResult.kind === 'zonal'
+                        ? 'Zonal Statistics & Exposure Lab'
+                        : scientificResult.kind === 'lisa'
+                        ? `Spatial Autocorrelation (Moran's I = ${scientificResult.global_morans_i})`
+                        : scientificResult.kind === 'temporal_anomaly'
+                        ? `Temporal Rate & Anomalies (${scientificResult.title})`
+                        : scientificResult.kind === 'recipe'
+                        ? scientificResult.title
+                        : `Layer Comparison & Correlation`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onClearScientificResult?.()}
+                    className="text-muted-foreground hover:text-foreground p-0.5 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {scientificResult.kind === 'loading' && (
+                  <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-400" />
+                    <span>Computing directly from raster data...</span>
+                  </div>
+                )}
+
+                {scientificResult.kind === 'error' && (
+                  <div className="text-[11px] text-amber-300">{scientificResult.message}</div>
+                )}
+
+                {scientificResult.kind === 'zonal' && (
+                  <div className="flex flex-col gap-2 text-[10px]">
+                    {scientificResult.interpretation && (
+                      <div className="rounded-md bg-teal-500/10 border border-teal-500/30 px-2.5 py-1.5 text-[10.5px] text-teal-100 leading-snug">
+                        {scientificResult.interpretation}
                       </div>
+                    )}
+                    <div className="grid grid-cols-4 gap-1.5">
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Area ({scientificResult.pct_valid}% valid)</div>
+                        <div className="font-mono font-semibold text-sky-400">
+                          {scientificResult.area_ha >= 1000 ? `${scientificResult.area_km2} km²` : `${scientificResult.area_ha} ha`}
+                        </div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Zone Mean vs Baseline</div>
+                        <div className="font-mono font-semibold text-teal-400">
+                          {scientificResult.mean ?? '—'}
+                          {scientificResult.baseline_mean != null && (
+                            <span className="text-muted-foreground font-normal"> / {scientificResult.baseline_mean}</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Anomaly (z / IQR)</div>
+                        <div className="font-mono font-semibold text-foreground">
+                          {scientificResult.z_score_vs_baseline != null
+                            ? `${scientificResult.z_score_vs_baseline >= 0 ? '+' : ''}${scientificResult.z_score_vs_baseline}σ`
+                            : scientificResult.std ?? '—'}{' '}
+                          / {scientificResult.iqr ?? '—'}
+                        </div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">p10 – p90 Range</div>
+                        <div className="font-mono font-semibold text-foreground">
+                          {scientificResult.p10 ?? scientificResult.min ?? '—'} – {scientificResult.p90 ?? scientificResult.max ?? '—'}
+                        </div>
+                      </div>
+                    </div>
+                    {scientificResult.class_breakdown && scientificResult.class_breakdown.length > 0 && (
+                      <div className="rounded-md border border-border overflow-hidden">
+                        <div className="bg-muted px-2 py-1 text-[9px] text-muted-foreground font-semibold">
+                          Class Breakdown Inside Drawn AOI
+                        </div>
+                        <div className="divide-y divide-border/60 max-h-[110px] overflow-y-auto no-scrollbar">
+                          {scientificResult.class_breakdown.map((cb) => (
+                            <div key={cb.id} className="px-2 py-1 flex items-center justify-between gap-2">
+                              <span className="truncate text-foreground/90">{cb.label}</span>
+                              <span className="font-mono text-teal-300 shrink-0">{fmtArea(cb.area_ha)} · {cb.pct}%</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {scientificResult.kind === 'diff' && (
+                  <div className="flex flex-col gap-2">
+                    {availableRasters.length >= 2 && (() => {
+                      const matchA =
+                        availableRasters.find(
+                          (r) =>
+                            r.path === scientificResult.path_a ||
+                            r.label === scientificResult.layer_a ||
+                            (scientificResult.path_a && (r.path.endsWith(scientificResult.path_a) || scientificResult.path_a.endsWith(r.path)))
+                        )?.path || scientificResult.path_a || '';
+                      const matchB =
+                        availableRasters.find(
+                          (r) =>
+                            r.path === scientificResult.path_b ||
+                            r.label === scientificResult.layer_b ||
+                            (scientificResult.path_b && (r.path.endsWith(scientificResult.path_b) || scientificResult.path_b.endsWith(r.path)))
+                        )?.path || scientificResult.path_b || '';
+                      return (
+                        <div className="flex items-center gap-1.5 text-[10px]">
+                          <select
+                            value={matchA}
+                            onChange={(e) => onAction({ name: 'compare_layers', context: { path_a: e.target.value, path_b: matchB } }, dataModel)}
+                            className="flex-1 h-6 rounded bg-muted border border-border px-1.5 text-[10px] font-mono text-foreground"
+                          >
+                            {availableRasters.map((r) => (
+                              <option key={r.path} value={r.path}>{r.label}</option>
+                            ))}
+                          </select>
+                          <span className="text-muted-foreground font-mono">→</span>
+                          <select
+                            value={matchB}
+                            onChange={(e) => onAction({ name: 'compare_layers', context: { path_a: matchA, path_b: e.target.value } }, dataModel)}
+                            className="flex-1 h-6 rounded bg-muted border border-border px-1.5 text-[10px] font-mono text-foreground"
+                          >
+                            {availableRasters.map((r) => (
+                              <option key={r.path} value={r.path}>{r.label}</option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })()}
+                    <div className="grid grid-cols-4 gap-1.5 text-[10px]">
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Mean Delta</div>
+                        <div className="font-mono font-semibold text-sky-400">
+                          {scientificResult.mean_delta >= 0 ? '+' : ''}{scientificResult.mean_delta}
+                        </div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Gain / Loss</div>
+                        <div className="font-mono font-semibold text-teal-400">
+                          +{scientificResult.gain_ha} / -{scientificResult.loss_ha} ha
+                        </div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Pearson r / R²</div>
+                        <div className="font-mono font-semibold text-amber-400">
+                          {scientificResult.pearson_r} / {scientificResult.r2}
+                        </div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Disagreement</div>
+                        <div className="font-mono font-semibold text-foreground">{scientificResult.disagreement_pct ?? '—'}%</div>
+                      </div>
+                    </div>
+                    {Array.isArray(scientificResult.transitions) && scientificResult.transitions.length > 0 ? (
                       <div className="grid grid-cols-2 gap-1.5 max-h-[115px] overflow-y-auto no-scrollbar">
                         {scientificResult.transitions.map((t, idx) => (
-                          <div key={idx} className="flex flex-col gap-0.5 px-2 py-1 rounded bg-muted/60 border border-border text-[9.5px]">
-                            <div className="flex items-center justify-between gap-1.5">
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: t.color }} />
-                                <span className="truncate text-foreground/90 font-medium" title={t.label}>{t.label}</span>
-                              </div>
-                              <span className="font-mono font-medium text-teal-300 shrink-0">
-                                {fmtArea(t.ha)} · {t.pct}%
-                              </span>
+                          <div key={idx} className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-muted/60 border border-border text-[9.5px]">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: t.color }} />
+                              <span className="truncate text-foreground/90 font-medium">{t.label}</span>
                             </div>
-                            {t.sub && (
-                              <div className="text-[8.5px] text-muted-foreground pl-4 truncate" title={t.sub}>
-                                {t.sub}
-                              </div>
-                            )}
+                            <span className="font-mono font-medium text-teal-300 shrink-0">{fmtArea(t.ha)} · {t.pct}%</span>
                           </div>
                         ))}
                       </div>
-                    </div>
-                  ) : Array.isArray(scientificResult.scatter) && scientificResult.scatter.length >= 4 && (() => {
-                    const pts = scientificResult.scatter!;
-                    const xs = pts.map((p) => p[0]);
-                    const ys = pts.map((p) => p[1]);
-                    const minX = Math.min(...xs), maxX = Math.max(...xs), spanX = maxX - minX || 1;
-                    const minY = Math.min(...ys), maxY = Math.max(...ys), spanY = maxY - minY || 1;
-                    const w = 360, h = 92;
-                    const padL = 36, padR = 10, padT = 8, padB = 20;
-                    const plotW = w - padL - padR;
-                    const plotH = h - padT - padB;
-                    const sx = (v: number) => padL + ((v - minX) / spanX) * plotW;
-                    const sy = (v: number) => padT + plotH - ((v - minY) / spanY) * plotH;
-                    const m = scientificResult.slope ?? 0;
-                    const b = scientificResult.intercept ?? 0;
-                    const labelA = (scientificResult.layer_a || 'Layer A').replace(/\.tiff?$/i, '').replace(/_/g, ' ');
-                    const labelB = (scientificResult.layer_b || 'Layer B').replace(/\.tiff?$/i, '').replace(/_/g, ' ');
-                    return (
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-center justify-between text-[9px] text-muted-foreground">
-                          <span className="font-medium text-foreground/80 truncate">
-                            {labelB} (Y) vs {labelA} (X)
-                          </span>
-                          <div className="flex items-center gap-2.5 shrink-0">
-                            <span className="inline-flex items-center gap-1">
-                              <span className="w-2 h-2 rounded-full bg-sky-400 inline-block" />
-                              Sampled pixels
-                            </span>
-                            <span className="inline-flex items-center gap-1">
-                              <span className="w-3 h-0.5 bg-amber-400 inline-block" />
-                              Trend (r={scientificResult.pearson_r})
-                            </span>
-                          </div>
-                        </div>
-                        <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[92px] rounded bg-muted/60 border border-border">
-                          {/* Subtle gridlines */}
-                          <line x1={padL} y1={padT} x2={padL} y2={padT + plotH} stroke="#475569" strokeWidth="0.7" />
-                          <line x1={padL} y1={padT + plotH} x2={padL + plotW} y2={padT + plotH} stroke="#475569" strokeWidth="0.7" />
-                          <line x1={padL} y1={padT + plotH / 2} x2={padL + plotW} y2={padT + plotH / 2} stroke="#334155" strokeWidth="0.5" strokeDasharray="3,3" />
-                          {/* Y-axis ticks */}
-                          <text x={padL - 4} y={padT + 4} textAnchor="end" fill="#94a3b8" fontSize="7.5" fontFamily="monospace">{fmtNum(maxY)}</text>
-                          <text x={padL - 4} y={padT + plotH} textAnchor="end" fill="#94a3b8" fontSize="7.5" fontFamily="monospace">{fmtNum(minY)}</text>
-                          {/* X-axis ticks */}
-                          <text x={padL} y={h - 5} textAnchor="start" fill="#94a3b8" fontSize="7.5" fontFamily="monospace">{fmtNum(minX)}</text>
-                          <text x={padL + plotW / 2} y={h - 5} textAnchor="middle" fill="#cbd5e1" fontSize="7.5">{labelA}</text>
-                          <text x={padL + plotW} y={h - 5} textAnchor="end" fill="#94a3b8" fontSize="7.5" fontFamily="monospace">{fmtNum(maxX)}</text>
-                          {/* Scatter points & OLS trend line */}
-                          {pts.map(([px, py], i) => (
-                            <circle key={i} cx={sx(px)} cy={sy(py)} r="2.2" fill="#38bdf8" opacity="0.75" />
-                          ))}
-                          <line
-                            x1={sx(minX)}
-                            y1={Math.max(padT, Math.min(padT + plotH, sy(m * minX + b)))}
-                            x2={sx(maxX)}
-                            y2={Math.max(padT, Math.min(padT + plotH, sy(m * maxX + b)))}
-                            stroke="#f59e0b"
-                            strokeWidth="1.6"
-                          />
-                        </svg>
-                      </div>
-                    );
-                  })()}
-                </div>
-              )}
+                    ) : Array.isArray(scientificResult.scatter) && scientificResult.scatter.length >= 4 && (() => {
+                      const pts = scientificResult.scatter!;
+                      const xs = pts.map((pt) => pt[0]);
+                      const minX = Math.min(...xs);
+                      const maxX = Math.max(...xs);
+                      const m = scientificResult.slope ?? 0;
+                      const b = scientificResult.intercept ?? 0;
+                      return (
+                        <EChartBox
+                          height={135}
+                          option={{
+                            xAxis: { type: 'value', scale: true, axisLabel: { fontSize: 9 }, splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } } },
+                            yAxis: { type: 'value', scale: true, axisLabel: { fontSize: 9 }, splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } } },
+                            series: [
+                              { name: 'Pixels', type: 'scatter', symbolSize: 4, itemStyle: { color: 'rgba(56,189,248,0.75)' }, data: pts },
+                              { name: 'OLS', type: 'line', showSymbol: false, lineStyle: { color: '#f59e0b', width: 2 }, data: [[minX, m * minX + b], [maxX, m * maxX + b]] },
+                            ],
+                          }}
+                        />
+                      );
+                    })()}
+                  </div>
+                )}
 
-              {scientificResult.kind === 'lisa' && (
-                <div className="flex flex-col gap-1.5">
-                  <div className="grid grid-cols-4 gap-1.5 text-[10px]">
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">High-High</div>
-                      <div className="font-mono font-semibold text-rose-400">{scientificResult.hh_pct}%</div>
-                    </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Low-Low</div>
-                      <div className="font-mono font-semibold text-sky-400">{scientificResult.ll_pct}%</div>
-                    </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Outliers (HL/LH)</div>
-                      <div className="font-mono font-semibold text-amber-400">
-                        {(scientificResult.hl_pct + scientificResult.lh_pct).toFixed(1)}%
+                {scientificResult.kind === 'lisa' && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="grid grid-cols-4 gap-1.5 text-[10px]">
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">High-High</div>
+                        <div className="font-mono font-semibold text-rose-400">{scientificResult.hh_pct}%</div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Low-Low</div>
+                        <div className="font-mono font-semibold text-sky-400">{scientificResult.ll_pct}%</div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Outliers (HL/LH)</div>
+                        <div className="font-mono font-semibold text-amber-400">{(scientificResult.hl_pct + scientificResult.lh_pct).toFixed(1)}%</div>
+                      </div>
+                      <div className="rounded-md bg-muted border border-border px-2 py-1">
+                        <div className="text-muted-foreground text-[9px]">Not Sig.</div>
+                        <div className="font-mono font-semibold text-muted-foreground">{scientificResult.ns_pct}%</div>
                       </div>
                     </div>
-                    <div className="rounded-md bg-muted border border-border px-2 py-1">
-                      <div className="text-muted-foreground text-[9px]">Not Sig. (p&gt;{scientificResult.alpha})</div>
-                      <div className="font-mono font-semibold text-muted-foreground">{scientificResult.ns_pct}%</div>
+                    {scientificResult.clusters.length > 0 && (
+                      <div className="grid grid-cols-2 gap-1.5 max-h-[96px] overflow-y-auto no-scrollbar">
+                        {scientificResult.clusters.map((it) => (
+                          <button
+                            key={it.id}
+                            type="button"
+                            onMouseEnter={() => onAction({ name: 'hover_feature', context: it }, dataModel)}
+                            onMouseLeave={() => onAction({ name: 'hover_feature_clear' }, dataModel)}
+                            onClick={() => onAction({ name: 'focus_feature', context: it }, dataModel)}
+                            className="flex items-center justify-between gap-2 rounded-md bg-muted border border-border px-2 py-1 text-left text-[10px] hover:border-amber-400/60 cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1 min-w-0">
+                              <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: it.color }} />
+                              <span className="truncate">{it.label}</span>
+                            </span>
+                            <span className="font-mono text-teal-300 shrink-0">{it.value} {it.unit}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {scientificResult.kind === 'recipe' && (
+                  <RecipePanel
+                    r={scientificResult}
+                    onRun={(nextExpr) =>
+                      onAction(
+                        {
+                          name: 'run_analysis',
+                          context: {
+                            title: scientificResult.title,
+                            layers: Object.entries(scientificResult.layers || {}).map(([a, f]) => `${a}=${f}`).join(';'),
+                            expr: nextExpr,
+                            group_by: scientificResult.group_by || '',
+                            unit: scientificResult.unit || '',
+                          },
+                        },
+                        dataModel
+                      )
+                    }
+                  />
+                )}
+
+                {scientificResult.kind === 'temporal_anomaly' && (
+                  <div className="flex flex-col gap-1.5 text-[10px]">
+                    <div className="flex items-center justify-between font-mono text-muted-foreground">
+                      <span>Mean: <strong className="text-foreground">{scientificResult.mean} {scientificResult.unit}</strong> (±{scientificResult.std})</span>
+                      <span className="text-sky-300">Rate: {scientificResult.rate_per_year >= 0 ? '+' : ''}{scientificResult.rate_per_year} {scientificResult.unit}/yr</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5 max-h-[96px] overflow-y-auto no-scrollbar">
+                      {scientificResult.rows.map((r) => (
+                        <div
+                          key={r.date}
+                          className={`rounded-md border px-2 py-1 font-mono ${
+                            r.is_anomaly ? 'bg-amber-500/15 border-amber-400/50 text-amber-200' : 'bg-muted border-border text-foreground'
+                          }`}
+                        >
+                          <div className="text-[9px] text-muted-foreground">{r.date}</div>
+                          <div className="font-semibold">{r.value} {scientificResult.unit}</div>
+                          <div className="text-[9px]">z = {r.z_score >= 0 ? '+' : ''}{r.z_score}{r.is_anomaly ? ' ⚠' : ''}</div>
+                        </div>
+                      ))}
                     </div>
                   </div>
-                  {scientificResult.clusters.length > 0 && (
-                    <div className="grid grid-cols-2 gap-1.5 max-h-[96px] overflow-y-auto no-scrollbar">
-                      {scientificResult.clusters.map((it) => (
+                )}
+
+                {scientificResult.kind === 'hotspots' && (
+                  <div className="grid grid-cols-2 gap-1.5 max-h-[120px] overflow-y-auto no-scrollbar">
+                    {scientificResult.items.length === 0 ? (
+                      <div className="text-[10.5px] text-muted-foreground col-span-2">No connected extreme clusters found.</div>
+                    ) : (
+                      scientificResult.items.map((it) => (
                         <button
                           key={it.id}
                           type="button"
-                          onMouseEnter={() =>
-                            onAction(
-                              { name: 'hover_feature', context: { lat: it.lat, lon: it.lon, bbox: it.bbox, label: it.label, value: it.value, unit: it.unit } },
-                              dataModel
-                            )
-                          }
+                          onMouseEnter={() => onAction({ name: 'hover_feature', context: it }, dataModel)}
                           onMouseLeave={() => onAction({ name: 'hover_feature_clear' }, dataModel)}
-                          onClick={() =>
-                            onAction(
-                              { name: 'focus_feature', context: { lat: it.lat, lon: it.lon, bbox: it.bbox, label: it.label, value: it.value, unit: it.unit } },
-                              dataModel
-                            )
-                          }
-                          className="flex items-center justify-between gap-2 rounded-md bg-muted border border-border px-2 py-1 text-left text-[10px] hover:border-amber-400/60 cursor-pointer"
+                          onClick={() => onAction({ name: 'focus_feature', context: it }, dataModel)}
+                          className="flex items-center justify-between gap-2 rounded-md bg-muted border border-border px-2 py-1 text-left text-[10px] hover:border-sky-400/50 cursor-pointer"
                         >
                           <span className="flex items-center gap-1 min-w-0">
-                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: it.color }} />
+                            <Crosshair className="w-3 h-3 text-sky-400 shrink-0" />
                             <span className="truncate">{it.label}</span>
                           </span>
                           <span className="font-mono text-teal-300 shrink-0">{it.value} {it.unit}</span>
                         </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {scientificResult.kind === 'recipe' && (
-                <RecipePanel
-                  r={scientificResult}
-                  onRun={(nextExpr) =>
-                    onAction(
-                      {
-                        name: 'run_analysis',
-                        context: {
-                          title: scientificResult.title,
-                          layers: Object.entries(scientificResult.layers || {})
-                            .map(([a, f]) => `${a}=${f}`)
-                            .join(';'),
-                          expr: nextExpr,
-                          group_by: scientificResult.group_by || '',
-                          unit: scientificResult.unit || '',
-                        },
-                      },
-                      dataModel
-                    )
-                  }
-                />
-              )}
-
-              {scientificResult.kind === 'temporal_anomaly' && (
-                <div className="flex flex-col gap-1.5 text-[10px]">
-                  <div className="flex items-center justify-between font-mono text-muted-foreground">
-                    <span>Mean: <strong className="text-foreground">{scientificResult.mean} {scientificResult.unit}</strong> (±{scientificResult.std})</span>
-                    <span className="text-sky-300">Rate: {scientificResult.rate_per_year >= 0 ? '+' : ''}{scientificResult.rate_per_year} {scientificResult.unit}/yr</span>
+                      ))
+                    )}
                   </div>
-                  <div className="grid grid-cols-3 gap-1.5 max-h-[96px] overflow-y-auto no-scrollbar">
-                    {scientificResult.rows.map((r) => (
-                      <div
-                        key={r.date}
-                        className={`rounded-md border px-2 py-1 font-mono ${
-                          r.is_anomaly ? 'bg-amber-500/15 border-amber-400/50 text-amber-200' : 'bg-muted border-border text-foreground'
-                        }`}
-                      >
-                        <div className="text-[9px] text-muted-foreground">{r.date}</div>
-                        <div className="font-semibold">{r.value} {scientificResult.unit}</div>
-                        <div className="text-[9px]">z = {r.z_score >= 0 ? '+' : ''}{r.z_score}{r.is_anomaly ? ' ⚠' : ''}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+                )}
 
-              {scientificResult.kind === 'hotspots' && (
-                <div className="grid grid-cols-2 gap-1.5 max-h-[120px] overflow-y-auto no-scrollbar">
-                  {scientificResult.items.length === 0 ? (
-                    <div className="text-[10.5px] text-muted-foreground col-span-2">No connected extreme clusters found.</div>
-                  ) : (
-                    scientificResult.items.map((it) => (
-                      <button
-                        key={it.id}
-                        type="button"
-                        onMouseEnter={() =>
-                          onAction(
-                            {
-                              name: 'hover_feature',
-                              context: { lat: it.lat, lon: it.lon, bbox: it.bbox, label: it.label, value: it.value, unit: it.unit },
-                            },
-                            dataModel
-                          )
-                        }
-                        onMouseLeave={() => onAction({ name: 'hover_feature_clear' }, dataModel)}
-                        onClick={() =>
-                          onAction(
-                            {
-                              name: 'focus_feature',
-                              context: { lat: it.lat, lon: it.lon, bbox: it.bbox, label: it.label, value: it.value, unit: it.unit },
-                            },
-                            dataModel
-                          )
-                        }
-                        className="flex items-center justify-between gap-2 rounded-md bg-muted border border-border px-2 py-1 text-left text-[10px] hover:border-sky-400/50 cursor-pointer"
-                      >
-                        <span className="flex items-center gap-1 min-w-0">
-                          <Crosshair className="w-3 h-3 text-sky-400 shrink-0" />
-                          <span className="truncate">{it.label}</span>
-                        </span>
-                        <span className="font-mono text-teal-300 shrink-0">{it.value} {it.unit}</span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              )}
-
-              {scientificResult.kind === 'profile' && scientificResult.values.length >= 2 && (() => {
-                const vals = scientificResult.values;
-                const w = 360;
-                const h = 52;
-                const minV = Math.min(...vals);
-                const maxV = Math.max(...vals);
-                const span = maxV - minV || 1;
-                const d = vals
-                  .map((v, i) => {
-                    const x = 4 + (i / (vals.length - 1)) * (w - 8);
-                    const y = h - 4 - ((v - minV) / span) * (h - 8);
-                    return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
-                  })
-                  .join(' ');
-                return (
+                {scientificResult.kind === 'profile' && scientificResult.values.length >= 2 && (
                   <div className="flex flex-col gap-1.5">
-                    <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[52px]">
-                      <path d={d} fill="none" stroke="#2dd4bf" strokeWidth="1.8" />
-                    </svg>
+                    <EChartBox
+                      height={120}
+                      option={{
+                        xAxis: { type: 'category', data: scientificResult.labels, axisLabel: { fontSize: 9 } },
+                        yAxis: { type: 'value', scale: true, name: scientificResult.unit, nameTextStyle: { fontSize: 9 }, axisLabel: { fontSize: 9 }, splitLine: { lineStyle: { color: 'rgba(148,163,184,0.12)' } } },
+                        series: [
+                          {
+                            type: 'line',
+                            smooth: 0.2,
+                            showSymbol: false,
+                            lineStyle: { color: '#2dd4bf', width: 2 },
+                            areaStyle: { color: 'rgba(45,212,191,0.18)' },
+                            data: scientificResult.values,
+                          },
+                        ],
+                      }}
+                    />
                     <div className="flex justify-between text-[10px] font-mono text-muted-foreground">
                       <span>Min: {scientificResult.min} {scientificResult.unit}</span>
                       <span>Mean: {scientificResult.mean} {scientificResult.unit}</span>
@@ -1335,26 +1350,61 @@ export const A2UIBentoHost: React.FC<A2UIBentoHostProps> = ({
                       <span className="text-sky-300">Δ: {scientificResult.delta >= 0 ? '+' : ''}{scientificResult.delta} {scientificResult.unit}</span>
                     </div>
                   </div>
-                );
-              })()}
-            </div>
-          )}
-          {!scientificResult && bottomSurface && (
-            <div className="[&_.grid]:items-stretch [&_.bg-card]:h-full [&_.bg-card]:max-h-[220px] [&_.bg-card]:overflow-y-auto [&_button]:py-1 [&_button]:text-[10.5px]">
-              <A2uiSurface key={`bottom_${surfaceVersion}`} surface={bottomSurface} />
-            </div>
-          )}
-        </div>
-      )}
+                )}
+              </div>
+            )}
 
-      {/* 3. RIGHT SEMANTIC ZONE (Analysis Overlays + `globe_right`: legends, controls, metadata) */}
-      <div className="fixed top-[58px] right-4 bottom-3 w-[clamp(276px,21vw,332px)] z-20 pointer-events-none flex flex-col gap-2 overflow-y-auto no-scrollbar pb-1">
-        {rightTopContent}
-        {hasActiveDashboard && rightSurface && (
-          <div className="shrink-0">
-            <A2uiSurface key={`right_${surfaceVersion}`} surface={rightSurface} />
+            {!scientificResult && bottomItems.length > 0 && (
+              <div
+                className="grid gap-2 items-stretch w-full"
+                style={{
+                  gridTemplateColumns: bottomGridTemplate,
+                }}
+              >
+                {bottomItems.map((item) => {
+                  const styleCls = getWidgetStyleClass(item);
+                  return (
+                    <div
+                      key={item.surfaceId}
+                      className={`${styleCls} min-w-0 min-h-[205px] max-h-[268px] flex flex-col [&>*]:flex-1 [&>*]:flex [&>*]:flex-col [&_.bg-card]:overflow-y-auto [&_.bg-card]:no-scrollbar`}
+                    >
+                      <A2uiSurface surface={surfaces[item.surfaceId]} />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
+
+        {/* RIGHT COLUMN (col 3, full height below top-right toolbar — occupies all remaining vertical space) */}
+        <div className="col-start-3 row-start-1 row-span-2 pt-10 flex flex-col gap-2 overflow-y-auto no-scrollbar min-h-0 h-full pointer-events-none">
+          {rightTopContent}
+          {hasActiveDashboard &&
+            rightItems.map((item, idx) => {
+              const isHero = item.priority === 'hero' || item.size === 'hero';
+              const shouldGrow =
+                isHero ||
+                item.hasChart ||
+                item.role === 'legend' ||
+                (!rightHasExpandable && idx === rightItems.length - 1);
+              const styleCls = getWidgetStyleClass(item);
+              return (
+                <div
+                  key={item.surfaceId}
+                  className={`${styleCls} ${
+                    isHero
+                      ? 'flex-[2] min-h-[195px] flex flex-col [&>*]:flex-1 [&>*]:flex [&>*]:flex-col'
+                      : shouldGrow
+                      ? 'flex-1 min-h-[150px] flex flex-col [&>*]:flex-1 [&>*]:flex [&>*]:flex-col'
+                      : 'shrink-0'
+                  }`}
+                >
+                  <A2uiSurface surface={surfaces[item.surfaceId]} />
+                </div>
+              );
+            })}
+        </div>
       </div>
     </GeoHudContext.Provider>
   );

@@ -67,10 +67,14 @@ Use these exact positional signatures to instantiate components. Do not output p
   - tone: Must be one of: 'sky', 'teal', 'amber', 'rose', 'neutral', 'default'
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • BarList(dataPath? (static), items? (static), interactiveAction? (static), searchable? (static), maxVisible? (static), weight? (static))
-  - Description: Generic horizontal bar list for class shares, surface transitions, or vector counts. Bind to a verified data model array via dataPath (e.g. '/classes', '/vectors', '/transitions') OR pass inline items=[{id, label, value, unit, color}]. When interactiveAction is 'toggle_class' or 'toggle_vector', each row renders a live toggle checkbox bound to the 3D Globe.
-  - dataPath: JSON pointer into the surface data model, e.g. '/classes', '/vectors', '/transitions'.
+  - Description: Interactive horizontal bar list for class shares, transitions, rankings, or vector toggles. Bind via dataPath (e.g. '/classes', '/vectors', '/datasets/<name>').
+  - dataPath: JSON pointer into the surface data model, e.g. '/classes', '/vectors', '/datasets/<name>'.
   - items: Optional inline array of {id, label, value, unit?, color?, group?} objects.
-  - interactiveAction: Action dispatched when a row is toggled: 'toggle_class' | 'toggle_vector' | 'none' Must be one of: 'none', 'toggle_class', 'toggle_vector'
+  - interactiveAction: Must be one of: 'none', 'toggle_class', 'toggle_vector', 'focus_feature'
+  - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
+• BoxPlotChart(title?, dataPath? (static), unit?, height? (static), weight? (static))
+  - Description: Interactive ECharts 5-number boxplot comparing distributions across raster bands or classes. Bind via dataPath='/datasets/band_boxplot'.
+  - dataPath: JSON pointer to {categories, boxes, means, unit}.
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Button(child (component ID), variant? (static), action (static), weight? (static), checks? (static))
   - child: The ID of the child component. Use a 'Text' component for a labeled button. Only use an 'Icon' if the requirements explicitly ask for an icon-only button.
@@ -105,15 +109,18 @@ Use these exact positional signatures to instantiate components. Do not output p
   - justify: Defines the arrangement of children along the main axis (vertically). Use 'spaceBetween' to push items to the edges (e.g. header at top, footer at bottom), or 'start'/'end'/'center' to pack them together. Must be one of: 'center', 'end', 'spaceAround', 'spaceBetween', 'spaceEvenly', 'start', 'stretch'
   - align: Defines the alignment of children along the cross axis (horizontally). This is similar to the CSS 'align-items' property. Must be one of: 'start', 'center', 'end', 'stretch'
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
+• DistributionChart(title?, dataPath? (static), unit?, showKde? (static), showPercentiles? (static), height? (static), weight? (static))
+  - Description: Interactive ECharts scientific distribution visualization: adaptive-bin histogram with optional Gaussian KDE density curve, mean/median/percentile markers, and live mask dimming. Bind via dataPath='/distribution'.
+  - dataPath: JSON pointer to distribution dataset {bins, kde, summary, unit}.
+  - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Divider(axis? (static), weight? (static))
   - axis: The orientation of the divider. Must be one of: 'vertical', 'horizontal'
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Grid(columns? (static), children, weight? (static))
-  - Description: Compact responsive multi-column grid container (2 or 3 columns).
+  - Description: Compact responsive multi-column grid container (1 to 4 columns).
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Histogram(dataPath? (static), unit?, weight? (static))
-  - Description: Generic numeric value distribution bar chart that dims bins outside active mask thresholds. Bind via dataPath='/histogram'.
-  - dataPath: JSON pointer to bins array [{label, min, max, pct}] in the data model.
+  - Description: ECharts numeric value distribution bar chart that dims bins outside active mask thresholds. Bind via dataPath='/histogram' or '/distribution'.
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Icon(name, weight? (static))
   - name: The name of the icon to display. Must be one of: 'accountCircle', 'add', 'arrowBack', 'arrowForward', 'attachFile', 'calendarToday', 'call', 'camera', 'check', 'close', 'delete', 'download', 'edit', 'event', 'error', 'fastForward', 'favorite', 'favoriteOff', 'folder', 'help', 'home', 'info', 'locationOn', 'lock', 'lockOpen', 'mail', 'menu', 'moreVert', 'moreHoriz', 'notificationsOff', 'notifications', 'pause', 'payment', 'person', 'phone', 'photo', 'play', 'print', 'refresh', 'rewind', 'search', 'send', 'settings', 'share', 'shoppingCart', 'skipNext', 'skipPrevious', 'star', 'starHalf', 'starOff', 'stop', 'upload', 'visibility', 'visibilityOff', 'volumeDown', 'volumeMute', 'volumeOff', 'volumeUp', 'warning'
@@ -130,15 +137,26 @@ Use these exact positional signatures to instantiate components. Do not output p
   - align: Defines the alignment of children along the cross axis. Must be one of: 'start', 'center', 'end', 'stretch'
   - listStyle: The style of the list (ordered, unordered, or none). Must be one of: 'ordered', 'unordered', 'none'
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
+• MatrixChart(title?, dataPath? (static), unit?, height? (static), weight? (static))
+  - Description: Interactive ECharts 2D heatmap for land-cover transition matrices or classification confusion matrices. Bind via dataPath='/datasets/matrix_<name>'.
+  - dataPath: JSON pointer to {row_labels, col_labels, cells, unit, max_val}.
+  - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Metric(label, value, sub?, tone? (static), weight? (static))
   - Description: Compact single KPI tile with label, monospace value, and optional subtitle.
   - tone: Must be one of: 'sky', 'teal', 'amber', 'rose', 'neutral', 'default'
+  - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
+• ProfileChart(title?, dataPath? (static), unit?, height? (static), weight? (static))
+  - Description: Interactive ECharts spatial cross-section / elevation transect chart.
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Row(children, justify? (static), align? (static), weight? (static))
   - Description: A layout component that arranges its children horizontally. To create a grid layout, nest Columns within this Row.
   - children: Defines the children. Use an array of strings for a fixed set of children, or a template object to generate children from a data list. Children cannot be defined inline, they must be referred to by ID.
   - justify: Defines the arrangement of children along the main axis (horizontally). Use 'spaceBetween' to push items to the edges, or 'start'/'end'/'center' to pack them together. Must be one of: 'center', 'end', 'spaceAround', 'spaceBetween', 'spaceEvenly', 'start', 'stretch'
   - align: Defines the alignment of children along the cross axis (vertically). This is similar to the CSS 'align-items' property, but uses camelCase values (e.g., 'start'). Must be one of: 'start', 'center', 'end', 'stretch'
+  - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
+• ScatterChart(title?, dataPath? (static), height? (static), weight? (static))
+  - Description: Interactive ECharts bivariate scatter plot with OLS linear regression line and Pearson r / R² readout. Bind via dataPath='/datasets/bivariate_scatter'.
+  - dataPath: JSON pointer to {points, x_label, y_label, pearson_r, r2, slope, intercept}.
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Slider(label?, min? (static), max (static), value, weight? (static), checks? (static))
   - label: The label for the slider.
@@ -147,10 +165,12 @@ Use these exact positional signatures to instantiate components. Do not output p
   - value: The current value of the slider.
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • SparkChart(title?, dataPath? (static), values? (static), labels? (static), unit?, bindTimeline? (static), weight? (static))
-  - Description: Generic compact SVG area/line chart for time-series trends, elevation profiles, or spectral curves. Bind via dataPath (e.g. '/timeline') or pass inline values/labels. Set bindTimeline=true to sync playhead with the active timeline frame.
-  - dataPath: JSON pointer to {values: number[], labels: string[], unit?: string} in the data model (e.g. '/timeline').
-  - values: Optional inline numeric series.
-  - labels: Optional inline x-axis labels.
+  - Description: Compact ECharts time-series area/line chart (alias for compact TimeSeriesChart). Bind via dataPath (e.g. '/timeline' or '/datasets/<name>').
+  - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
+• StatStrip(dataPath? (static), unit?, items? (static), weight? (static))
+  - Description: Dense horizontal statistical readout strip (e.g. Mean, Median, Std, IQR, p5–p95) that replaces bulky KPI card grids. Bind via dataPath='/distribution/summary' or pass inline items.
+  - dataPath: JSON pointer to a summary stats object (e.g. '/distribution/summary').
+  - items: Optional inline array of {label, value, tone?} objects.
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 • Tabs(tabs (static), weight? (static))
   - tabs: An array of objects, where each object defines a tab with a title and a child component.
@@ -167,6 +187,10 @@ Use these exact positional signatures to instantiate components. Do not output p
   - value: The value of the text field.
   - variant: The type of input field to display. Must be one of: 'longText', 'number', 'shortText', 'obscured'
   - validationRegexp: A regular expression used for client-side validation of the input.
+  - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
+• TimeSeriesChart(title?, dataPath? (static), values? (static), labels? (static), unit?, bindTimeline? (static), showTrend? (static), height? (static), weight? (static))
+  - Description: Interactive ECharts temporal trajectory chart with axes, hover tooltips, optional linear trend, and timeline playhead sync. Bind via dataPath='/timeline' or '/datasets/<name>'.
+  - dataPath: JSON pointer to {values: number[], labels: string[], unit?: string}.
   - weight: The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column.
 
 ## Positional Function Signatures
@@ -242,25 +266,17 @@ Examples:
 • required(value)
   - Description: Checks that the value is not null, undefined, or empty.
   - value: The value to check.
-## GeoLLM 3-Zone Perimeter Bento Grid Contract
+## GeoLLM Dynamic Spatial Composition Contract
 
-You design interactive scientific HUDs around an unobstructed center 3D Globe using **3 A2UI surfaces**:
-- `globe_left` — Left vertical column (320px wide)
-- `globe_bottom` — Lower-middle horizontal shelf (wide; use `Grid(columns=2, [...])` for 2 side-by-side cards!)
-- `globe_right` — Right column below `Analysis Overlays` (310px wide)
+You design scientific geospatial workstations framing a prominent, unobstructed central 3D Globe.
+**Do NOT assume 3 fixed columns.** Place widgets dynamically around the globe using `<a2ui>` attributes:
+- `role`: `metrics` | `distribution` | `analysis` | `matrix` | `scatter` | `temporal` | `comparison` | `legend` | `controls` | `findings` | `metadata`
+- `placement`: `top` | `bottom` | `left` | `right` | `top-left` | `top-right` | `bottom-left` | `bottom-right` | `auto`
+- `priority`: `hero` (larger visual real estate) | `standard` | `compact`
+- `size`: `compact` | `standard` | `wide`
 
-### Strict Design Rules
-1. **No fixed widget count:** Create as many cards as the real data and screen space justify (typically 3–7 cards total distributed evenly across `globe_left`, `globe_bottom`, and `globe_right`).
-2. **Never leave `globe_bottom` empty** when `globe_left` or `globe_right` has 2+ cards — move wide analytical, comparison, infrastructure, or Explainable AI cards into `globe_bottom` so all 3 zones balance cleanly without overflowing.
-3. **Time-Series Rule:** ONLY compose a Time-Series player (`SparkChart(bindTimeline=true)` + `Slider` + Play/Pause `Button` + speed `ChoicePicker`) when `timeline_requested` is `true` (explicitly asked by the user). Otherwise, use `globe_bottom` for analytical/domain widgets.
-4. **Zero Duplication:** Never repeat the same metric or class list in two widgets. Combine class percentages + interactive map toggles inside a single `BarList(interactiveAction="toggle_class")`.
-5. **Real Scientific Actions:** Bind interactive controls to GeoLLM's real globe actions:
-   - `Event("set_cmap", {"cmap": ...})` (palettes: `viridis`, `plasma`, `terrain`, `Greens`, `Blues`, `inferno`, `Spectral`, `grayscale`)
-   - `Event("set_mask_below", {"value": ...})`, `Event("set_mask_above", {"value": ...})`, `Event("reset_filters")`
-   - `Event("set_stretch_min", {"value": ...})`, `Event("set_stretch_max", {"value": ...})`
-   - `Event("set_band", {"band": ...})`
-   - `Event("toggle_explain")` (click-to-explain pixel probe), `Event("toggle_nodata")` (highlight gaps)
-   - `Event("isolate_changes")` (hide unchanged transition classes)
-   - `Event("timeline_toggle_play")`, `Event("timeline_seek", {"index": ...})`, `Event("timeline_speed", {"ms": ...})`
-   - `Event("ask_ai", {"prompt": "..."})`
-6. **Output Format:** Wrap each surface in `<a2ui surface="globe_left">...</a2ui>`, `<a2ui surface="globe_bottom">...</a2ui>`, and `<a2ui surface="globe_right">...</a2ui>`. Every block MUST define `root = ...`.
+### Scientific Design Rules
+1. **Prefer Data-Driven Charts over KPI/Text Walls:** Use `DistributionChart` (histogram + KDE + quantiles), `TimeSeriesChart`, `MatrixChart` (2D transition/confusion heatmap), `ScatterChart` (correlation + OLS), `BoxPlotChart`, and `StatStrip` bound to real `dataPath` pointers.
+2. **Never Fabricate Measurements:** Every chart and stat must bind to verified `/distribution`, `/classes`, `/histogram`, `/timeline`, `/vectors`, or `/datasets/<name>` data.
+3. **Zero Redundancy:** Never duplicate the same dataset or metric in two widgets.
+4. **Output Format:** Wrap each widget in `<a2ui role="..." placement="..." priority="..." size="...">root = Card(Column([...]))</a2ui>`.

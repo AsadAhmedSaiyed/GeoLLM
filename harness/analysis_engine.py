@@ -58,28 +58,133 @@ class AnalysisError(ValueError):
 
 
 def parse_layers(spec: Any) -> Dict[str, str]:
-    """Parse 'alias=file.tif;alias2=file2.tif', JSON string, or dict into {alias: basename}."""
+    """
+    Parse 'alias=file.tif;alias2=file2.tif', bare 'file.tif;file2.tif', JSON string,
+    or dict into {alias: basename}. Automatically assigns clean stem aliases when
+    the LLM omits 'alias='.
+    """
+    def _clean_alias(raw_name: str) -> str:
+        stem = re.sub(r"[^A-Za-z0-9_]", "_", Path(str(raw_name)).stem)
+        if not stem:
+            stem = "layer"
+        if stem[0].isdigit():
+            stem = f"f_{stem}"
+        return stem
+
     if isinstance(spec, dict):
-        return {str(k).strip(): Path(str(v)).name for k, v in spec.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k).strip()) and v}
+        return {
+            str(k).strip(): Path(str(v)).name
+            for k, v in spec.items()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k).strip()) and v
+        }
     if not spec:
         return {}
     s = str(spec).strip()
     if s.startswith("{") and s.endswith("}"):
         try:
-            parsed = json.loads(s)
+            import json as _json
+            parsed = _json.loads(s)
             if isinstance(parsed, dict):
-                return {str(k).strip(): Path(str(v)).name for k, v in parsed.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k).strip()) and v}
+                return {
+                    str(k).strip(): Path(str(v)).name
+                    for k, v in parsed.items()
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k).strip()) and v
+                }
         except Exception:
             pass
     out: Dict[str, str] = {}
-    for part in re.split(r"[;\n&]", s):
-        if "=" not in part:
+    for part in re.split(r"[;\n&,]", s):
+        part = part.strip()
+        if not part:
             continue
-        alias, fname = part.split("=", 1)
-        alias, fname = alias.strip(), fname.strip()
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias) and fname:
-            out[alias] = Path(fname).name
+        if "=" in part:
+            alias, fname = part.split("=", 1)
+            alias, fname = alias.strip(), fname.strip()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias) and fname:
+                out[alias] = Path(fname).name
+        elif re.search(r"\.tiff?$", part, re.I):
+            fname = Path(part).name
+            alias = _clean_alias(fname)
+            out[alias] = fname
     return out
+
+
+def normalize_expression(expr: str) -> str:
+    """
+    Auto-normalize common LLM expression quirks into valid Python AST:
+    - Strip `.tif` / `.tiff` extensions on identifiers (e.g. `spectral_features.tif[0]` -> `spectral_features[1]`)
+    - Convert JS `&&` / `||` -> `and` / `or`
+    - Convert 0-based `[0]` subscript on band indexing to 1-based `[1]`
+    """
+    s = (expr or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\.tiff?\b", r"\1", s, flags=re.I)
+    s = s.replace("&&", " and ").replace("||", " or ")
+    s = re.sub(r"\[0\]", "[1]", s)
+    return s.strip()
+
+
+def validate_recipe(
+    outputs_dir: Path,
+    layers_spec: Any,
+    expr: str = "",
+    group_by: str = "",
+) -> Tuple[bool, str, Dict[str, str], str]:
+    """
+    Validate an LLM-authored analysis recipe BEFORE sending it to the frontend.
+    Returns `(ok, error_msg, parsed_layers, normalized_expr)`.
+    """
+    parsed = parse_layers(layers_spec)
+    norm_expr = normalize_expression(expr)
+    if len(norm_expr) > MAX_EXPR_LEN:
+        return False, "Expression exceeds max length.", parsed, norm_expr
+
+    group_file = (group_by or "").strip()
+    if "=" in group_file:
+        group_file = group_file.split("=", 1)[1].strip()
+    if group_file in parsed:
+        group_file = parsed[group_file]
+    group_file = Path(group_file).name if group_file else ""
+
+    if not parsed and not group_file:
+        return False, "No valid raster layers provided.", parsed, norm_expr
+
+    for alias, fname in parsed.items():
+        if not (outputs_dir / fname).is_file():
+            return False, f"Layer file '{fname}' not found in outputs.", parsed, norm_expr
+    if group_file and not (outputs_dir / group_file).is_file():
+        return False, f"group_by file '{group_file}' not found in outputs.", parsed, norm_expr
+
+    if norm_expr:
+        try:
+            tree = ast.parse(norm_expr, mode="eval")
+        except SyntaxError as e:
+            return False, f"Expression syntax error: {e.msg}", parsed, norm_expr
+
+        # Check AST nodes against allowed constructs
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if not isinstance(node.func, ast.Name) or node.func.id not in _FUNCS or node.keywords:
+                    fn = getattr(node.func, "id", "unknown")
+                    return False, f"Function '{fn}' is not allowed.", parsed, norm_expr
+            elif isinstance(node, ast.IfExp):
+                return False, "Ternary if/else is not allowed; use where(cond, a, b).", parsed, norm_expr
+
+        stem_aliases = set(parsed.keys())
+        for fname in parsed.values():
+            st = re.sub(r"[^A-Za-z0-9_]", "_", Path(fname).stem)
+            if st and st[0].isdigit():
+                st = f"f_{st}"
+            if st:
+                stem_aliases.add(st)
+
+        used = _collect_names(tree)
+        for name in used:
+            if name not in stem_aliases:
+                return False, f"Unknown field '{name}'. Available: {', '.join(sorted(stem_aliases))}", parsed, norm_expr
+
+    return True, "", parsed, norm_expr
 
 
 def _collect_names(tree: ast.AST) -> List[str]:
@@ -303,7 +408,7 @@ def run_analysis(
     import rasterio
     from rasterio.warp import Resampling, reproject
 
-    expr = (expr or "").strip()
+    expr = normalize_expression(expr or "")
     if len(expr) > MAX_EXPR_LEN:
         raise AnalysisError("Expression is too long.")
     group_file = (group_by or "").strip()

@@ -171,19 +171,6 @@
   font-weight: 600;
 }
 
-/* Globe HUD OpenUI cards: blend seamlessly into solid bg-card panels */
-.hud-openui-content .openui-host > div,
-.hud-openui-content [class*="openui-card"],
-.hud-openui-content [data-openui-card] {
-  background: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-  padding: 0 !important;
-}
-.hud-openui-content {
-  color: var(--foreground);
-}
-
 /* Scrollable HUD containers without visible scrollbars */
 .no-scrollbar {
   scrollbar-width: none;

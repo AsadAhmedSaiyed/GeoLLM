@@ -294,7 +294,14 @@ def test_unseen_domain_and_deterministic_fallback_zero_hardcoding(tmp_path: Path
 
     comps = _collect_all_components(hud)
     comp_types = {c["component"] for c in comps}
-    assert {"Card", "Metric", "Histogram", "BarList", "Callout", "ChoicePicker", "Slider", "Button"}.issubset(comp_types)
+    assert {"Card", "Metric", "DistributionChart", "StatStrip", "ScatterChart", "BarList", "Callout", "ChoicePicker", "Slider", "Button"}.issubset(comp_types)
+    assert len(hud["layout_plan"]) >= 6
+    assert all(item["placement"] in ("left", "right", "bottom") for item in hud["layout_plan"])
+    assert any(item["placement"] == "left" for item in hud["layout_plan"])
+    assert any(item["placement"] == "bottom" for item in hud["layout_plan"])
+    assert any(item["placement"] == "right" for item in hud["layout_plan"])
+    assert hud["data_model"]["distribution"] is not None
+    assert len(hud["data_model"]["distribution"]["kde"]["x"]) > 10
     # Must NOT contain generic placeholder text or unwanted timeline player
     serialized = json.dumps(comps)
     assert "Grid CRS EPSG:4326 at" not in serialized

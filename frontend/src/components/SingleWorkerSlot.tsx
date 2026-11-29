@@ -71,6 +71,7 @@ export interface SingleWorkerSlotProps {
   onPreviewFile?: (artifact: string | ArtifactItem) => void;
   onSwitchToGlobe?: (artifact?: string | ArtifactItem) => void;
   onSeeOutputs?: () => void;
+  onOpenDashboard?: (filePath?: string) => void;
   onAnimateOnGlobe?: () => void;
   onOpenTerrain3D?: (info: {
     taskId: string;
@@ -108,6 +109,7 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
   onPreviewFile: _onPreviewFile,
   onSwitchToGlobe: _onSwitchToGlobe,
   onSeeOutputs,
+  onOpenDashboard,
   onAnimateOnGlobe,
   onOpenTerrain3D,
   onNotify,
@@ -910,21 +912,37 @@ export const SingleWorkerSlot: React.FC<SingleWorkerSlotProps> = ({
 
         return (
           <div className="bg-muted border border-border rounded-lg p-3 flex flex-col gap-2.5">
-            {visibleOutputs.length > 0 && onSeeOutputs && (
-              <div className="flex items-center justify-between gap-2">
+            {visibleOutputs.length > 0 && (onSeeOutputs || onOpenDashboard) && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-foreground">
                   {visibleOutputs.length} {visibleOutputs.length === 1 ? 'Output' : 'Outputs'} Ready
                 </span>
-                <Button
-                  type="button"
-                  size="sm"
-                  className="h-7 text-[11px] px-2.5 gap-1.5 text-white bg-teal-600 hover:bg-teal-500"
-                  onClick={onSeeOutputs}
-                  title="Zoom globe to this workspace location and open Analysis Overlays"
-                >
-                  <Layers className="h-3.5 w-3.5" />
-                  <span>See Outputs</span>
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {onOpenDashboard && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-7 text-[11px] px-2.5 gap-1.5 text-white bg-sky-600 hover:bg-sky-500"
+                      onClick={() => onOpenDashboard()}
+                      title="Open full-screen LLM-generated Scientific Dashboard for this task"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Scientific Dashboard</span>
+                    </Button>
+                  )}
+                  {onSeeOutputs && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-7 text-[11px] px-2.5 gap-1.5 text-white bg-teal-600 hover:bg-teal-500"
+                      onClick={onSeeOutputs}
+                      title="Zoom globe to this workspace location and open Analysis Overlays"
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      <span>See Outputs</span>
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
 

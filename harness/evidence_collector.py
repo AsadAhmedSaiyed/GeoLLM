@@ -34,6 +34,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from harness.dem_discovery import has_3d_capability
+from harness.science_stats import (
+    compute_bivariate_scatter,
+    compute_cdf_curve,
+    compute_correlation_matrix,
+    compute_distribution_stats,
+    compute_multiband_boxplot,
+    compute_multiband_correlation_matrix,
+    compute_raster_distribution_and_cdf,
+    compute_zonal_boxplot,
+    extract_matrix_2d_from_transitions,
+)
 from harness.timeline_service import load_enriched_timeline
 
 _PALETTE = [
@@ -269,8 +280,12 @@ def _compute_active_raster_telemetry(
         "median": raw_stats.get("median", stats_data.get("median")),
         "nodata_pct": 0.0,
         "valid_pct": 100.0,
+        "std": raw_stats.get("std", stats_data.get("std")),
+        "iqr": raw_stats.get("iqr", stats_data.get("iqr")),
         "classes": [],
         "histogram": [],
+        "distribution": None,
+        "cdf": None,
     }
 
     try:
@@ -390,6 +405,28 @@ def _compute_active_raster_telemetry(
                             "norm": round(min(100.0, (pct / max_pct) * 100.0), 1),
                         })
                     meta["histogram"] = bins_out
+                    dist_obj = compute_distribution_stats(
+                        valid_vals,
+                        unit=units,
+                        title=f"{meta['title']} Distribution",
+                    )
+                    meta["distribution"] = dist_obj
+                    meta["cdf"] = compute_cdf_curve(
+                        valid_vals,
+                        unit=units,
+                        title=f"{meta['title']} Exceedance (CDF)",
+                    )
+                    if dist_obj.get("summary"):
+                        s_d = dist_obj["summary"]
+                        meta["std"] = s_d.get("std")
+                        meta["iqr"] = s_d.get("iqr")
+                        meta["skewness"] = s_d.get("skewness")
+                        meta["p05"] = s_d.get("p05")
+                        meta["p10"] = s_d.get("p10")
+                        meta["p25"] = s_d.get("p25")
+                        meta["p75"] = s_d.get("p75")
+                        meta["p90"] = s_d.get("p90")
+                        meta["p95"] = s_d.get("p95")
     except Exception:
         pass
 
@@ -974,6 +1011,22 @@ def _extract_result_science(
                             "unit": unit,
                             "items": ranked,
                         }
+                    # Also preserve full 2D transition/confusion matrix for MatrixChart heatmap
+                    matrix_pairs: List[Tuple[str, str, float]] = []
+                    for it in items:
+                        lbl_s = str(it.get("label") or "")
+                        if "→" in lbl_s:
+                            p_from, p_to = [x.strip() for x in lbl_s.split("→", 1)]
+                            if p_from and p_to:
+                                matrix_pairs.append((p_from, p_to, float(it.get("value") or 0.0)))
+                    mat_obj = extract_matrix_2d_from_transitions(
+                        title=f"{humanize_key(dict_key)} Matrix",
+                        unit=unit,
+                        raw_pairs=matrix_pairs,
+                    )
+                    mat_slug = f"matrix_{ds_slug[:20]}"
+                    if mat_obj and mat_slug not in named_datasets and len(named_datasets) < 10:
+                        named_datasets[mat_slug] = mat_obj
                     return True
 
         return False
@@ -1223,11 +1276,173 @@ def collect_scientific_evidence(
     enriched_timeline = load_enriched_timeline(task_id, run_dir)
     can_3d = has_3d_capability(run_dir, ts_files)
 
-    # Flatten dataset pointers for BarList (`/datasets/<k>`) and SparkChart (`/datasets/<k>`)
+    # Compute multi-band BoxPlot & Band Correlation when active raster is multi-band continuous (non-RGB)
+    if (
+        not active_raster.get("is_categorical")
+        and not active_raster.get("is_rgb")
+        and int(active_raster.get("band_count") or 1) >= 2
+    ):
+        bp = compute_multiband_boxplot(
+            raster_file,
+            band_labels=active_raster.get("band_labels") or [],
+            unit=active_raster.get("unit") or "",
+            title=f"{active_raster['title']} Band Spread",
+        )
+        if bp:
+            named_datasets["band_boxplot"] = bp
+        bc = compute_multiband_correlation_matrix(
+            raster_file,
+            band_labels=active_raster.get("band_labels") or [],
+            title=f"{active_raster['title']} Band Correlation",
+        )
+        if bc:
+            named_datasets["band_correlation"] = bc
+
+    # Identify continuous & categorical sibling rasters for cross-layer analytics
+    cont_siblings = [
+        s for s in sibling_rasters
+        if not s.get("categorical")
+        and "rgb" not in str(s.get("file_name", "")).lower()
+        and "truecolor" not in str(s.get("file_name", "")).lower()
+        and (outputs_dir / str(s.get("file_name", ""))).is_file()
+    ]
+    cat_siblings = [
+        s for s in sibling_rasters
+        if s.get("categorical")
+        and (outputs_dir / str(s.get("file_name", ""))).is_file()
+    ]
+
+    # Compute per-raster KDE distributions for up to 3 non-active continuous sibling rasters
+    dist_added = 0
+    for s in cont_siblings:
+        if s.get("is_active") or dist_added >= 3:
+            continue
+        sp = outputs_dir / str(s["file_name"])
+        slug = f"dist_{re.sub(r'[^a-z0-9_]', '_', sp.stem.lower())[:22]}"
+        if slug in named_datasets:
+            continue
+        d_obj, _ = compute_raster_distribution_and_cdf(
+            sp,
+            title=str(s.get("title") or sp.stem),
+            unit=str(s.get("unit") or ""),
+        )
+        if d_obj and d_obj.get("bins"):
+            named_datasets[slug] = d_obj
+            dist_added += 1
+
+    # Compute bivariate scatter + OLS correlation pairing active continuous raster (or top 2 continuous siblings)
+    if len(cont_siblings) >= 2 and "bivariate_scatter" not in named_datasets:
+        active_cont = next((s for s in cont_siblings if s.get("is_active")), cont_siblings[0])
+        other_cont = next((s for s in cont_siblings if s["file_name"] != active_cont["file_name"]), None)
+        if other_cont:
+            sc = compute_bivariate_scatter(
+                outputs_dir / str(active_cont["file_name"]),
+                outputs_dir / str(other_cont["file_name"]),
+                label_a=str(active_cont.get("title") or active_cont["file_name"]),
+                label_b=str(other_cont.get("title") or other_cont["file_name"]),
+                unit_a=str(active_cont.get("unit") or ""),
+                unit_b=str(other_cont.get("unit") or ""),
+            )
+            if sc:
+                named_datasets["bivariate_scatter"] = sc
+
+    # Compute N×N inter-layer correlation matrix when >= 2 continuous sibling rasters exist
+    if len(cont_siblings) >= 2 and "correlation_matrix" not in named_datasets:
+        corr = compute_correlation_matrix(
+            [(outputs_dir / str(s["file_name"]), str(s.get("title") or s["file_name"])) for s in cont_siblings[:6]],
+            title="Inter-Layer Pearson Correlation",
+        )
+        if corr:
+            named_datasets["correlation_matrix"] = corr
+
+    # Compute zonal boxplot cross-tabbing a continuous raster by a categorical raster when both exist
+    if cont_siblings and cat_siblings and "zonal_boxplot" not in named_datasets:
+        c_s = next((s for s in cont_siblings if s.get("is_active")), cont_siblings[0])
+        k_s = next((s for s in cat_siblings if s.get("is_active")), cat_siblings[0])
+        raw_lbls = k_s.get("class_labels") or {}
+        int_lbls = {int(k): str(v) for k, v in raw_lbls.items() if str(k).lstrip("-").isdigit()}
+        zb = compute_zonal_boxplot(
+            outputs_dir / str(c_s["file_name"]),
+            outputs_dir / str(k_s["file_name"]),
+            cont_title=str(c_s.get("title") or c_s["file_name"]),
+            cat_title=str(k_s.get("title") or k_s["file_name"]),
+            cont_unit=str(c_s.get("unit") or ""),
+            class_labels=int_lbls,
+        )
+        if zb:
+            named_datasets["zonal_boxplot"] = zb
+
+    # Build unified output_files inventory for OutputFilesTable & file switcher
+    cwd = Path.cwd()
+    output_files: List[Dict[str, Any]] = []
+    for s in sibling_rasters:
+        fp = outputs_dir / str(s["file_name"])
+        try:
+            rel_p = fp.relative_to(cwd).as_posix()
+        except ValueError:
+            rel_p = fp.as_posix()
+        try:
+            dl_url = f"/runs/{fp.resolve().relative_to((cwd / 'runs').resolve()).as_posix()}"
+        except ValueError:
+            dl_url = ""
+        output_files.append({
+            "file_name": s["file_name"],
+            "path": rel_p,
+            "title": s["title"],
+            "kind": "categorical_raster" if s.get("categorical") else ("multiband_raster" if int(s.get("bands") or 1) > 1 else "continuous_raster"),
+            "bands": s.get("bands", 1),
+            "dimensions": s.get("dimensions"),
+            "unit": s.get("unit", ""),
+            "valid_pct": s.get("valid_pct"),
+            "min": s.get("min"),
+            "mean": s.get("mean"),
+            "median": s.get("median"),
+            "max": s.get("max"),
+            "is_active": bool(s.get("is_active")),
+            "download_url": dl_url,
+        })
+    for v in vectors:
+        output_files.append({
+            "file_name": Path(str(v.get("path") or v.get("id"))).name,
+            "path": str(v.get("path") or v.get("id")),
+            "title": str(v.get("label") or "Vector"),
+            "kind": "vector",
+            "feature_count": v.get("value"),
+            "geometry_types": v.get("geometry_types"),
+            "is_active": False,
+            "download_url": str(v.get("url") or ""),
+        })
+    for cs in csv_summaries:
+        cp = outputs_dir / str(cs["file"])
+        try:
+            rel_c = cp.relative_to(cwd).as_posix()
+        except ValueError:
+            rel_c = cp.as_posix()
+        output_files.append({
+            "file_name": cs["file"],
+            "path": rel_c,
+            "title": humanize_key(cp.stem),
+            "kind": "csv",
+            "row_count": cs.get("row_count"),
+            "columns": cs.get("columns"),
+            "is_active": False,
+            "download_url": f"/runs/{task_id}/outputs/{cs['file']}",
+        })
+
+    # Flatten dataset pointers for all scientific chart primitives
     data_model_datasets: Dict[str, Any] = {}
     dataset_catalog_for_llm: List[Dict[str, Any]] = []
     for k, ds in named_datasets.items():
-        if ds["kind"] == "bars":
+        if ds["kind"] == "distribution":
+            data_model_datasets[k] = ds
+            dataset_catalog_for_llm.append({
+                "dataPath": f"/datasets/{k}",
+                "component": "DistributionChart",
+                "title": ds["title"],
+                "unit": ds.get("unit", ""),
+                "summary": ds.get("summary", {}),
+            })
+        elif ds["kind"] == "bars":
             data_model_datasets[k] = ds["items"]
             dataset_catalog_for_llm.append({
                 "dataPath": f"/datasets/{k}",
@@ -1248,13 +1463,45 @@ def collect_scientific_evidence(
             }
             dataset_catalog_for_llm.append({
                 "dataPath": f"/datasets/{k}",
-                "component": "SparkChart",
+                "component": "TimeSeriesChart",
                 "title": ds["title"],
                 "metric": ds["metric"],
                 "unit": ds["unit"],
                 "point_count": len(ds["values"]),
                 "first": f"{ds['labels'][0]}: {ds['values'][0]}" if ds["values"] else "",
                 "last": f"{ds['labels'][-1]}: {ds['values'][-1]}" if ds["values"] else "",
+            })
+        elif ds["kind"] == "matrix_2d":
+            data_model_datasets[k] = ds
+            dataset_catalog_for_llm.append({
+                "dataPath": f"/datasets/{k}",
+                "component": "MatrixChart",
+                "title": ds["title"],
+                "unit": ds["unit"],
+                "rows": len(ds.get("row_labels") or []),
+                "cols": len(ds.get("col_labels") or []),
+                "diagonal_pct": ds.get("diagonal_pct"),
+            })
+        elif ds["kind"] == "scatter":
+            data_model_datasets[k] = ds
+            dataset_catalog_for_llm.append({
+                "dataPath": f"/datasets/{k}",
+                "component": "ScatterChart",
+                "title": ds["title"],
+                "x_label": ds["x_label"],
+                "y_label": ds["y_label"],
+                "pearson_r": ds["pearson_r"],
+                "r2": ds["r2"],
+                "n_samples": ds["n_samples"],
+            })
+        elif ds["kind"] == "boxplot":
+            data_model_datasets[k] = ds
+            dataset_catalog_for_llm.append({
+                "dataPath": f"/datasets/{k}",
+                "component": "BoxPlotChart",
+                "title": ds["title"],
+                "unit": ds["unit"],
+                "bands": ds.get("categories", []),
             })
 
     transitions_list = (
@@ -1276,6 +1523,7 @@ def collect_scientific_evidence(
         "csv_summaries": csv_summaries,
         "datasets": data_model_datasets,
         "dataset_catalog": dataset_catalog_for_llm,
+        "output_files": output_files,
         "transitions": transitions_list if isinstance(transitions_list, list) else [],
         "enriched_timeline": enriched_timeline,
     }
