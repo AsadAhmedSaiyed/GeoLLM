@@ -11,7 +11,6 @@ import { TaskHeader } from '@/components/TaskHeader';
 import { QueryConsole } from '@/components/QueryConsole';
 import { SingleWorkerSlot } from '@/components/SingleWorkerSlot';
 import { GlobeView } from '@/components/GlobeView';
-import { ScientificDashboardView } from '@/components/a2ui/ScientificDashboardView';
 import { Terrain3DViewer } from '@/components/Terrain3DViewer';
 import { TimeSeriesPanel } from '@/components/TimeSeriesPanel';
 import { TiffPreviewModal, PreviewTarget } from '@/components/TiffPreviewModal';
@@ -80,8 +79,6 @@ export function App() {
   const [workspaceTurns, setWorkspaceTurns] = useState<Record<string, Array<{ id?: string; seq?: number; role: 'user' | 'assistant'; content: string; timestamp?: number; type?: any; question?: string; thumb_url?: string; fly_to_bbox?: number[]; follow_ups?: string[] }>>>({});
   const [globeFlyToBbox, setGlobeFlyToBbox] = useState<number[] | null>(null);
   const [containerCapacity, setContainerCapacity] = useState<ContainerCapacity | undefined>(undefined);
-  const [scientificDashboardOpen, setScientificDashboardOpen] = useState<boolean>(false);
-  const [dashboardInitialFile, setDashboardInitialFile] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -682,18 +679,6 @@ export function App() {
                 />
               </div>
 
-              {/* Layer 0b: Full-Screen Scientific Dashboard (No 3D Globe, 100% LLM-Generated A2UI per Task & File) */}
-              {scientificDashboardOpen && activeContainerId && (
-                <div className="absolute inset-0 z-30 bg-background">
-                  <ScientificDashboardView
-                    taskId={activeContainerId}
-                    workspaceName={activeWorkspace?.name || activeContainerId}
-                    initialFilePath={dashboardInitialFile}
-                    onBackToGlobe={() => setScientificDashboardOpen(false)}
-                  />
-                </div>
-              )}
-
               {/* Layer 1: Floating Chat Workspace Overlay Anchored to Left, Expanding Right Only */}
               <div
                 style={{
@@ -762,15 +747,7 @@ export function App() {
                               toast.info('Projecting georeferenced raster onto 3D Globe...');
                             }
                           }}
-                          onSeeOutputs={() => {
-                            setScientificDashboardOpen(false);
-                            setFocusOutputsNonce((n) => n + 1);
-                          }}
-                          onOpenDashboard={(filePath) => {
-                            setDashboardInitialFile(filePath || null);
-                            setIsCollapsed(true);
-                            setScientificDashboardOpen(true);
-                          }}
+                          onSeeOutputs={() => setFocusOutputsNonce((n) => n + 1)}
                           onAnimateOnGlobe={() => {
                             setIsCollapsed(true);
                             setFocusOutputsNonce((n) => n + 1);

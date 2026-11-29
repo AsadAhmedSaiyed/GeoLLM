@@ -9,13 +9,9 @@ if (typeof maplibregl.setWorkerUrl === 'function') {
 import { TaskState } from '@/types/task';
 import { ArtifactItem } from '@/types/sse';
 import {
-  FileHudVectorOption,
   ExplainPixelResponse,
-  TimelineFrame,
 } from '@/types/geospatial';
 import { api } from '@/services/api';
-import { A2UIBentoHost, type ScientificToolResult } from '@/components/a2ui/A2UIBentoHost';
-import type { GeoHudAction } from '@/components/a2ui/geollmCatalog';
 import {
   SquareDashedMousePointer,
   Satellite,
@@ -117,8 +113,6 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   tasks = {},
   activeTaskId = 'task_1',
   activeWorkspaceName = '',
-  isConsoleOpen = false,
-  onAskAboutFile,
   onOpenStacSearchWithAoi,
   onSendAoiToTask,
   pendingOverlay,
@@ -126,7 +120,6 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   onPreviewArtifact,
   focusOutputsNonce = 0,
   flyToBbox = null,
-  onOpenTerrain3D,
 }) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<maplibregl.Map | null>(null);
@@ -144,14 +137,9 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   const [rasterCmap, setRasterCmap] = useState<string>('viridis');
   const rasterCmapRef = useRef<string>('viridis');
   rasterCmapRef.current = rasterCmap;
-  const [rasterStretch, setRasterStretch] = useState<{ vmin?: number; vmax?: number }>({});
 
   const [fileTab, setFileTab] = useState<'all' | 'rasters' | 'images' | 'data'>('all');
-  const [hiddenClasses, setHiddenClasses] = useState<number[]>([]);
-  const [maskBelow, setMaskBelow] = useState<number | null>(null);
-  const [maskAbove, setMaskAbove] = useState<number | null>(null);
   const [activeBand, setActiveBand] = useState<number>(1);
-  const [highlightNodata, setHighlightNodata] = useState<boolean>(false);
   const [activeVectorIds, setActiveVectorIds] = useState<string[]>([]);
   const activeVectorIdsRef = useRef<string[]>([]);
   activeVectorIdsRef.current = activeVectorIds;
@@ -159,12 +147,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   const [explainLoading, setExplainLoading] = useState<boolean>(false);
   const [explainedPixel, setExplainedPixel] = useState<ExplainPixelResponse | null>(null);
   const [probeAllLayers, setProbeAllLayers] = useState<Array<{ file: string; title: string; value: number; unit: string }>>([]);
-  const [profileDrawMode, setProfileDrawMode] = useState<boolean>(false);
-  const profilePointsRef = useRef<Array<[number, number]>>([]);
-  const [scientificResult, setScientificResult] = useState<ScientificToolResult | null>(null);
   const featureFlagMarkerRef = useRef<maplibregl.Marker | null>(null);
   const featurePinnedRef = useRef<boolean>(false);
-  const pendingAoiRef = useRef<boolean>(false);
   const [analysisOverlay, setAnalysisOverlay] = useState<{ png: string; bbox: number[] } | null>(null);
 
   // Render / clear the georeferenced result map of the last analysis recipe on the globe
@@ -193,127 +177,6 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     map.addLayer({ id: lid, type: 'raster', source: sid, paint: { 'raster-opacity': 0.85, 'raster-fade-duration': 0 } });
     return remove;
   }, [analysisOverlay]);
-
-  const runZonalForBbox = useCallback(
-    (bbox: number[]) => {
-      const targetPath = activeLayersRef.current[0]?.fullPath;
-      if (!targetPath) {
-        setScientificResult({ kind: 'error', message: 'Select a raster layer first.' });
-        return;
-      }
-      setScientificResult({ kind: 'loading', label: 'Computing zonal statistics & vector exposure...' });
-      fetch(
-        `/api/raster/filtered_stats?path=${encodeURIComponent(targetPath)}&band=${activeBand}&bbox=${bbox.join(',')}&task_id=${encodeURIComponent(activeTaskId)}`
-      )
-        .then((r) => r.json())
-        .then((d) => {
-          if (d?.ok) setScientificResult({ kind: 'zonal', ...d });
-          else setScientificResult({ kind: 'error', message: d?.error || 'Zonal calculation failed.' });
-        })
-        .catch(() => setScientificResult({ kind: 'error', message: 'Zonal calculation failed.' }));
-    },
-    [activeTaskId, activeBand]
-  );
-
-  useEffect(() => {
-    if (pendingAoiRef.current && selectedBbox && selectedBbox.length >= 4) {
-      pendingAoiRef.current = false;
-      runZonalForBbox(selectedBbox);
-    }
-  }, [selectedBbox, runZonalForBbox]);
-  const [stopPlaybackNonce, setStopPlaybackNonce] = useState<number>(0);
-
-  const showFeatureHighlight = useCallback(
-    (
-      opts: { lat?: number; lon?: number; bbox?: number[]; label?: string; value?: number; unit?: string },
-      pinned: boolean = false
-    ) => {
-      const map = mapInstanceRef.current;
-      if (!map) return;
-
-      let centerLon = typeof opts.lon === 'number' ? opts.lon : undefined;
-      let centerLat = typeof opts.lat === 'number' ? opts.lat : undefined;
-      let polyCoords: [number, number][] | null = null;
-
-      if (Array.isArray(opts.bbox) && opts.bbox.length >= 4) {
-        const [w, s, e, n] = opts.bbox.map(Number);
-        centerLon = (w + e) / 2;
-        centerLat = (s + n) / 2;
-        polyCoords = [
-          [w, s],
-          [e, s],
-          [e, n],
-          [w, n],
-          [w, s],
-        ];
-      } else if (centerLon !== undefined && centerLat !== undefined) {
-        // Compute a proportional polygon footprint around the coordinate (from area_ha if available)
-        const areaHa = typeof opts.value === 'number' && opts.unit === 'ha' && opts.value > 0 ? opts.value : 4;
-        const radiusM = Math.max(140, Math.min(2500, Math.sqrt((areaHa * 10000) / Math.PI)));
-        const dLat = radiusM / 111132.92;
-        const dLon = radiusM / (111412.84 * Math.max(0.15, Math.cos((centerLat * Math.PI) / 180)));
-        const pts: [number, number][] = [];
-        const sides = 24;
-        for (let i = 0; i <= sides; i++) {
-          const ang = (i / sides) * Math.PI * 2;
-          pts.push([centerLon + Math.cos(ang) * dLon, centerLat + Math.sin(ang) * dLat]);
-        }
-        polyCoords = pts;
-      }
-
-      if (centerLon === undefined || centerLat === undefined) return;
-      if (pinned) featurePinnedRef.current = true;
-
-      // 1. Render glowing polygon on MapLibre
-      const fc: any = {
-        type: 'FeatureCollection',
-        features: polyCoords
-          ? [
-              {
-                type: 'Feature',
-                properties: { label: opts.label || '' },
-                geometry: { type: 'Polygon', coordinates: [polyCoords] },
-              },
-            ]
-          : [],
-      };
-      const existingSrc = map.getSource('feature-highlight-source') as maplibregl.GeoJSONSource | undefined;
-      if (existingSrc) {
-        existingSrc.setData(fc);
-      } else {
-        map.addSource('feature-highlight-source', { type: 'geojson', data: fc });
-        map.addLayer({
-          id: 'feature-highlight-fill',
-          type: 'fill',
-          source: 'feature-highlight-source',
-          paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.28 },
-        });
-        map.addLayer({
-          id: 'feature-highlight-outline',
-          type: 'line',
-          source: 'feature-highlight-source',
-          paint: { 'line-color': '#fbbf24', 'line-width': 2.5 },
-        });
-      }
-
-      // 2. Render crisp Flag Marker badge on the globe
-      if (featureFlagMarkerRef.current) {
-        featureFlagMarkerRef.current.remove();
-        featureFlagMarkerRef.current = null;
-      }
-      const el = document.createElement('div');
-      el.style.cssText =
-        'display:flex;align-items:center;gap:5px;padding:3px 8px;border-radius:6px;background:#0f172a;border:1.5px solid #fbbf24;color:#fef3c7;font-size:11px;font-weight:600;box-shadow:0 4px 14px rgba(0,0,0,0.65);pointer-events:none;white-space:nowrap;';
-      const shortLbl = String(opts.label || 'Selected Spot').slice(0, 38);
-      const valBadge =
-        typeof opts.value === 'number' ? ` · ${opts.value.toLocaleString(undefined, { maximumFractionDigits: 2 })}${opts.unit ? ' ' + opts.unit : ''}` : '';
-      el.innerHTML = `<span style="color:#fbbf24;font-size:12px;">⚑</span><span>${shortLbl}${valBadge}</span>`;
-      featureFlagMarkerRef.current = new maplibregl.Marker({ element: el, anchor: 'bottom' })
-        .setLngLat([centerLon, centerLat])
-        .addTo(map);
-    },
-    []
-  );
 
   const clearFeatureHighlight = useCallback((force: boolean = false) => {
     if (!force && featurePinnedRef.current) return;
@@ -587,11 +450,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     setRasterCmap('viridis');
     rasterCmapRef.current = 'viridis';
     setFileTab('all');
-    setHiddenClasses([]);
-    setMaskBelow(null);
-    setMaskAbove(null);
     setActiveBand(1);
-    setHighlightNodata(false);
     setExplainMode(false);
     setExplainedPixel(null);
 
@@ -709,7 +568,6 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         if (map.getSource('src-timeline-aoi-border')) map.removeSource('src-timeline-aoi-border');
         if (map.getLayer('timeline-anim-layer')) map.removeLayer('timeline-anim-layer');
         if (map.getSource('src-timeline-anim-layer')) map.removeSource('src-timeline-anim-layer');
-        setStopPlaybackNonce((n) => n + 1);
 
         const pngUrl = api.getRasterPngUrl(fullPath, { cmap: rasterCmapRef.current });
         setAnalysisOverlay(null);
@@ -801,284 +659,12 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     return match?.fullPath || null;
   }, [activeLayers, activeTaskId]);
 
-  // Reset file-specific filter controls whenever a new GeoTIFF is selected
+  // Reset file-specific state whenever a new GeoTIFF is selected
   useEffect(() => {
-    setHiddenClasses([]);
-    setMaskBelow(null);
-    setMaskAbove(null);
-    setRasterStretch({});
     setActiveBand(1);
-    setHighlightNodata(false);
     setExplainedPixel(null);
     clearFeatureHighlight(true);
   }, [primaryLayerPath, clearFeatureHighlight]);
-
-  const surfaceVersion = currentTaskState?.surfaceVersion || 0;
-
-  const updateActiveRasterImage = useCallback(
-    (overrides?: {
-      cmap?: string;
-      vmin?: number;
-      vmax?: number;
-      band?: number;
-      hideClasses?: number[];
-      maskBelow?: number | null;
-      maskAbove?: number | null;
-      highlightNodata?: boolean;
-    }) => {
-      const map = mapInstanceRef.current;
-      if (!map || activeLayersRef.current.length === 0) return;
-      const active = activeLayersRef.current[0];
-      if (!active || !active.fullPath) return;
-
-      const sourceId = `src-${active.id}`;
-      const source = map.getSource(sourceId) as maplibregl.ImageSource | undefined;
-      if (source && typeof source.updateImage === 'function') {
-        const nextHidden =
-          overrides?.hideClasses !== undefined ? overrides.hideClasses : hiddenClasses;
-        const nextBelow =
-          overrides?.maskBelow !== undefined ? overrides.maskBelow : maskBelow;
-        const nextAbove =
-          overrides?.maskAbove !== undefined ? overrides.maskAbove : maskAbove;
-        const nextHighlight =
-          overrides?.highlightNodata !== undefined
-            ? overrides.highlightNodata
-            : highlightNodata;
-
-        const newUrl = api.getRasterPngUrl(active.fullPath, {
-          cmap: overrides?.cmap ?? rasterCmap,
-          vmin: overrides?.vmin !== undefined ? overrides.vmin : rasterStretch.vmin,
-          vmax: overrides?.vmax !== undefined ? overrides.vmax : rasterStretch.vmax,
-          band: overrides?.band ?? activeBand,
-          hideClasses: nextHidden.length > 0 ? nextHidden : undefined,
-          maskBelow: nextBelow,
-          maskAbove: nextAbove,
-          highlightNodata: nextHighlight,
-        });
-        source.updateImage({ url: newUrl });
-      }
-    },
-    [rasterCmap, rasterStretch, activeBand, hiddenClasses, maskBelow, maskAbove, highlightNodata]
-  );
-
-  const handleColormapChange = (cmap: string) => {
-    setRasterCmap(cmap);
-    updateActiveRasterImage({ cmap });
-  };
-
-  const handleStretchChange = (vmin: number, vmax: number) => {
-    setRasterStretch({ vmin, vmax });
-    updateActiveRasterImage({ vmin, vmax });
-  };
-
-  const handleToggleClass = (classValue: number) => {
-    const next = hiddenClasses.includes(classValue)
-      ? hiddenClasses.filter((v) => v !== classValue)
-      : [...hiddenClasses, classValue];
-    setHiddenClasses(next);
-    updateActiveRasterImage({ hideClasses: next });
-  };
-
-  const handleMaskRangeChange = (below: number | null, above: number | null) => {
-    setMaskBelow(below);
-    setMaskAbove(above);
-    updateActiveRasterImage({ maskBelow: below, maskAbove: above });
-  };
-
-  const handleBandChange = (band: number) => {
-    setActiveBand(band);
-    updateActiveRasterImage({ band });
-  };
-
-  const handleToggleHighlightNodata = () => {
-    const next = !highlightNodata;
-    setHighlightNodata(next);
-    updateActiveRasterImage({ highlightNodata: next });
-  };
-
-  const handleToggleVector = useCallback(async (vec: FileHudVectorOption) => {
-    const map = mapInstanceRef.current;
-    if (!map) return;
-
-    const srcId = `src-vec-${vec.id}`;
-    const fillId = `vec-fill-${vec.id}`;
-    const lineId = `vec-line-${vec.id}`;
-    const ptId = `vec-pt-${vec.id}`;
-
-    if (activeVectorIdsRef.current.includes(vec.id)) {
-      if (map.getLayer(ptId)) map.removeLayer(ptId);
-      if (map.getLayer(lineId)) map.removeLayer(lineId);
-      if (map.getLayer(fillId)) map.removeLayer(fillId);
-      if (map.getSource(srcId)) map.removeSource(srcId);
-      setActiveVectorIds((prev) => prev.filter((id) => id !== vec.id));
-      return;
-    }
-
-    try {
-      const res = await fetch(vec.url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const geojson = await res.json();
-
-      if (map.getLayer(ptId)) map.removeLayer(ptId);
-      if (map.getLayer(lineId)) map.removeLayer(lineId);
-      if (map.getLayer(fillId)) map.removeLayer(fillId);
-      if (map.getSource(srcId)) map.removeSource(srcId);
-
-      map.addSource(srcId, { type: 'geojson', data: geojson });
-      map.addLayer({
-        id: fillId,
-        type: 'fill',
-        source: srcId,
-        filter: ['==', ['geometry-type'], 'Polygon'],
-        paint: { 'fill-color': '#38BDF8', 'fill-opacity': 0.22 },
-      });
-      map.addLayer({
-        id: lineId,
-        type: 'line',
-        source: srcId,
-        paint: { 'line-color': '#38BDF8', 'line-width': 1.6, 'line-opacity': 0.9 },
-      });
-      map.addLayer({
-        id: ptId,
-        type: 'circle',
-        source: srcId,
-        filter: ['==', ['geometry-type'], 'Point'],
-        paint: {
-          'circle-radius': 4,
-          'circle-color': '#F59E0B',
-          'circle-stroke-color': '#0F172A',
-          'circle-stroke-width': 1,
-        },
-      });
-      setActiveVectorIds((prev) => (prev.includes(vec.id) ? prev : [...prev, vec.id]));
-    } catch (err) {
-      console.warn('Could not mount GeoJSON vector overlay:', vec.name, err);
-    }
-  }, []);
-
-  const handleResetControls = () => {
-    setHiddenClasses([]);
-    setMaskBelow(null);
-    setMaskAbove(null);
-    setHighlightNodata(false);
-    updateActiveRasterImage({
-      hideClasses: [],
-      maskBelow: null,
-      maskAbove: null,
-      highlightNodata: false,
-    });
-    const map = mapInstanceRef.current;
-    if (map && activeVectorIdsRef.current.length > 0) {
-      activeVectorIdsRef.current.forEach((vid) => {
-        if (map.getLayer(`vec-pt-${vid}`)) map.removeLayer(`vec-pt-${vid}`);
-        if (map.getLayer(`vec-line-${vid}`)) map.removeLayer(`vec-line-${vid}`);
-        if (map.getLayer(`vec-fill-${vid}`)) map.removeLayer(`vec-fill-${vid}`);
-        if (map.getSource(`src-vec-${vid}`)) map.removeSource(`src-vec-${vid}`);
-      });
-      setActiveVectorIds([]);
-    }
-  };
-
-  // On-globe Time-Series Frame Animation (driven by dynamic A2UI Time-Series widget when requested)
-  const handleTimelineFrameChange = useCallback(
-    (frame: TimelineFrame, _idx?: number, timeline?: any) => {
-      const map = mapInstanceRef.current;
-      if (!map) return;
-
-      const coords =
-        timeline?.coordinates ||
-        (activeLayersRef.current[0]?.bbox
-          ? ([
-            [activeLayersRef.current[0].bbox[0], activeLayersRef.current[0].bbox[3]],
-            [activeLayersRef.current[0].bbox[2], activeLayersRef.current[0].bbox[3]],
-            [activeLayersRef.current[0].bbox[2], activeLayersRef.current[0].bbox[1]],
-            [activeLayersRef.current[0].bbox[0], activeLayersRef.current[0].bbox[1]],
-          ] as [[number, number], [number, number], [number, number], [number, number]])
-          : null);
-      if (!coords) return;
-
-      // Only drape georeferenced GeoTIFF frames on the 3D Globe (independent of selected file's cmap)
-      if (!frame.raster_path) return;
-      const frameUrl = api.getTimelineRasterUrl(frame.raster_path);
-
-      const layerId = 'timeline-anim-layer';
-      const sourceId = 'src-timeline-anim-layer';
-
-      // Hide static GeoTIFF overlay(s) while time-series animation is active to prevent visual overlap
-      activeLayersRef.current.forEach((l) => {
-        if (map.getLayer(l.id)) {
-          map.setLayoutProperty(l.id, 'visibility', 'none');
-        }
-      });
-
-      const existingSrc = map.getSource(sourceId) as maplibregl.ImageSource | undefined;
-
-      if (existingSrc && typeof existingSrc.updateImage === 'function') {
-        existingSrc.updateImage({ url: frameUrl, coordinates: coords });
-      } else {
-        if (map.getLayer(layerId)) map.removeLayer(layerId);
-        if (map.getSource(sourceId)) map.removeSource(sourceId);
-        map.addSource(sourceId, {
-          type: 'image',
-          url: frameUrl,
-          coordinates: coords,
-        });
-        map.addLayer({
-          id: layerId,
-          type: 'raster',
-          source: sourceId,
-          paint: {
-            'raster-opacity': layerOpacityRef.current,
-            'raster-fade-duration': 0,
-          },
-        });
-        if (timeline?.bbox && activeLayersRef.current.length === 0) {
-          map.fitBounds(
-            [
-              [timeline.bbox[0], timeline.bbox[1]],
-              [timeline.bbox[2], timeline.bbox[3]],
-            ],
-            { padding: 80, duration: 900 }
-          );
-        }
-      }
-
-      // Draw a crisp AOI outline border around the animated time-series footprint
-      const borderSrcId = 'src-timeline-aoi-border';
-      const borderLayerId = 'timeline-aoi-border';
-      const borderGeoJson = {
-        type: 'FeatureCollection' as const,
-        features: [
-          {
-            type: 'Feature' as const,
-            properties: {},
-            geometry: {
-              type: 'Polygon' as const,
-              coordinates: [[coords[0], coords[1], coords[2], coords[3], coords[0]]],
-            },
-          },
-        ],
-      };
-      const existingBorderSrc = map.getSource(borderSrcId) as maplibregl.GeoJSONSource | undefined;
-      if (existingBorderSrc) {
-        existingBorderSrc.setData(borderGeoJson);
-      } else {
-        if (map.getLayer(borderLayerId)) map.removeLayer(borderLayerId);
-        map.addSource(borderSrcId, { type: 'geojson', data: borderGeoJson });
-        map.addLayer({
-          id: borderLayerId,
-          type: 'line',
-          source: borderSrcId,
-          paint: {
-            'line-color': '#38BDF8',
-            'line-width': 2.2,
-            'line-opacity': 0.95,
-          },
-        });
-      }
-    },
-    []
-  );
 
   // Explainable AI: Click-to-Explain Pixel on the 3D Globe
   useEffect(() => {
@@ -1122,52 +708,6 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
       }
     };
   }, [explainMode, activeTaskId, activeBand, aoiMode]);
-
-  // Interactive 2-point Transect / Cross-Section Profile Line on the 3D Globe
-  useEffect(() => {
-    const map = mapInstanceRef.current;
-    if (!map || !profileDrawMode) return;
-
-    profilePointsRef.current = [];
-    map.getCanvas().style.cursor = 'crosshair';
-    const onProfileClick = (e: maplibregl.MapMouseEvent) => {
-      const pts = profilePointsRef.current;
-      pts.push([e.lngLat.lng, e.lngLat.lat]);
-      if (pts.length === 1) {
-        setScientificResult({
-          kind: 'loading',
-          label: 'Start point set — click end point on globe...',
-        });
-        return;
-      }
-      const [p1, p2] = pts;
-      setProfileDrawMode(false);
-      profilePointsRef.current = [];
-      const active = activeLayersRef.current[0];
-      if (!active?.fullPath) {
-        setScientificResult({ kind: 'error', message: 'Select a raster layer first to sample a profile.' });
-        return;
-      }
-      setScientificResult({ kind: 'loading', label: 'Sampling transect profile...' });
-      fetch(
-        `/api/raster/profile?path=${encodeURIComponent(active.fullPath)}&lon1=${p1[0]}&lat1=${p1[1]}&lon2=${p2[0]}&lat2=${p2[1]}&band=${activeBand}`
-      )
-        .then((r) => r.json())
-        .then((d) => {
-          if (d?.ok) setScientificResult({ kind: 'profile', ...d });
-          else setScientificResult({ kind: 'error', message: d?.error || 'Profile sampling failed.' });
-        })
-        .catch(() => setScientificResult({ kind: 'error', message: 'Failed to sample raster profile.' }));
-    };
-
-    map.on('click', onProfileClick);
-    return () => {
-      map.off('click', onProfileClick);
-      if (map.getCanvas() && !aoiMode && !explainMode) {
-        map.getCanvas().style.cursor = '';
-      }
-    };
-  }, [profileDrawMode, activeBand, aoiMode, explainMode]);
 
   // Handle explicit artifact overlay request (e.g. from TiffPreviewModal "Overlay on Globe")
   useEffect(() => {
@@ -1443,373 +983,9 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         </div>
       )}
 
-      {/* True LLM-Driven A2UI v0.9 + AG-UI 3-Zone Dynamic Bento Grid around the 3D Globe */}
-      <A2UIBentoHost
-        taskId={activeTaskId}
-        workspaceName={activeWorkspaceName || activeTaskId}
-        hasWorkspaceOutputs={workspaceOutputs.length > 0 || Boolean(primaryLayerPath)}
-        rasterPath={primaryLayerPath}
-        band={activeBand}
-        refreshNonce={surfaceVersion}
-        showLeftZone={!isConsoleOpen}
-        activeCmap={rasterCmap}
-        rasterStretch={rasterStretch}
-        maskRange={{
-          min: maskBelow ?? undefined,
-          max: maskAbove ?? undefined,
-        }}
-        hiddenClasses={hiddenClasses}
-        activeVectors={activeVectorIds}
-        highlightNoData={highlightNodata}
-        explainMode={explainMode}
-        stopPlaybackNonce={stopPlaybackNonce}
-        availableRasters={workspaceOutputs
-          .map((art) => getArtifactMeta(art, activeTaskId))
-          .filter((m) => m.isTiff && m.fullPath)
-          .map((m) => ({ label: m.filename, path: m.fullPath! }))}
-        scientificResult={scientificResult}
-        onClearScientificResult={() => {
-          setScientificResult(null);
-          setAnalysisOverlay(null);
-        }}
-        onTimelineFrameChange={handleTimelineFrameChange}
-        onAction={(action: GeoHudAction, dataModel: Record<string, any>) => {
-          const ctx = action.context || {};
-          switch (action.name) {
-            case 'toggle_class':
-              if (typeof ctx.classId === 'number') handleToggleClass(ctx.classId);
-              break;
-            case 'isolate_changes': {
-              const unchangedIds = (dataModel?.classes || [])
-                .filter((c: any) => c.group === 'unchanged' || /unchanged/i.test(String(c.label || '')))
-                .map((c: any) => Number(c.id))
-                .filter((n: number) => !Number.isNaN(n));
-              setHiddenClasses(unchangedIds);
-              updateActiveRasterImage({ hideClasses: unchangedIds });
-              break;
-            }
-            case 'set_mask_below':
-              handleMaskRangeChange(Number(ctx.value), maskAbove);
-              break;
-            case 'set_mask_above':
-              handleMaskRangeChange(maskBelow, Number(ctx.value));
-              break;
-            case 'set_cmap':
-              if (typeof ctx.cmap === 'string') handleColormapChange(ctx.cmap);
-              break;
-            case 'set_stretch_min':
-              handleStretchChange(
-                Number(ctx.value),
-                rasterStretch.vmax ?? Number(dataModel?.raster?.p98 ?? dataModel?.raster?.max ?? 1)
-              );
-              break;
-            case 'set_stretch_max':
-              handleStretchChange(
-                rasterStretch.vmin ?? Number(dataModel?.raster?.p2 ?? dataModel?.raster?.min ?? 0),
-                Number(ctx.value)
-              );
-              break;
-            case 'set_band':
-              if (typeof ctx.band === 'number') handleBandChange(ctx.band);
-              break;
-            case 'toggle_vector': {
-              const rawPath = String(ctx.path || '').trim();
-              const rawLabel = String(ctx.label || '').trim();
-              const vectorsList: Array<any> = Array.isArray((dataModel as any)?.vectors)
-                ? (dataModel as any).vectors
-                : [];
-              const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
-              const tail = rawPath.split('/').pop() || rawPath;
-              const matched = vectorsList.find((v) => {
-                const vid = String(v?.id || '');
-                const vpath = String(v?.path || '');
-                const vurl = String(v?.url || '');
-                const vlabel = String(v?.label || '');
-                return (
-                  (rawPath && (vid === rawPath || vpath === rawPath || vurl === rawPath)) ||
-                  (tail && (norm(vlabel) === norm(tail) || norm(vpath).includes(norm(tail)))) ||
-                  (rawLabel && norm(vlabel) === norm(rawLabel))
-                );
-              });
-              const resolvedPath = String(matched?.path || matched?.id || rawPath);
-              const resolvedUrl =
-                (typeof matched?.url === 'string' && matched.url) ||
-                (typeof ctx.url === 'string' && ctx.url) ||
-                (resolvedPath && resolvedPath.includes('.') ? `/${resolvedPath.replace(/^\/+/, '')}` : '');
-              if (resolvedPath && resolvedUrl) {
-                const vecName = String(matched?.label || rawLabel || resolvedPath.split('/').pop() || 'Vector');
-                const vecObj: FileHudVectorOption = {
-                  id: resolvedPath,
-                  name: vecName,
-                  label: vecName,
-                  url: resolvedUrl,
-                };
-                void handleToggleVector(vecObj);
-              }
-              break;
-            }
-            case 'toggle_nodata':
-              handleToggleHighlightNodata();
-              break;
-            case 'toggle_explain':
-              setExplainMode((prev) => {
-                if (prev) setExplainedPixel(null);
-                return !prev;
-              });
-              break;
-            case 'reset_filters':
-              handleResetControls();
-              break;
-            case 'ask_ai':
-              if (typeof ctx.prompt === 'string') onAskAboutFile?.(ctx.prompt);
-              break;
-            case 'open_3d':
-              onOpenTerrain3D?.(activeTaskId);
-              break;
-            case 'hover_feature':
-              showFeatureHighlight(
-                {
-                  lat: typeof ctx.lat === 'number' ? ctx.lat : undefined,
-                  lon: typeof ctx.lon === 'number' ? ctx.lon : undefined,
-                  bbox: Array.isArray(ctx.bbox) ? ctx.bbox : undefined,
-                  label: typeof ctx.label === 'string' ? ctx.label : undefined,
-                  value: typeof ctx.value === 'number' ? ctx.value : undefined,
-                  unit: typeof ctx.unit === 'string' ? ctx.unit : undefined,
-                },
-                false
-              );
-              break;
-            case 'hover_feature_clear':
-              clearFeatureHighlight(false);
-              break;
-            case 'focus_feature': {
-              showFeatureHighlight(
-                {
-                  lat: typeof ctx.lat === 'number' ? ctx.lat : undefined,
-                  lon: typeof ctx.lon === 'number' ? ctx.lon : undefined,
-                  bbox: Array.isArray(ctx.bbox) ? ctx.bbox : undefined,
-                  label: typeof ctx.label === 'string' ? ctx.label : undefined,
-                  value: typeof ctx.value === 'number' ? ctx.value : undefined,
-                  unit: typeof ctx.unit === 'string' ? ctx.unit : undefined,
-                },
-                true
-              );
-              const map = mapInstanceRef.current;
-              if (map) {
-                if (Array.isArray(ctx.bbox) && ctx.bbox.length >= 4) {
-                  zoomToExtent([
-                    Number(ctx.bbox[0]),
-                    Number(ctx.bbox[1]),
-                    Number(ctx.bbox[2]),
-                    Number(ctx.bbox[3]),
-                  ]);
-                } else if (typeof ctx.lat === 'number' && typeof ctx.lon === 'number') {
-                  map.flyTo({ center: [ctx.lon, ctx.lat], zoom: 14, duration: 1500 });
-                }
-              }
-              break;
-            }
-            case 'select_chart_date': {
-              const lbl = String(ctx.label || '').trim();
-              if (lbl) {
-                const yearToken = lbl.slice(0, 4);
-                const match = workspaceOutputs.find((art) => {
-                  const m = getArtifactMeta(art, activeTaskId);
-                  if (!m.isTiff) return false;
-                  const fn = m.filename.toLowerCase();
-                  return fn.includes(lbl.toLowerCase()) || (yearToken.length === 4 && fn.includes(yearToken));
-                });
-                if (match) {
-                  void loadGeoTiffOverlay(match);
-                }
-              }
-              break;
-            }
-            case 'apply_threshold': {
-              const targetPath = primaryLayerPath || activeLayersRef.current[0]?.fullPath;
-              if (typeof ctx.percentile === 'number' && targetPath) {
-                setScientificResult({ kind: 'loading', label: `Computing p${ctx.percentile} cutoff...` });
-                fetch(`/api/raster/hotspots?path=${encodeURIComponent(targetPath)}&band=${activeBand}&percentile=${ctx.percentile}`)
-                  .then((r) => r.json())
-                  .then((d) => {
-                    if (d?.ok && typeof d.threshold === 'number') {
-                      handleMaskRangeChange(d.threshold, null);
-                      setScientificResult({ kind: 'hotspots', ...d });
-                    } else {
-                      setScientificResult({ kind: 'error', message: d?.error || 'Could not compute percentile threshold.' });
-                    }
-                  })
-                  .catch(() => setScientificResult({ kind: 'error', message: 'Threshold calculation failed.' }));
-              } else {
-                const mn = typeof ctx.min === 'number' ? ctx.min : null;
-                const mx = typeof ctx.max === 'number' ? ctx.max : null;
-                handleMaskRangeChange(mn, mx);
-              }
-              break;
-            }
-            case 'draw_profile':
-              setExplainMode(false);
-              setAoiMode(false);
-              setProfileDrawMode(true);
-              setScientificResult({
-                kind: 'loading',
-                label: 'Click 2 points on the globe to sample a cross-section profile...',
-              });
-              break;
-            case 'find_hotspots': {
-              const targetPath = primaryLayerPath || activeLayersRef.current[0]?.fullPath;
-              if (!targetPath) break;
-              const pct = typeof ctx.percentile === 'number' ? ctx.percentile : 95;
-              setScientificResult({ kind: 'loading', label: `Detecting extreme clusters (≥ p${pct})...` });
-              fetch(`/api/raster/hotspots?path=${encodeURIComponent(targetPath)}&band=${activeBand}&percentile=${pct}`)
-                .then((r) => r.json())
-                .then((d) => {
-                  if (d?.ok) setScientificResult({ kind: 'hotspots', ...d });
-                  else setScientificResult({ kind: 'error', message: d?.error || 'Hotspot detection failed.' });
-                })
-                .catch(() => setScientificResult({ kind: 'error', message: 'Hotspot detection failed.' }));
-              break;
-            }
-            case 'analyze_aoi': {
-              if (!selectedBbox) {
-                pendingAoiRef.current = true;
-                setAoiMode(true);
-                setScientificResult({
-                  kind: 'loading',
-                  label: 'Box tool is active — drag a rectangle on the globe; zonal statistics run automatically when you release.',
-                });
-                break;
-              }
-              runZonalForBbox(selectedBbox);
-              break;
-            }
-            case 'run_analysis':
-            case 'evaluate_recipe': {
-              const title = String(ctx.title || 'Analysis');
-              const nextExpr = String(ctx.expr || '');
-              const rawLayers = ctx.layers;
-              let layersParam = '';
-              if (typeof rawLayers === 'string') {
-                layersParam = rawLayers;
-              } else if (rawLayers && typeof rawLayers === 'object') {
-                layersParam = Object.entries(rawLayers)
-                  .map(([k, v]) => `${k}=${v}`)
-                  .join(';');
-              }
-              const qs = new URLSearchParams({
-                task_id: activeTaskId,
-                title,
-                layers: layersParam,
-                expr: nextExpr,
-                group_by: String(ctx.group_by || ''),
-                unit: String(ctx.unit || ''),
-              });
-              setScientificResult((prev) =>
-                prev && prev.kind === 'recipe' && prev.title === title
-                  ? { ...prev, expr: nextExpr, isRunning: true, runError: null }
-                  : { kind: 'loading', label: `Running: ${title}` }
-              );
-              fetch(`/api/analysis/run?${qs.toString()}`)
-                .then((r) => r.json())
-                .then((d) => {
-                  if (d?.ok) {
-                    setScientificResult({ ...d, result_kind: d.kind, kind: 'recipe', isRunning: false, runError: null });
-                    setAnalysisOverlay(d.overlay || null);
-                  } else {
-                    setScientificResult((prev) =>
-                      prev && prev.kind === 'recipe' && prev.title === title
-                        ? { ...prev, isRunning: false, runError: d?.error || 'Expression evaluation failed.' }
-                        : { kind: 'error', message: d?.error || 'Analysis failed.' }
-                    );
-                  }
-                })
-                .catch(() =>
-                  setScientificResult((prev) =>
-                    prev && prev.kind === 'recipe' && prev.title === title
-                      ? { ...prev, isRunning: false, runError: 'Analysis request failed.' }
-                      : { kind: 'error', message: 'Analysis request failed.' }
-                  )
-                );
-              break;
-            }
-            case 'spatial_autocorr': {
-              const targetPath = primaryLayerPath || activeLayersRef.current[0]?.fullPath;
-              if (!targetPath) break;
-              setScientificResult({ kind: 'loading', label: "Running Local Moran's I (LISA) permutation test..." });
-              fetch(`/api/raster/spatial_autocorr?path=${encodeURIComponent(targetPath)}&band=${activeBand}&alpha=0.05`)
-                .then((r) => r.json())
-                .then((d) => {
-                  if (d?.ok) setScientificResult({ kind: 'lisa', ...d });
-                  else setScientificResult({ kind: 'error', message: d?.error || "Moran's I calculation failed." });
-                })
-                .catch(() => setScientificResult({ kind: 'error', message: "Moran's I calculation failed." }));
-              break;
-            }
-            case 'temporal_anomaly': {
-              setScientificResult({ kind: 'loading', label: 'Computing annualized velocity & z-score anomalies...' });
-              fetch(`/api/tasks/${encodeURIComponent(activeTaskId)}/temporal_anomaly`)
-                .then((r) => r.json())
-                .then((d) => {
-                  if (d?.ok) setScientificResult({ kind: 'temporal_anomaly', ...d });
-                  else setScientificResult({ kind: 'error', message: d?.error || 'Temporal anomaly analysis failed.' });
-                })
-                .catch(() => setScientificResult({ kind: 'error', message: 'Temporal anomaly analysis failed.' }));
-              break;
-            }
-            case 'compare_layers': {
-              const tifs = workspaceOutputs
-                .map((art) => getArtifactMeta(art, activeTaskId))
-                .filter((m) => m.isTiff);
-              const resolveTif = (p?: string | null) => {
-                if (!p) return null;
-                const match = tifs.find(
-                  (t) =>
-                    t.fullPath === p ||
-                    t.filename === p ||
-                    t.fullPath.endsWith('/' + p) ||
-                    t.fullPath.endsWith('\\' + p)
-                );
-                return match?.fullPath || p;
-              };
-              let pathA =
-                resolveTif(typeof ctx.path_a === 'string' ? ctx.path_a : (primaryLayerPath || undefined)) ||
-                tifs.find((t) => !t.filename.toLowerCase().includes('rgb'))?.fullPath ||
-                tifs[0]?.fullPath;
-              let pathB =
-                resolveTif(typeof ctx.path_b === 'string' ? ctx.path_b : undefined) ||
-                tifs.find((t) => t.fullPath !== pathA && !t.filename.toLowerCase().includes('rgb'))?.fullPath ||
-                tifs.find((t) => t.fullPath !== pathA)?.fullPath;
-              if (!pathA || !pathB || pathA === pathB) {
-                setScientificResult({
-                  kind: 'error',
-                  message: 'Need at least 2 distinct GeoTIFF layers in this workspace to compare.',
-                });
-                break;
-              }
-              const nameA = pathA.split('/').pop()?.split('\\').pop();
-              const nameB = pathB.split('/').pop()?.split('\\').pop();
-              setScientificResult({
-                kind: 'loading',
-                label: `Comparing ${nameA} → ${nameB}...`,
-              });
-              fetch(
-                `/api/raster/diff_stats?path_a=${encodeURIComponent(pathA)}&path_b=${encodeURIComponent(
-                  pathB
-                )}`
-              )
-                .then((r) => r.json())
-                .then((d) => {
-                  if (d?.ok) setScientificResult({ kind: 'diff', ...d, path_a: pathA, path_b: pathB });
-                  else setScientificResult({ kind: 'error', message: d?.error || 'Layer comparison failed.' });
-                })
-                .catch(() => setScientificResult({ kind: 'error', message: 'Layer comparison failed.' }));
-              break;
-            }
-          }
-        }}
-        rightTopContent={
-          showInspector || activeLayers.length > 0 || workspaceOutputs.length > 0 || overlayError ? (
-            <>
+      {/* Right-Side Floating Panel: Metadata Inspector + Analysis Overlays */}
+      {(showInspector || activeLayers.length > 0 || workspaceOutputs.length > 0 || overlayError) && (
+        <div className="absolute top-[52px] right-4 bottom-3 w-[clamp(276px,21vw,332px)] z-20 pointer-events-none flex flex-col gap-2 overflow-y-auto no-scrollbar pb-1">
               {/* Floating Metadata Inspector Card */}
               {showInspector && (
                 <div className="w-full bg-card border border-border rounded-lg p-3 text-[11px] text-muted-foreground shadow-2xl pointer-events-auto shrink-0">
@@ -2168,10 +1344,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                     })()}
                 </div>
               )}
-            </>
-          ) : null
-        }
-      />
+        </div>
+      )}
     </div>
   );
 });

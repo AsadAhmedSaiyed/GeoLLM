@@ -50,7 +50,7 @@ async def lifespan(app: FastAPI):
         cleanup_task.cancel()
         global _server_shutting_down
         _server_shutting_down = True
-        print("[GeoLLM] Server shutdown initiated — terminating sub-agents...", flush=True)
+        print("[GeoLLM] Server shutdown initiated â€” terminating sub-agents...", flush=True)
         task_manager.cancel_all()
         try:
             from harness.executor import release_all_containers
@@ -570,7 +570,7 @@ async def stream_task(task_id: str, request: Request):
 
 @app.get("/api/tasks/{task_id}/events")
 async def get_task_events(task_id: str, since_id: int = 0):
-    """Non-blocking JSON batch endpoint for task events — never holds an HTTP/1.1 connection open."""
+    """Non-blocking JSON batch endpoint for task events â€” never holds an HTTP/1.1 connection open."""
     ts = task_manager.get_task(task_id)
     if not ts:
         return JSONResponse({"error": f"Unknown task: {task_id}"}, status_code=404)
@@ -641,13 +641,8 @@ async def reset_task(task_id: str):
                 events_file.unlink()
             except Exception:
                 pass
-        # Ensure 3D visualization and dynamic A2UI HUD caches are purged on slot reset
-        try:
-            from harness.a2ui_engine import clear_workspace_hud_cache
-            clear_workspace_hud_cache(task_id)
-        except Exception:
-            pass
-        for fname in ("terrain_3d.json", "lidar_3d.json", "orthophoto.png"):
+        # Ensure 3D visualization caches are purged on slot reset
+        for fname in ("terrain_3d.json", "lidar_3d.json", "orthophoto.png", "ui_definition.json"):
             for f in ws_path.rglob(fname):
                 if f.is_file():
                     try:
@@ -1045,7 +1040,7 @@ def _enrich_answer_with_openui(run_dir: Optional[str], answer: Optional[str], qu
 
     def _fmt_label(k: str) -> str:
         s = re.sub(r"[_-]+", " ", str(k)).strip()
-        s = re.sub(r"\b(km2|m2|ha|pct|deg|m)\b", lambda m: {"km2": "(km²)", "m2": "(m²)", "ha": "(ha)", "pct": "(%)", "deg": "(°)", "m": "(m)"}[m.group(1)], s, flags=re.I)
+        s = re.sub(r"\b(km2|m2|ha|pct|deg|m)\b", lambda m: {"km2": "(kmÂ²)", "m2": "(mÂ²)", "ha": "(ha)", "pct": "(%)", "deg": "(Â°)", "m": "(m)"}[m.group(1)], s, flags=re.I)
         return s[:1].upper() + s[1:] if s else "Metric"
 
     def _fmt_num(v: Any) -> str:
@@ -1099,7 +1094,7 @@ def _enrich_answer_with_openui(run_dir: Optional[str], answer: Optional[str], qu
             if isinstance(obs, dict) and "date" in obs and "water_area_km2" in obs:
                 chart_labels.append(str(obs["date"]))
                 chart_values.append(round(float(obs["water_area_km2"]), 2))
-                chart_metric_name = "Water Area (km²)"
+                chart_metric_name = "Water Area (kmÂ²)"
     elif isinstance(rjson.get("buildings"), list) and len(rjson["buildings"]) >= 2:
         for b in rjson["buildings"][:8]:
             if isinstance(b, dict) and "id" in b:
@@ -1773,442 +1768,6 @@ class ExplainPixelPayload(BaseModel):
     band: int = 1
 
 
-class AgUiHudRequest(BaseModel):
-    task_id: str
-    path: Optional[str] = ""
-    band: int = 1
-    vw: int = 1440
-    vh: int = 900
-    force_refresh: bool = False
-
-
-@app.post("/api/ag-ui/hud")
-async def stream_ag_ui_hud(req: AgUiHudRequest):
-    """
-    Official AG-UI Protocol SSE endpoint (`ag-ui-protocol` EventEncoder) streaming
-    dynamically LLM-authored A2UI v0.9 wire messages (`a2ui-agent-sdk`) for the
-    3 perimeter Bento zones around the 3D Globe (`globe_left`, `globe_bottom`, `globe_right`).
-    """
-    import uuid
-    from ag_ui.core import (
-        CustomEvent,
-        EventType,
-        RunErrorEvent,
-        RunFinishedEvent,
-        RunStartedEvent,
-        StateSnapshotEvent,
-    )
-    from ag_ui.encoder import EventEncoder
-    from harness.a2ui_engine import generate_a2ui_hud
-    from harness.evidence_collector import resolve_primary_workspace_raster
-    from harness.workspace import load_conversation
-
-    encoder = EventEncoder()
-    run_id = f"hud_{uuid.uuid4().hex[:10]}"
-    thread_id = req.task_id
-
-    async def event_stream():
-        yield encoder.encode(
-            RunStartedEvent(
-                type=EventType.RUN_STARTED,
-                thread_id=thread_id,
-                run_id=run_id,
-            )
-        )
-        try:
-            ts = task_manager.get_task(req.task_id)
-            run_dir_str = (
-                (ts.state.get("run_dir") if ts else None)
-                or (ts.result.get("run_dir") if (ts and isinstance(ts.result, dict)) else None)
-                or str(RUNS_DIR / req.task_id)
-            )
-            run_dir = Path(run_dir_str)
-            user_question = (
-                (getattr(ts, "question", "") if ts else "")
-                or (ts.state.get("question") if ts else "")
-                or ""
-            )
-            conv_turns = (
-                (getattr(ts, "chat_messages", None) if ts else None)
-                or (ts.state.get("conversation_turns") if ts else None)
-                or load_conversation(req.task_id, runs_dir=RUNS_DIR)
-                or []
-            )
-
-            eff_path = (req.path or "").strip()
-            p = resolve_raster_path(eff_path) if eff_path else None
-            if p and p.exists():
-                try:
-                    if not p.resolve().is_relative_to(run_dir.resolve()):
-                        p = None
-                except Exception:
-                    p = None
-            if not p or not p.exists():
-                p = await asyncio.to_thread(resolve_primary_workspace_raster, run_dir)
-                if p and p.exists():
-                    try:
-                        eff_path = p.relative_to(APP_DIR).as_posix()
-                    except ValueError:
-                        eff_path = str(p)
-
-            if not p or not p.exists():
-                yield encoder.encode(
-                    RunErrorEvent(
-                        type=EventType.RUN_ERROR,
-                        message=f"No geospatial raster outputs available yet in workspace {req.task_id}",
-                    )
-                )
-                return
-
-            stats_resp = await get_raster_stats(path=eff_path, band=req.band)
-            stats_data = json.loads(stats_resp.body)
-            if not stats_data.get("ok"):
-                yield encoder.encode(
-                    RunErrorEvent(
-                        type=EventType.RUN_ERROR,
-                        message=str(stats_data.get("error") or "Failed to read raster stats"),
-                    )
-                )
-                return
-
-            hud = await asyncio.to_thread(
-                generate_a2ui_hud,
-                req.task_id,
-                run_dir,
-                p,
-                eff_path,
-                stats_data,
-                req.band,
-                req.vw,
-                req.vh,
-                user_question,
-                conv_turns,
-                req.force_refresh,
-                list(ts.files or []) if ts else None,
-            )
-
-            # 1. Official AG-UI StateSnapshotEvent carrying live data model
-            yield encoder.encode(
-                StateSnapshotEvent(
-                    type=EventType.STATE_SNAPSHOT,
-                    snapshot=hud["data_model"],
-                )
-            )
-            # 2. Progressive AG-UI CustomEvents: stream each widget surface incrementally
-            layout_plan = hud.get("layout_plan") or (hud.get("meta") or {}).get("layout_plan") or []
-            all_msgs = hud.get("wire_messages") or []
-            if layout_plan and all_msgs:
-                # Group wire messages by surfaceId so each widget renders as it streams in
-                by_surface: Dict[str, List[Dict[str, Any]]] = {}
-                for m in all_msgs:
-                    sid = (
-                        (m.get("createSurface") or {}).get("surfaceId")
-                        or (m.get("updateComponents") or {}).get("surfaceId")
-                        or (m.get("updateDataModel") or {}).get("surfaceId")
-                        or ""
-                    )
-                    if sid:
-                        by_surface.setdefault(sid, []).append(m)
-
-                yield encoder.encode(
-                    CustomEvent(
-                        type=EventType.CUSTOM,
-                        name="a2ui_layout_plan",
-                        value={
-                            "catalogId": hud["catalogId"],
-                            "layout_plan": layout_plan,
-                            "meta": hud["meta"],
-                        },
-                    )
-                )
-                for item in layout_plan:
-                    sid = item.get("surfaceId", "")
-                    s_msgs = by_surface.get(sid)
-                    if not s_msgs:
-                        continue
-                    yield encoder.encode(
-                        CustomEvent(
-                            type=EventType.CUSTOM,
-                            name="a2ui_messages",
-                            value={
-                                "catalogId": hud["catalogId"],
-                                "surfaceId": sid,
-                                "messages": s_msgs,
-                                "meta": hud["meta"],
-                            },
-                        )
-                    )
-            else:
-                yield encoder.encode(
-                    CustomEvent(
-                        type=EventType.CUSTOM,
-                        name="a2ui_messages",
-                        value={
-                            "catalogId": hud["catalogId"],
-                            "messages": all_msgs,
-                            "meta": hud["meta"],
-                        },
-                    )
-                )
-            yield encoder.encode(
-                RunFinishedEvent(
-                    type=EventType.RUN_FINISHED,
-                    thread_id=thread_id,
-                    run_id=run_id,
-                )
-            )
-        except Exception as e:
-            yield encoder.encode(
-                RunErrorEvent(
-                    type=EventType.RUN_ERROR,
-                    message=str(e),
-                )
-            )
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-@app.get("/api/ag-ui/file_data")
-async def get_ag_ui_file_data(task_id: str, path: str = "", band: int = 1):
-    """
-    Fast, zero-LLM endpoint returning ONLY the live `data_model` and file metadata for
-    the selected GeoTIFF file. Switching files in Analysis Overlays calls this instead
-    of re-invoking OpenRouter.
-    """
-    from harness.a2ui_engine import build_active_file_data_model
-    from harness.evidence_collector import resolve_primary_workspace_raster
-    from harness.workspace import load_conversation
-
-    try:
-        ts = task_manager.get_task(task_id)
-        run_dir_str = (
-            (ts.state.get("run_dir") if ts else None)
-            or (ts.result.get("run_dir") if (ts and isinstance(ts.result, dict)) else None)
-            or str(RUNS_DIR / task_id)
-        )
-        run_dir = Path(run_dir_str)
-        user_question = (
-            (getattr(ts, "question", "") if ts else "")
-            or (ts.state.get("question") if ts else "")
-            or ""
-        )
-        conv_turns = (
-            (getattr(ts, "chat_messages", None) if ts else None)
-            or (ts.state.get("conversation_turns") if ts else None)
-            or load_conversation(task_id, runs_dir=RUNS_DIR)
-            or []
-        )
-
-        eff_path = (path or "").strip()
-        p = resolve_raster_path(eff_path) if eff_path else None
-        if p and p.exists():
-            try:
-                if not p.resolve().is_relative_to(run_dir.resolve()):
-                    p = None
-            except Exception:
-                p = None
-        if not p or not p.exists():
-            p = await asyncio.to_thread(resolve_primary_workspace_raster, run_dir)
-            if p and p.exists():
-                try:
-                    eff_path = p.relative_to(APP_DIR).as_posix()
-                except ValueError:
-                    eff_path = str(p)
-        if not p or not p.exists():
-            return JSONResponse({"ok": False, "error": "Raster file not found"}, status_code=404)
-
-        stats_resp = await get_raster_stats(path=eff_path, band=band)
-        stats_data = json.loads(stats_resp.body)
-        if not stats_data.get("ok"):
-            return JSONResponse({"ok": False, "error": stats_data.get("error", "Stats failed")}, status_code=400)
-
-        payload = await asyncio.to_thread(
-            build_active_file_data_model,
-            task_id,
-            run_dir,
-            p,
-            eff_path,
-            stats_data,
-            band,
-            user_question,
-            conv_turns,
-            list(ts.files or []) if ts else None,
-        )
-        return JSONResponse(payload, status_code=200)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
-
-
-class AgUiDashboardRequest(BaseModel):
-    file_path: Optional[str] = ""
-    band: int = 1
-    force_refresh: bool = False
-
-
-@app.post("/api/ag-ui/dashboard/{task_id}")
-async def stream_ag_ui_scientific_dashboard(task_id: str, req: AgUiDashboardRequest):
-    """
-    Dedicated, full-screen, file-specific, 100% LLM-generated A2UI v0.9 + AG-UI SSE
-    Scientific Dashboard endpoint (no 3D globe). Dynamically adapts per task AND per selected file.
-    """
-    import uuid
-    from ag_ui.core import (
-        CustomEvent,
-        EventType,
-        RunErrorEvent,
-        RunFinishedEvent,
-        RunStartedEvent,
-        StateSnapshotEvent,
-    )
-    from ag_ui.encoder import EventEncoder
-    from harness.a2ui_dashboard import generate_scientific_dashboard
-    from harness.evidence_collector import resolve_primary_workspace_raster
-    from harness.workspace import load_conversation
-
-    encoder = EventEncoder()
-    run_id = f"dash_{uuid.uuid4().hex[:10]}"
-    thread_id = task_id
-
-    async def event_stream():
-        yield encoder.encode(
-            RunStartedEvent(type=EventType.RUN_STARTED, thread_id=thread_id, run_id=run_id)
-        )
-        try:
-            ts = task_manager.get_task(task_id)
-            run_dir_str = (
-                (ts.state.get("run_dir") if ts else None)
-                or (ts.result.get("run_dir") if (ts and isinstance(ts.result, dict)) else None)
-                or str(RUNS_DIR / task_id)
-            )
-            run_dir = Path(run_dir_str)
-            user_question = (
-                (getattr(ts, "question", "") if ts else "")
-                or (ts.state.get("question") if ts else "")
-                or ""
-            )
-            conv_turns = (
-                (getattr(ts, "chat_messages", None) if ts else None)
-                or (ts.state.get("conversation_turns") if ts else None)
-                or load_conversation(task_id, runs_dir=RUNS_DIR)
-                or []
-            )
-
-            eff_path = (req.file_path or "").strip()
-            p = resolve_raster_path(eff_path) if eff_path else None
-            if p and p.exists():
-                try:
-                    if not p.resolve().is_relative_to(run_dir.resolve()):
-                        p = None
-                except Exception:
-                    p = None
-            if not p or not p.exists():
-                p = await asyncio.to_thread(resolve_primary_workspace_raster, run_dir)
-                if p and p.exists():
-                    try:
-                        eff_path = p.relative_to(APP_DIR).as_posix()
-                    except ValueError:
-                        eff_path = str(p)
-
-            if not p or not p.exists():
-                yield encoder.encode(
-                    RunErrorEvent(
-                        type=EventType.RUN_ERROR,
-                        message=f"No geospatial raster outputs available yet in workspace {task_id}",
-                    )
-                )
-                return
-
-            stats_resp = await get_raster_stats(path=eff_path, band=req.band)
-            stats_data = json.loads(stats_resp.body)
-            if not stats_data.get("ok"):
-                yield encoder.encode(
-                    RunErrorEvent(
-                        type=EventType.RUN_ERROR,
-                        message=str(stats_data.get("error") or "Failed to read raster stats"),
-                    )
-                )
-                return
-
-            dash = await asyncio.to_thread(
-                generate_scientific_dashboard,
-                task_id,
-                run_dir,
-                p,
-                eff_path,
-                stats_data,
-                req.band,
-                user_question,
-                conv_turns,
-                req.force_refresh,
-                list(ts.files or []) if ts else None,
-            )
-
-            yield encoder.encode(
-                StateSnapshotEvent(type=EventType.STATE_SNAPSHOT, snapshot=dash["data_model"])
-            )
-
-            layout_plan = dash.get("layout_plan") or []
-            all_msgs = dash.get("wire_messages") or []
-            by_surface: Dict[str, List[Dict[str, Any]]] = {}
-            for m in all_msgs:
-                sid = (
-                    (m.get("createSurface") or {}).get("surfaceId")
-                    or (m.get("updateComponents") or {}).get("surfaceId")
-                    or (m.get("updateDataModel") or {}).get("surfaceId")
-                    or ""
-                )
-                if sid:
-                    by_surface.setdefault(sid, []).append(m)
-
-            yield encoder.encode(
-                CustomEvent(
-                    type=EventType.CUSTOM,
-                    name="a2ui_dashboard_layout",
-                    value={
-                        "catalogId": dash["catalogId"],
-                        "layout_plan": layout_plan,
-                        "meta": dash["meta"],
-                    },
-                )
-            )
-            for item in layout_plan:
-                sid = item.get("surfaceId", "")
-                s_msgs = by_surface.get(sid)
-                if not s_msgs:
-                    continue
-                yield encoder.encode(
-                    CustomEvent(
-                        type=EventType.CUSTOM,
-                        name="a2ui_messages",
-                        value={
-                            "catalogId": dash["catalogId"],
-                            "surfaceId": sid,
-                            "messages": s_msgs,
-                            "meta": dash["meta"],
-                        },
-                    )
-                )
-            yield encoder.encode(
-                RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=thread_id, run_id=run_id)
-            )
-        except Exception as e:
-            yield encoder.encode(RunErrorEvent(type=EventType.RUN_ERROR, message=str(e)))
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
-    )
-
-
 @app.get("/api/tasks/{task_id}/file_hud")
 async def get_task_file_hud(task_id: str, path: str, band: int = 1):
     """
@@ -2258,13 +1817,13 @@ async def get_task_file_hud(task_id: str, path: str, band: int = 1):
             if rjson:
                 break
 
-        vision_verdict = "Verified ✓"
+        vision_verdict = "Verified âœ“"
         rev_file = run_dir / "vision_revision.json"
         if rev_file.is_file():
             try:
                 rv = json.loads(rev_file.read_text(encoding="utf-8"))
                 if rv.get("unfixed"):
-                    vision_verdict = "Review Flagged ⚠"
+                    vision_verdict = "Review Flagged âš "
             except Exception:
                 pass
 
@@ -2425,7 +1984,7 @@ async def get_task_file_hud(task_id: str, path: str, band: int = 1):
             non_bg = [c for c in enriched_classes if int(c["value"]) != 0]
             top_cls = max(non_bg or enriched_classes, key=lambda c: float(c.get("pct", 0)))
             hero_val = f"{top_cls.get('pct', 0)}%"
-            hero_sub = f"{top_cls['label']} · Dominant Class"
+            hero_sub = f"{top_cls['label']} Â· Dominant Class"
         else:
             hero_val = f"{_fmt_n(s.get('mean', 0))}{unit_suffix}"
             hero_sub = f"Mean Value ({_fmt_n(s.get('min', 0))} to {_fmt_n(s.get('max', 0))}{unit_suffix})"
@@ -2470,7 +2029,7 @@ async def get_task_file_hud(task_id: str, path: str, band: int = 1):
             sep_idx = max(cut.rfind(" "), cut.rfind("/"), cut.rfind("-"))
             if sep_idx >= max(4, max_len // 2):
                 cut = cut[:sep_idx].rstrip(" -/,")
-            return f"{cut}…"
+            return f"{cut}â€¦"
 
         # Card 3: Distribution / Class Share Chart
         if is_classified and enriched_classes:
@@ -2496,12 +2055,12 @@ async def get_task_file_hud(task_id: str, path: str, band: int = 1):
         xai_rows = [
             {"left": "Method", "right": _smart_label(xai_info["formula"], 64)},
             {"left": "Threshold", "right": _smart_label(xai_info["threshold"], 48)},
-            {"left": "Grid / CRS", "right": f"{res_m} m · {xai_info['crs']}"},
-            {"left": "Confidence", "right": f"{xai_info['confidence']} · {vision_verdict}"},
+            {"left": "Grid / CRS", "right": f"{res_m} m Â· {xai_info['crs']}"},
+            {"left": "Confidence", "right": f"{xai_info['confidence']} Â· {vision_verdict}"},
         ]
         card4_ui = "\n".join([
             "root = Card([hdr, elist, note])",
-            'hdr = InlineHeader("Explainable AI · Provenance", "How this output file was derived")',
+            'hdr = InlineHeader("Explainable AI Â· Provenance", "How this output file was derived")',
             f'elist = EntityList({json.dumps(xai_rows)}, "small")',
             f'note = Callout("info", "Scientific Caveat", "{_esc(xai_info["limitation"])}")',
         ])
@@ -2843,7 +2402,7 @@ async def get_raster_stats(path: str, band: int = 1):
                                 if f_c in base_single_digits and t_c in base_single_digits:
                                     fl = _re.sub(r"\s+proxy$", "", base_single_digits[f_c], flags=_re.I).strip()
                                     tl = _re.sub(r"\s+proxy$", "", base_single_digits[t_c], flags=_re.I).strip()
-                                    class_map[u] = f"{fl} → {tl}"
+                                    class_map[u] = f"{fl} â†’ {tl}"
 
                     # Standard ESRI D8 power-of-2 flow direction codes (0, 1, 2, 4, 8, 16, 32, 64, 128)
                     _D8_MAP = {
@@ -2931,14 +2490,14 @@ async def get_raster_stats(path: str, band: int = 1):
                                             tc = int(m_tr1.group(1)) * 10 + int(m_tr1.group(3))
                                             fl = _re.sub(r"\s+proxy$", "", m_tr1.group(2).strip(), flags=_re.I)
                                             tl = _re.sub(r"\s+proxy$", "", m_tr1.group(4).strip(), flags=_re.I)
-                                            int_str_map[tc] = f"{fl} → {tl}"
+                                            int_str_map[tc] = f"{fl} â†’ {tl}"
                                         else:
                                             m_tr2 = _re.match(r"^(\d+)_to_(\d+)$", str(k).strip())
                                             if m_tr2 and ("from" in v or "to" in v):
                                                 tc = int(m_tr2.group(1)) * 10 + int(m_tr2.group(2))
                                                 fl = str(v.get("from", m_tr2.group(1))).split("(")[0].strip()
                                                 tl = str(v.get("to", m_tr2.group(2))).split("(")[0].strip()
-                                                int_str_map[tc] = f"{fl} → {tl}"
+                                                int_str_map[tc] = f"{fl} â†’ {tl}"
                                 if len(int_str_map) >= 2:
                                     overlap = len(unique_int_set & int_str_map.keys())
                                     if overlap > 0:
@@ -3196,7 +2755,7 @@ async def get_raster_filtered_stats(
                     active_share = round(float(s_mean) * 100.0, 1)
                     base_share = round(float(base_mean) * 100.0, 1)
                     active_ha = round(area_ha * float(s_mean), 2)
-                    area_lbl = f"{active_ha / 100.0:.2f} km²" if active_ha >= 1000 else f"{active_ha:.1f} ha"
+                    area_lbl = f"{active_ha / 100.0:.2f} kmÂ²" if active_ha >= 1000 else f"{active_ha:.1f} ha"
                     delta_pp = round(active_share - base_share, 1)
                     interpretation = (
                         f"{layer_title} covers {active_share}% ({area_lbl}) of this zone "
@@ -3214,10 +2773,10 @@ async def get_raster_filtered_stats(
                         tier = "Near-baseline background signature"
                     interpretation = (
                         f"{tier} for {layer_title}: zone mean {s_mean}{u_sfx} vs regional baseline {round(base_mean, 4)}{u_sfx} "
-                        f"({z_val:+.2f}σ; 90th percentile = {s_p90}{u_sfx})."
+                        f"({z_val:+.2f}Ïƒ; 90th percentile = {s_p90}{u_sfx})."
                     )
                     if volume_m3 is not None and volume_m3 > 0:
-                        vol_lbl = f"{volume_m3 / 1_000_000.0:.2f}M m³" if volume_m3 >= 1_000_000 else f"{volume_m3:,.0f} m³"
+                        vol_lbl = f"{volume_m3 / 1_000_000.0:.2f}M mÂ³" if volume_m3 >= 1_000_000 else f"{volume_m3:,.0f} mÂ³"
                         interpretation += f" Integrated physical volume: {vol_lbl}."
 
             # Compute WGS84 bbox of the analyzed window
@@ -3585,7 +3144,7 @@ async def get_raster_hotspots(
                 area_ha = round((npx * scale_ratio * pixel_area_m2) / 10000.0, 2)
                 items.append({
                     "id": f"hotspot_{idx + 1}",
-                    "label": f"Cluster #{idx + 1} ({lat_v:.3f}°, {lon_v:.3f}°) · peak {peak:.2f}",
+                    "label": f"Cluster #{idx + 1} ({lat_v:.3f}Â°, {lon_v:.3f}Â°) Â· peak {peak:.2f}",
                     "value": area_ha,
                     "unit": "ha",
                     "lat": round(float(lat_v), 5),
@@ -3660,7 +3219,7 @@ async def get_raster_diff_stats(path_a: str, path_b: str, band_a: int = 1, band_
             loss_ha = round((int(np.count_nonzero(diff < -1e-6)) * scale_ratio * pixel_area_m2) / 10000.0, 2)
             disagree_pct = round((int(np.count_nonzero(np.abs(diff) > 1e-6)) / max(1, va.size)) * 100.0, 1)
 
-            # Check if categorical / discrete (zero hardcoding — reads real class labels from GeoTIFF / result.json)
+            # Check if categorical / discrete (zero hardcoding â€” reads real class labels from GeoTIFF / result.json)
             from harness.analysis_engine import _class_labels
 
             u_a = np.unique(va)
@@ -3689,7 +3248,7 @@ async def get_raster_diff_stats(path_a: str, path_b: str, band_a: int = 1, band_
                 loss_10 = int(np.count_nonzero((va == 1) & (vb == 0)))
                 gain_01 = int(np.count_nonzero((va == 0) & (vb == 1)))
                 both_0 = int(np.count_nonzero((va == 0) & (vb == 0)))
-                transitions_title = f"Class Transition Matrix ({name_a_clean} → {name_b_clean})"
+                transitions_title = f"Class Transition Matrix ({name_a_clean} â†’ {name_b_clean})"
                 transitions = [
                     {
                         "label": f"Persistent {lbl_1}",
@@ -3698,13 +3257,13 @@ async def get_raster_diff_stats(path_a: str, path_b: str, band_a: int = 1, band_
                         "color": "#38bdf8",
                     },
                     {
-                        "label": f"Loss ({lbl_1} → {lbl_0})",
+                        "label": f"Loss ({lbl_1} â†’ {lbl_0})",
                         "ha": _ha(loss_10),
                         "pct": round(100.0 * loss_10 / tot, 1),
                         "color": "#f43f5e",
                     },
                     {
-                        "label": f"Gain ({lbl_0} → {lbl_1})",
+                        "label": f"Gain ({lbl_0} â†’ {lbl_1})",
                         "ha": _ha(gain_01),
                         "pct": round(100.0 * gain_01 / tot, 1),
                         "color": "#2dd4bf",
@@ -3928,7 +3487,7 @@ async def get_raster_spatial_autocorr(path: str, band: int = 1, alpha: float = 0
                     clusters_out.append({
                         "id": f"lisa_{code}_{idx_c + 1}",
                         "kind": kind_lbl,
-                        "label": f"{kind_lbl} #{idx_c + 1} ({lat_v:.3f}°, {lon_v:.3f}°)",
+                        "label": f"{kind_lbl} #{idx_c + 1} ({lat_v:.3f}Â°, {lon_v:.3f}Â°)",
                         "value": area_ha,
                         "unit": "ha",
                         "lat": round(float(lat_v), 5),
