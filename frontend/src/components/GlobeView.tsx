@@ -12,6 +12,8 @@ import {
   ExplainPixelResponse,
 } from '@/types/geospatial';
 import { api } from '@/services/api';
+import { DashboardShell } from '@/components/dashboard/DashboardShell';
+import { useDashboardStore } from '@/stores/useDashboardStore';
 import {
   SquareDashedMousePointer,
   Satellite,
@@ -113,6 +115,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   tasks = {},
   activeTaskId = 'task_1',
   activeWorkspaceName = '',
+  isConsoleOpen = false,
   onOpenStacSearchWithAoi,
   onSendAoiToTask,
   pendingOverlay,
@@ -149,9 +152,130 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   const [probeAllLayers, setProbeAllLayers] = useState<Array<{ file: string; title: string; value: number; unit: string }>>([]);
   const featureFlagMarkerRef = useRef<maplibregl.Marker | null>(null);
   const featurePinnedRef = useRef<boolean>(false);
-  const [analysisOverlay, setAnalysisOverlay] = useState<{ png: string; bbox: number[] } | null>(null);
+  const [analysisOverlay, setAnalysisOverlay] = useState<{
+    png: string;
+    bbox?: number[];
+    coordinates?: [[number, number], [number, number], [number, number], [number, number]];
+  } | null>(null);
+  const tempGlobeOverlay = useDashboardStore((s) => s.tempGlobeOverlay);
 
-  // Render / clear the georeferenced result map of the last analysis recipe on the globe
+  // Sync interactive scientific tool & temporal animation overlays with the 3D MapLibre globe
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const vecSrcId = 'tool-vector-overlay-src';
+    const vecFillId = 'tool-vector-overlay-fill';
+    const vecLineId = 'tool-vector-overlay-line';
+    const vecPtId = 'tool-vector-overlay-pt';
+
+    const clearVectorToolLayers = () => {
+      if (!map) return;
+      if (map.getLayer(vecPtId)) map.removeLayer(vecPtId);
+      if (map.getLayer(vecLineId)) map.removeLayer(vecLineId);
+      if (map.getLayer(vecFillId)) map.removeLayer(vecFillId);
+      if (map.getSource(vecSrcId)) map.removeSource(vecSrcId);
+    };
+
+    if (!tempGlobeOverlay || tempGlobeOverlay.taskId !== activeTaskId) {
+      setAnalysisOverlay(null);
+      clearVectorToolLayers();
+      return;
+    }
+
+    if (tempGlobeOverlay.pngUrl && (tempGlobeOverlay.bounds || tempGlobeOverlay.coordinates)) {
+      setAnalysisOverlay({
+        png: tempGlobeOverlay.pngUrl,
+        bbox: tempGlobeOverlay.bounds,
+        coordinates: tempGlobeOverlay.coordinates,
+      });
+    } else {
+      setAnalysisOverlay(null);
+    }
+
+    clearVectorToolLayers();
+    if (!map || !map.isStyleLoaded()) return;
+
+    const features: any[] = [];
+    if (Array.isArray(tempGlobeOverlay.hotspots) && tempGlobeOverlay.hotspots.length > 0) {
+      for (const h of tempGlobeOverlay.hotspots) {
+        const color = h.color || '#f43f5e';
+        if (Array.isArray(h.bbox) && h.bbox.length >= 4) {
+          const [w, s, e, n] = h.bbox;
+          features.push({
+            type: 'Feature',
+            properties: { color, label: h.label || '' },
+            geometry: {
+              type: 'Polygon',
+              coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+            },
+          });
+        }
+        if (typeof h.lon === 'number' && typeof h.lat === 'number') {
+          features.push({
+            type: 'Feature',
+            properties: { color, label: h.label || '' },
+            geometry: { type: 'Point', coordinates: [h.lon, h.lat] },
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(tempGlobeOverlay.transectLine) && tempGlobeOverlay.transectLine.length === 2) {
+      const [p1, p2] = tempGlobeOverlay.transectLine;
+      features.push({
+        type: 'Feature',
+        properties: { color: '#38bdf8', label: 'Transect' },
+        geometry: { type: 'LineString', coordinates: [p1, p2] },
+      });
+      features.push(
+        {
+          type: 'Feature',
+          properties: { color: '#2dd4bf', label: 'Start' },
+          geometry: { type: 'Point', coordinates: p1 },
+        },
+        {
+          type: 'Feature',
+          properties: { color: '#f59e0b', label: 'End' },
+          geometry: { type: 'Point', coordinates: p2 },
+        }
+      );
+    }
+
+    if (features.length > 0) {
+      map.addSource(vecSrcId, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features },
+      });
+      map.addLayer({
+        id: vecFillId,
+        type: 'fill',
+        source: vecSrcId,
+        filter: ['==', '$type', 'Polygon'],
+        paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.28 },
+      });
+      map.addLayer({
+        id: vecLineId,
+        type: 'line',
+        source: vecSrcId,
+        paint: { 'line-color': ['get', 'color'], 'line-width': 2.5 },
+      });
+      map.addLayer({
+        id: vecPtId,
+        type: 'circle',
+        source: vecSrcId,
+        filter: ['==', '$type', 'Point'],
+        paint: {
+          'circle-radius': 5.5,
+          'circle-color': ['get', 'color'],
+          'circle-stroke-width': 1.5,
+          'circle-stroke-color': '#0b0f17',
+        },
+      });
+    }
+
+    return clearVectorToolLayers;
+  }, [tempGlobeOverlay, activeTaskId]);
+
+  // Render / clear the georeferenced result map of the last analysis recipe or temporal frame on the globe
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map) return;
@@ -163,18 +287,23 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     };
     remove();
     if (!analysisOverlay) return;
-    const [w, s, e, n] = analysisOverlay.bbox;
-    map.addSource(sid, {
-      type: 'image',
-      url: analysisOverlay.png,
-      coordinates: [
+    let coords = analysisOverlay.coordinates;
+    if (!coords && analysisOverlay.bbox && analysisOverlay.bbox.length >= 4) {
+      const [w, s, e, n] = analysisOverlay.bbox;
+      coords = [
         [w, n],
         [e, n],
         [e, s],
         [w, s],
-      ],
+      ];
+    }
+    if (!coords) return;
+    map.addSource(sid, {
+      type: 'image',
+      url: analysisOverlay.png,
+      coordinates: coords,
     });
-    map.addLayer({ id: lid, type: 'raster', source: sid, paint: { 'raster-opacity': 0.85, 'raster-fade-duration': 0 } });
+    map.addLayer({ id: lid, type: 'raster', source: sid, paint: { 'raster-opacity': 0.88, 'raster-fade-duration': 0 } });
     return remove;
   }, [analysisOverlay]);
 
@@ -983,9 +1112,17 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
         </div>
       )}
 
-      {/* Right-Side Floating Panel: Metadata Inspector + Analysis Overlays */}
-      {(showInspector || activeLayers.length > 0 || workspaceOutputs.length > 0 || overlayError) && (
-        <div className="absolute top-[52px] right-4 bottom-3 w-[clamp(276px,21vw,332px)] z-20 pointer-events-none flex flex-col gap-2 overflow-y-auto no-scrollbar pb-1">
+      {/* 3-Region LLM-Planned A2UI v0.9 Scientific Dashboard Around the Central 3D Globe
+          (Left scrollable column, Bottom-Middle 12-col dock, Right scrollable column with Analysis Overlays docked at top) */}
+      <DashboardShell
+        taskId={activeTaskId}
+        hasOutputs={workspaceOutputs.length > 0}
+        isConsoleOpen={Boolean(isConsoleOpen)}
+        primaryLayerPath={primaryLayerPath}
+        activeBand={activeBand}
+        rightColumnTopSlot={
+          (showInspector || activeLayers.length > 0 || workspaceOutputs.length > 0 || overlayError) ? (
+            <>
               {/* Floating Metadata Inspector Card */}
               {showInspector && (
                 <div className="w-full bg-card border border-border rounded-lg p-3 text-[11px] text-muted-foreground shadow-2xl pointer-events-auto shrink-0">
@@ -1344,8 +1481,10 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                     })()}
                 </div>
               )}
-        </div>
-      )}
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 });

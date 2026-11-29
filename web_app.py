@@ -1768,14 +1768,10 @@ class ExplainPixelPayload(BaseModel):
     band: int = 1
 
 
-@app.get("/api/tasks/{task_id}/file_hud")
-async def get_task_file_hud(task_id: str, path: str, band: int = 1):
-    """
-    Dynamically generates file-specific OpenUI Lang cards (Left Dock),
-    real scientific control specifications (Bottom-Right Panel), and Explainable AI (XAI)
-    provenance metadata for any clicked GeoTIFF output in the workspace.
-    Strictly zero hardcoding.
-    """
+# --- AG-UI / A2UI v0.9 DASHBOARD ROUTES ---
+
+
+async def _resolve_task_run_dir_and_question(task_id: str) -> tuple[Path, str, list[str]]:
     ts = task_manager.get_task(task_id)
     run_dir_str = (
         (ts.state.get("run_dir") if ts else None)
@@ -1783,322 +1779,206 @@ async def get_task_file_hud(task_id: str, path: str, band: int = 1):
         or str(RUNS_DIR / task_id)
     )
     run_dir = Path(run_dir_str)
-
-    # First reuse get_raster_stats to get exact validated class labels, units, stats
-    stats_resp = await get_raster_stats(path=path, band=band)
-    stats_data = json.loads(stats_resp.body)
-    if not stats_data.get("ok"):
-        return JSONResponse(stats_data, status_code=stats_resp.status_code)
-
-    def _build_hud_sync():
-        import re
-        import numpy as np
-        import rasterio
-        from rasterio.enums import Resampling
-
-        p = resolve_raster_path(path)
-        if not p or not p.exists():
-            return {"ok": False, "error": f"File not found: {path}"}, 404
-
-        # 1. Load workspace result.json / analysis_summary.json / vision_revision.json
-        rjson: Dict[str, Any] = {}
-        for search_dir in [p.parent, run_dir / "outputs", run_dir / "scratch" / "outputs", run_dir]:
-            if not search_dir.is_dir():
-                continue
-            for fname in ("result.json", "analysis_summary.json"):
-                fp = search_dir / fname
-                if fp.is_file():
-                    try:
-                        loaded = json.loads(fp.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict):
-                            rjson.update(loaded)
-                    except Exception:
-                        pass
-            if rjson:
-                break
-
-        vision_verdict = "Verified âœ“"
-        rev_file = run_dir / "vision_revision.json"
-        if rev_file.is_file():
-            try:
-                rv = json.loads(rev_file.read_text(encoding="utf-8"))
-                if rv.get("unfixed"):
-                    vision_verdict = "Review Flagged âš "
-            except Exception:
-                pass
-
-        # 2. Sample raster for class shares / histogram bins / wavelengths / nodata %
-        with rasterio.open(p) as src:
-            eff_band = min(max(1, band), src.count)
-            band_count = src.count
-            band_descs = [str(d or f"Band {i+1}") for i, d in enumerate(src.descriptions or [])]
-            if len(band_descs) < band_count:
-                band_descs = [f"Band {i+1}" for i in range(band_count)]
-
-            wavelengths_nm: List[Optional[float]] = []
-            for idx_b in range(1, min(band_count, 350) + 1):
-                btags = src.tags(idx_b)
-                wl = btags.get("wavelength") or btags.get("WAVELENGTH")
-                if wl is None and idx_b - 1 < len(band_descs):
-                    m_wl = re.search(r"(\d{3,4}(?:\.\d+)?)\s*nm", band_descs[idx_b - 1], re.I)
-                    if m_wl:
-                        wl = m_wl.group(1)
+    if not run_dir.exists() and (RUNS_DIR / f"task_{task_id}").exists():
+        run_dir = RUNS_DIR / f"task_{task_id}"
+    question = ""
+    ts_files: list[str] = []
+    if ts:
+        question = str(ts.question or ts.state.get("question") or "")
+        if isinstance(ts.files, list):
+            ts_files = [str(x) for x in ts.files]
+    if not question:
+        for meta_file in (
+            run_dir / "task_meta.json",
+            run_dir / "outputs" / "result.json",
+            run_dir / "scratch" / "outputs" / "result.json",
+        ):
+            if meta_file.is_file():
                 try:
-                    wavelengths_nm.append(round(float(wl), 1) if wl is not None else None)
-                except (ValueError, TypeError):
-                    wavelengths_nm.append(None)
+                    md = json.loads(meta_file.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(md, dict):
+                        question = str(md.get("question") or md.get("query") or md.get("summary") or "")
+                        if question:
+                            break
+                except Exception:
+                    pass
+    return run_dir, question, ts_files
 
-            scale = min(1.0, 512 / max(src.height, src.width))
-            sh = max(1, int(src.height * scale))
-            sw = max(1, int(src.width * scale))
-            arr = src.read(eff_band, out_shape=(sh, sw), resampling=Resampling.nearest).astype(np.float32)
-            mask = np.isfinite(arr)
-            if src.nodata is not None:
-                mask &= (arr != src.nodata)
-            total_px = int(arr.size)
-            valid_px = int(np.sum(mask))
-            nodata_pct = round(100.0 * (total_px - valid_px) / max(1, total_px), 1)
-            valid = arr[mask]
 
-            # Resolution estimate in meters
-            res_x = abs(float(src.transform.a))
-            if src.crs and src.crs.is_geographic:
-                res_m = round(res_x * 111320.0, 1)
-            else:
-                res_m = round(res_x, 2)
+@app.api_route("/api/ag-ui/dashboard/{task_id}", methods=["GET", "POST"])
+async def stream_task_scientific_dashboard(
+    task_id: str,
+    request: Request,
+    path: Optional[str] = None,
+    band: int = 1,
+    viewport_tier: str = "desktop",
+    force: bool = False,
+):
+    """
+    Official AG-UI SSE endpoint streaming A2UI v0.9 messages (`createSurface`,
+    `updateComponents`, `updateDataModel`) for the 3 regions around the 3D globe
+    (`region-left`, `region-right`, `region-bottom`).
+    Generated ONCE per task and cached to `runs/<task_id>/dashboard_spec.json`.
+    """
+    from harness.dashboard_planner import generate_or_load_dashboard_plan
+    from harness.evidence_collector import (
+        collect_scientific_evidence,
+        resolve_primary_workspace_raster,
+    )
 
-            src_tags = src.tags()
+    if request.method == "POST":
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                path = body.get("path") or path
+                band = int(body.get("band") or band)
+                viewport_tier = str(body.get("viewport_tier") or viewport_tier)
+                force = bool(body.get("force") if "force" in body else force)
+        except Exception:
+            pass
 
-        is_classified = bool(stats_data.get("is_classified"))
-        raw_classes = list(stats_data.get("classes") or [])
-        s = stats_data.get("stats") or {}
-        units = stats_data.get("units") or ""
-        unit_suffix = f" {units}" if (units and units.lower() != "units") else ""
+    run_dir, question, ts_files = await _resolve_task_run_dir_and_question(task_id)
 
-        # Enrich classes with exact % coverage
-        enriched_classes = []
-        if is_classified and raw_classes and valid.size > 0:
-            for c in raw_classes:
-                cid = int(c["value"])
-                cnt = int(np.sum(valid == cid))
-                pct = round(100.0 * cnt / max(1, valid.size), 1)
-                enriched_classes.append({**c, "pct": pct})
-        else:
-            enriched_classes = raw_classes
+    raster_file: Optional[Path] = resolve_raster_path(path) if path else None
+    if not raster_file or not raster_file.is_file():
+        raster_file = resolve_primary_workspace_raster(run_dir)
 
-        # Compute 8-bin histogram for continuous rasters
-        hist_labels: List[str] = []
-        hist_vals: List[float] = []
-        if not is_classified and valid.size > 0:
-            lo = float(s.get("p02", np.nanmin(valid)))
-            hi = float(s.get("p98", np.nanmax(valid)))
-            if hi <= lo:
-                hi = lo + 1.0
-            clipped = valid[(valid >= lo) & (valid <= hi)]
-            counts, edges = np.histogram(clipped if clipped.size else valid, bins=7)
-            tot_h = max(1, int(np.sum(counts)))
-            for i in range(len(counts)):
-                mid = 0.5 * (edges[i] + edges[i + 1])
-                lbl = f"{mid:.0f}" if abs(mid) >= 10 else f"{mid:.2f}"
-                hist_labels.append(lbl)
-                hist_vals.append(round(100.0 * float(counts[i]) / tot_h, 1))
+    stats_data: Dict[str, Any] = {}
+    rel_path = path or ""
+    if raster_file and raster_file.is_file():
+        try:
+            rel_path = raster_file.resolve().relative_to(APP_DIR.resolve()).as_posix()
+        except Exception:
+            rel_path = raster_file.as_posix()
+        try:
+            stats_resp = await get_raster_stats(path=rel_path, band=band)
+            stats_data = json.loads(stats_resp.body)
+        except Exception:
+            stats_data = {}
+    else:
+        raster_file = run_dir / "outputs" / "virtual_layer.tif"
 
-        # 3. Discover sibling GeoJSON vector overlays for the Scientific Control Panel
-        vectors = []
-        seen_vec = set()
-        for vdir, vprefix in [
-            (run_dir / "outputs", f"/runs/{task_id}/outputs"),
-            (run_dir / "scratch" / "outputs", f"/runs/{task_id}/scratch/outputs"),
-            (run_dir / "staged_inputs", f"/runs/{task_id}/staged_inputs"),
-        ]:
-            if not vdir.is_dir():
-                continue
-            for vp in sorted(vdir.glob("*.geojson")):
-                if vp.name in seen_vec:
-                    continue
-                seen_vec.add(vp.name)
-                label = re.sub(r"[_-]+", " ", vp.stem).strip().title()
-                vectors.append({
-                    "id": f"vec_{vp.stem}",
-                    "name": vp.name,
-                    "label": label,
-                    "url": f"{vprefix}/{vp.name}",
+    async def _sse_generator():
+        def _fmt_sse(ev_dict: Dict[str, Any]) -> str:
+            return f"data: {json.dumps(ev_dict, ensure_ascii=False)}\n\n"
+
+        run_id = f"dash_{task_id}_{int(time.time() * 1000)}"
+        yield _fmt_sse({
+            "type": "RUN_STARTED",
+            "threadId": str(task_id),
+            "runId": run_id,
+        })
+
+        try:
+            evidence = await asyncio.to_thread(
+                collect_scientific_evidence,
+                str(task_id),
+                run_dir,
+                raster_file,
+                rel_path,
+                stats_data,
+                band,
+                ts_files,
+            )
+            plan, a2ui_messages, from_cache = await asyncio.to_thread(
+                generate_or_load_dashboard_plan,
+                str(task_id),
+                run_dir,
+                question,
+                evidence,
+                viewport_tier,
+                force,
+            )
+
+            yield _fmt_sse({
+                "type": "STATE_SNAPSHOT",
+                "snapshot": {
+                    "taskId": str(task_id),
+                    "fromCache": from_cache,
+                    "scientificDomain": plan.scientific_domain,
+                    "domainTheme": plan.domain_theme,
+                    "plan": plan.model_dump(),
+                    "dataModel": evidence["data_model"],
+                    "datasetManifest": evidence["dataset_manifest"],
+                },
+            })
+
+            for msg in a2ui_messages:
+                yield _fmt_sse({
+                    "type": "CUSTOM",
+                    "name": "a2ui.v0_9",
+                    "value": msg,
                 })
 
-        # 4. Extract Explainable AI (XAI) provenance dynamically from result.json + tags
-        method_raw = rjson.get("method") or rjson.get("analyses_performed") or src_tags.get("method") or src_tags.get("classification_method")
-        if isinstance(method_raw, dict):
-            formula_str = str(method_raw.get("index") or method_raw.get("source") or method_raw.get("area_method") or next(iter(method_raw.values()), ""))
-            threshold_str = str(method_raw.get("water_threshold") or method_raw.get("height_threshold_m") or method_raw.get("threshold") or "")
-        elif isinstance(method_raw, list) and method_raw:
-            formula_str = str(method_raw[0])
-            threshold_str = ""
-        else:
-            formula_str = str(method_raw or stats_data.get("artifact_description") or stats_data.get("band_description") or "Derived geospatial raster")
-            threshold_str = ""
+            yield _fmt_sse({
+                "type": "RUN_FINISHED",
+                "threadId": str(task_id),
+                "runId": run_id,
+            })
+        except Exception as exc:
+            yield _fmt_sse({
+                "type": "RUN_ERROR",
+                "message": str(exc),
+            })
 
-        unc = rjson.get("uncertainty") if isinstance(rjson.get("uncertainty"), dict) else {}
-        if not threshold_str:
-            threshold_str = str(unc.get("threshold") or src_tags.get("canopy_height_threshold_m") or "Data-driven")
-        interp = rjson.get("interpretation") if isinstance(rjson.get("interpretation"), dict) else {}
-        confidence = str(rjson.get("confidence") or interp.get("confidence") or unc.get("level") or "Moderate").title()
-        limitations = rjson.get("limitations") or []
-        top_limitation = str(limitations[0]) if (isinstance(limitations, list) and limitations) else (
-            str(limitations) if isinstance(limitations, str) and limitations else "Remote sensing estimate; validate against ground truth."
-        )
+    return StreamingResponse(
+        _sse_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
-        xai_info = {
-            "formula": formula_str[:160],
-            "threshold": threshold_str[:120],
-            "crs": str(stats_data.get("crs") or "EPSG:4326"),
-            "resolution_m": res_m,
-            "confidence": confidence,
-            "vision_verdict": vision_verdict,
-            "limitation": top_limitation[:180],
-            "nodata_pct": nodata_pct,
-        }
 
-        # 5. Build 4 dynamic OpenUI Lang cards specifically for THIS file & workspace
-        def _esc(val: Any) -> str:
-            return str(val or "").replace("\\", "\\\\").replace('"', "'").replace("\n", " ").strip()
+@app.get("/api/ag-ui/dashboard/{task_id}/file_data")
+async def get_task_dashboard_file_data(task_id: str, path: str, band: int = 1):
+    """
+    Instantaneous (<50ms, 0 LLM calls) active-file patch when the user clicks a
+    different GeoTIFF output in Analysis Overlays.
+    """
+    from harness.evidence_collector import collect_active_file_patch
 
-        def _fmt_n(v: Any) -> str:
-            try:
-                fv = float(v)
-                if abs(fv) >= 1000:
-                    return f"{fv:,.1f}"
-                if abs(fv) >= 10:
-                    return f"{fv:.1f}"
-                if abs(fv) >= 0.01:
-                    return f"{fv:.2f}"
-                return "0" if fv == 0 else f"{fv:.3g}"
-            except Exception:
-                return str(v)
-
-        clean_file_title = re.sub(r"[_-]+", " ", p.stem).strip().title()
-        openui_cards: List[Dict[str, str]] = []
-
-        # Card 1: Hero KPI specific to this file
-        if is_classified and enriched_classes:
-            # Pick the most informative non-background class (or largest class)
-            non_bg = [c for c in enriched_classes if int(c["value"]) != 0]
-            top_cls = max(non_bg or enriched_classes, key=lambda c: float(c.get("pct", 0)))
-            hero_val = f"{top_cls.get('pct', 0)}%"
-            hero_sub = f"{top_cls['label']} Â· Dominant Class"
-        else:
-            hero_val = f"{_fmt_n(s.get('mean', 0))}{unit_suffix}"
-            hero_sub = f"Mean Value ({_fmt_n(s.get('min', 0))} to {_fmt_n(s.get('max', 0))}{unit_suffix})"
-
-        card1_ui = "\n".join([
-            "root = Card([hdr, kpi])",
-            f'hdr = CardHeader("{_esc(clean_file_title)}", "{_esc(p.name)}")',
-            f'ht = BoldText("number", "{_esc(hero_val)}", "{_esc(hero_sub)}", "text", "lg")',
-            'hi = OverviewCardItem("hero_1", ht)',
-            'kpi = OverviewCardBlock([hi], "grid", true)',
-        ])
-        openui_cards.append({"id": "hero", "title": "Primary Finding", "openui": card1_ui})
-
-        # Card 2: Secondary Breakdown Strip
-        if is_classified and enriched_classes:
-            sub_items = [
-                (f"{len(enriched_classes)}", "Active Classes"),
-                (f"{round(100.0 - nodata_pct, 1)}%", "Valid Coverage"),
-                (f"{res_m} m", "Pixel Size"),
-            ]
-        else:
-            sub_items = [
-                (f"{_fmt_n(s.get('min', 0))}{unit_suffix}", "Minimum"),
-                (f"{_fmt_n(s.get('median', 0))}{unit_suffix}", "Median"),
-                (f"{_fmt_n(s.get('max', 0))}{unit_suffix}", "Maximum"),
-            ]
-        c2_lines = ["root = Card([kpis])"]
-        c2_refs = []
-        for idx_k, (kv, kl) in enumerate(sub_items, 1):
-            c2_lines.append(f'bt{idx_k} = BoldText("number", "{_esc(kv)}", "{_esc(kl)}", "text", "sm")')
-            c2_lines.append(f'bi{idx_k} = OverviewCardItem("sub_{idx_k}", bt{idx_k})')
-            c2_refs.append(f"bi{idx_k}")
-        c2_lines.append(f'kpis = OverviewCardBlock([{", ".join(c2_refs)}], "grid", true)')
-        openui_cards.append({"id": "breakdown", "title": "Key Metrics", "openui": "\n".join(c2_lines)})
-
-        def _smart_label(text: str, max_len: int = 20) -> str:
-            t = re.sub(r"\s+", " ", str(text or "")).strip()
-            if len(t) <= max_len:
-                return t
-            cut = t[: max_len - 1]
-            # Never chop a word in half if there is a space or separator
-            sep_idx = max(cut.rfind(" "), cut.rfind("/"), cut.rfind("-"))
-            if sep_idx >= max(4, max_len // 2):
-                cut = cut[:sep_idx].rstrip(" -/,")
-            return f"{cut}â€¦"
-
-        # Card 3: Distribution / Class Share Chart
-        if is_classified and enriched_classes:
-            c_lbls = [_smart_label(c["label"], 20) for c in enriched_classes[:6]]
-            c_vals = [float(c.get("pct", 0)) for c in enriched_classes[:6]]
-            card3_ui = "\n".join([
-                "root = Card([hdr, ch])",
-                'hdr = InlineHeader("Class Coverage (%)", "Share of valid pixels")',
-                f'ser = Series("Area %", {json.dumps(c_vals)})',
-                f'ch = BarChart({json.dumps(c_lbls)}, [ser], "grouped", "Class", "%", 165)',
-            ])
-            openui_cards.append({"id": "chart", "title": "Class Distribution", "openui": card3_ui})
-        elif hist_labels:
-            card3_ui = "\n".join([
-                "root = Card([hdr, ch])",
-                f'hdr = InlineHeader("Value Distribution", "{_esc(units or "Pixel Values")}")',
-                f'ser = Series("Pixels %", {json.dumps(hist_vals)})',
-                f'ch = BarChart({json.dumps(hist_labels)}, [ser], "grouped", "{_esc(units or "Value")}", "%", 165)',
-            ])
-            openui_cards.append({"id": "chart", "title": "Value Histogram", "openui": card3_ui})
-
-        # Card 4: Explainable AI (XAI) & Provenance Card
-        xai_rows = [
-            {"left": "Method", "right": _smart_label(xai_info["formula"], 64)},
-            {"left": "Threshold", "right": _smart_label(xai_info["threshold"], 48)},
-            {"left": "Grid / CRS", "right": f"{res_m} m Â· {xai_info['crs']}"},
-            {"left": "Confidence", "right": f"{xai_info['confidence']} Â· {vision_verdict}"},
-        ]
-        card4_ui = "\n".join([
-            "root = Card([hdr, elist, note])",
-            'hdr = InlineHeader("Explainable AI Â· Provenance", "How this output file was derived")',
-            f'elist = EntityList({json.dumps(xai_rows)}, "small")',
-            f'note = Callout("info", "Scientific Caveat", "{_esc(xai_info["limitation"])}")',
-        ])
-        openui_cards.append({"id": "xai", "title": "Explainable AI", "openui": card4_ui})
-
-        return {
-            "ok": True,
-            "task_id": task_id,
-            "file_name": p.name,
-            "path": str(path),
-            "openui_cards": openui_cards,
-            "xai": xai_info,
-            "controls": {
-                "is_classified": is_classified,
-                "classes": enriched_classes,
-                "continuous_range": None if is_classified else {
-                    "min": float(s.get("min", 0)),
-                    "max": float(s.get("max", 1)),
-                    "p02": float(s.get("p02", s.get("min", 0))),
-                    "p98": float(s.get("p98", s.get("max", 1))),
-                    "units": units,
-                },
-                "band_count": band_count,
-                "active_band": eff_band,
-                "band_descriptions": band_descs[:50],
-                "wavelengths_nm": [w for w in wavelengths_nm if w is not None][:350],
-                "is_hyperspectral": band_count >= 15,
-                "vectors": vectors,
-                "nodata_pct": nodata_pct,
-            },
-        }, 200
+    raster_file = resolve_raster_path(path)
+    if not raster_file or not raster_file.is_file():
+        return JSONResponse({"ok": False, "error": f"Raster not found: {path}"}, status_code=404)
 
     try:
-        payload, code = await asyncio.to_thread(_build_hud_sync)
-        return JSONResponse(payload, status_code=code)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+        rel_path = raster_file.resolve().relative_to(APP_DIR.resolve()).as_posix()
+    except Exception:
+        rel_path = raster_file.as_posix()
 
+    stats_resp = await get_raster_stats(path=rel_path, band=band)
+    stats_data = json.loads(stats_resp.body)
+
+    try:
+        active_file_bundle = await asyncio.to_thread(
+            collect_active_file_patch,
+            raster_file,
+            rel_path,
+            stats_data,
+            band,
+        )
+        a2ui_patches = [
+            {
+                "version": "v0.9",
+                "updateDataModel": {
+                    "surfaceId": sid,
+                    "path": "/active_file",
+                    "value": active_file_bundle,
+                },
+            }
+            for sid in ("region-left", "region-right", "region-bottom")
+        ]
+        return JSONResponse({
+            "ok": True,
+            "task_id": str(task_id),
+            "active_file": active_file_bundle,
+            "a2ui_patches": a2ui_patches,
+        })
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 @app.post("/api/tasks/{task_id}/explain_pixel")
 async def explain_task_pixel(task_id: str, payload: ExplainPixelPayload):
@@ -2943,9 +2823,10 @@ async def get_raster_filtered_stats(
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 
-@app.get("/api/analysis/run")
+@app.api_route("/api/analysis/run", methods=["GET", "POST"])
 async def run_analysis_recipe(
-    task_id: str,
+    request: Request,
+    task_id: str = "",
     expr: str = "",
     layers: str = "",
     group_by: str = "",
@@ -2954,13 +2835,29 @@ async def run_analysis_recipe(
 ):
     """
     Execute an LLM-authored analysis recipe (safe raster expression and/or per-class zonal statistics)
-    over any GeoTIFF layers of the workspace. Returns real statistics plus a georeferenced PNG overlay.
+    over any GeoTIFF layers of the workspace. Supports both GET query parameters and POST JSON payloads.
+    Returns real statistics plus a georeferenced PNG overlay.
     """
     from harness.analysis_engine import AnalysisError, parse_layers, run_analysis
     from harness.evidence_collector import find_outputs_dir
 
+    if request.method == "POST":
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                task_id = str(body.get("task_id") or task_id)
+                expr = str(body.get("expr") or body.get("expression") or expr)
+                layers = str(body.get("layers") or layers)
+                group_by = str(body.get("group_by") or group_by)
+                title = str(body.get("title") or title)
+                unit = str(body.get("unit") or unit)
+        except Exception:
+            pass
+
     def _sync_run():
         run_dir = RUNS_DIR / task_id
+        if not run_dir.is_dir() and (RUNS_DIR / f"task_{task_id}").is_dir():
+            run_dir = RUNS_DIR / f"task_{task_id}"
         if not run_dir.is_dir():
             return {"ok": False, "error": f"Unknown workspace {task_id}"}
         outputs_dir = find_outputs_dir(run_dir, None)
@@ -3589,12 +3486,15 @@ async def probe_all_workspace_rasters(task_id: str, lon: float, lat: float):
         import numpy as np
         import rasterio
         from rasterio.warp import transform
+        from harness.evidence_collector import find_outputs_dir
 
-        run_dir = Path("runs") / task_id
-        out_dir = run_dir / "scratch" / "outputs"
-        if not out_dir.is_dir():
-            out_dir = run_dir
-        tifs = sorted(out_dir.glob("*.tif"))[:12]
+        run_dir = RUNS_DIR / task_id
+        if not run_dir.is_dir() and (RUNS_DIR / f"task_{task_id}").is_dir():
+            run_dir = RUNS_DIR / f"task_{task_id}"
+        out_dir = find_outputs_dir(run_dir, None)
+        all_tifs = sorted(out_dir.glob("*.tif")) + sorted(out_dir.glob("*.tiff"))
+        thematic = [tf for tf in all_tifs if not any(k in tf.stem.lower() for k in ("rgb_frame", "truecolor_frame"))]
+        tifs = (thematic or all_tifs)[:12]
         layers = []
         for tf in tifs:
             try:

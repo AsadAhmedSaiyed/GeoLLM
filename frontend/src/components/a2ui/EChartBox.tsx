@@ -116,12 +116,18 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
     if (!chart) return;
     const theme = getThemeColors();
     const hasCartesian = Boolean(option.xAxis || option.yAxis);
+    const yHasName = Array.isArray(option.yAxis)
+      ? option.yAxis.some((y: any) => Boolean(y?.name))
+      : Boolean(option.yAxis?.name);
+    const xHasMiddleName = Array.isArray(option.xAxis)
+      ? option.xAxis.some((x: any) => Boolean(x?.name && x?.nameLocation === 'middle'))
+      : Boolean(option.xAxis?.name && option.xAxis?.nameLocation === 'middle');
     const safeGrid = hasCartesian
       ? {
-          left: 8,
-          right: 12,
-          top: option.legend ? 26 : 14,
-          bottom: 8,
+          left: 10,
+          right: 14,
+          top: option.legend ? 30 : yHasName ? 26 : 16,
+          bottom: xHasMiddleName ? 22 : 10,
           containLabel: true,
           ...(typeof option.grid === 'object' ? option.grid : {}),
         }

@@ -617,3 +617,283 @@ def compute_zonal_boxplot(
         }
     except Exception:
         return None
+
+
+def extract_sankey_from_transitions(
+    title: str,
+    unit: str,
+    raw_pairs: List[Tuple[str, str, float]],
+    source_prefix: str = "Start",
+    target_prefix: str = "End",
+) -> Optional[Dict[str, Any]]:
+    """
+    Convert (from_label, to_label, value) transition pairs into an ECharts Sankey
+    dataset with distinct source/target nodes (`{nodes, links}`).
+    """
+    valid_pairs = [(str(f).strip(), str(t).strip(), float(v)) for f, t, v in raw_pairs if float(v) > 0 and str(f).strip() and str(t).strip()]
+    if len(valid_pairs) < 2:
+        return None
+
+    # Sort by magnitude and cap at top 14 links so Sankey ribbons stay legible
+    valid_pairs.sort(key=lambda x: -x[2])
+    top_pairs = valid_pairs[:14]
+
+    nodes_seen: List[str] = []
+    links: List[Dict[str, Any]] = []
+    total_val = 0.0
+    diag_val = 0.0
+
+    if source_prefix.strip().lower() == target_prefix.strip().lower():
+        source_prefix = f"{source_prefix} Start".strip()
+        target_prefix = f"{target_prefix} End".strip()
+
+    for f_lbl, t_lbl, val in top_pairs:
+        src_name = f"{f_lbl} ({source_prefix})"
+        dst_name = f"{t_lbl} ({target_prefix})"
+        if src_name == dst_name:
+            dst_name = f"{dst_name} "
+        if src_name not in nodes_seen:
+            nodes_seen.append(src_name)
+        if dst_name not in nodes_seen:
+            nodes_seen.append(dst_name)
+        links.append({
+            "source": src_name,
+            "target": dst_name,
+            "value": round(val, 3),
+            "is_unchanged": f_lbl.lower() == t_lbl.lower(),
+        })
+        total_val += val
+        if f_lbl.lower() == t_lbl.lower():
+            diag_val += val
+
+    if len(nodes_seen) < 2 or not links:
+        return None
+
+    return {
+        "kind": "sankey",
+        "title": title,
+        "unit": unit,
+        "nodes": [{"name": n} for n in nodes_seen],
+        "links": links,
+        "total_flow": round(total_val, 2),
+        "persistence_pct": round(100.0 * diag_val / total_val, 1) if total_val > 0 else 0.0,
+    }
+
+
+def compute_categorical_sankey(
+    path_a: Path,
+    path_b: Path,
+    title_a: str,
+    title_b: str,
+    class_labels: Optional[Dict[int, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Cross-tabulate two categorical rasters (e.g. earliest vs latest year mask)
+    into a Sankey transition flow dataset and a 2D transition matrix.
+    """
+    try:
+        import rasterio
+        from rasterio.warp import Resampling, reproject
+
+        with rasterio.open(path_a) as sa, rasterio.open(path_b) as sb:
+            scale = min(1.0, 180.0 / max(sa.height, sa.width, 1))
+            oh = max(8, int(sa.height * scale))
+            ow = max(8, int(sa.width * scale))
+            dst_t = sa.transform * sa.transform.scale(sa.width / ow, sa.height / oh)
+            arr_a = np.full((oh, ow), np.nan, dtype=np.float32)
+            arr_b = np.full((oh, ow), np.nan, dtype=np.float32)
+            reproject(
+                source=rasterio.band(sa, 1), destination=arr_a, src_transform=sa.transform, src_crs=sa.crs,
+                src_nodata=sa.nodata, dst_transform=dst_t, dst_crs=sa.crs, dst_nodata=np.nan, resampling=Resampling.nearest,
+            )
+            reproject(
+                source=rasterio.band(sb, 1), destination=arr_b, src_transform=sb.transform, src_crs=sb.crs,
+                src_nodata=sb.nodata, dst_transform=dst_t, dst_crs=sa.crs, dst_nodata=np.nan, resampling=Resampling.nearest,
+            )
+
+        valid = np.isfinite(arr_a) & np.isfinite(arr_b)
+        n_valid = int(valid.sum())
+        if n_valid < 20:
+            return None
+
+        ka = np.rint(arr_a[valid]).astype(int)
+        kb = np.rint(arr_b[valid]).astype(int)
+        lbls = class_labels or {}
+
+        pairs_map: Dict[Tuple[int, int], int] = {}
+        for va, vb in zip(ka, kb):
+            key = (int(va), int(vb))
+            pairs_map[key] = pairs_map.get(key, 0) + 1
+
+        raw_pairs: List[Tuple[str, str, float]] = []
+        for (ca, cb), cnt in pairs_map.items():
+            pct = round(100.0 * cnt / n_valid, 2)
+            if pct < 0.2:
+                continue
+            la = str(lbls.get(ca, f"Class {ca}"))[:22]
+            lb = str(lbls.get(cb, f"Class {cb}"))[:22]
+            raw_pairs.append((la, lb, pct))
+
+        m_year_a = re.search(r"((?:19|20)\d{2})", title_a)
+        m_year_b = re.search(r"((?:19|20)\d{2})", title_b)
+        prefix_a = m_year_a.group(1) if m_year_a else "Start"
+        prefix_b = m_year_b.group(1) if m_year_b else "End"
+        if prefix_a == prefix_b:
+            prefix_a, prefix_b = "Start", "End"
+
+        return extract_sankey_from_transitions(
+            title=f"{title_a} → {title_b} Transition Flow",
+            unit="%",
+            raw_pairs=raw_pairs,
+            source_prefix=prefix_a,
+            target_prefix=prefix_b,
+        )
+    except Exception:
+        return None
+
+
+def compute_polar_rose_stats(
+    raster_file: Path,
+    title: str = "Spatial Gradient & Directional Rose",
+    unit: str = "",
+    band: int = 1,
+) -> Optional[Dict[str, Any]]:
+    """
+    Compute an 8-sector compass rose (N, NE, E, SE, S, SW, W, NW) from the 2D
+    spatial gradient (aspect & magnitude) of any continuous GeoTIFF raster.
+    """
+    try:
+        import rasterio
+
+        with rasterio.open(raster_file) as src:
+            eff_band = min(max(1, band), src.count)
+            scale = max(1, int(max(src.width, src.height) / 256))
+            oh = max(8, src.height // scale)
+            ow = max(8, src.width // scale)
+            arr = src.read(eff_band, out_shape=(oh, ow)).astype("float64")
+            nd = src.nodata
+            if nd is not None and np.isfinite(nd):
+                arr[arr == nd] = np.nan
+
+        if np.isfinite(arr).sum() < 30:
+            return None
+
+        # Compute 2D spatial gradient (dy = north-south, dx = east-west)
+        gy, gx = np.gradient(arr)
+        mag = np.hypot(gx, gy)
+        valid = np.isfinite(mag) & (mag > 1e-9)
+        if int(valid.sum()) < 20:
+            return None
+
+        # Compass azimuth in degrees [0, 360): 0=N (up = -gy), 90=E (+gx), 180=S (+gy), 270=W (-gx)
+        az = (np.degrees(np.arctan2(gx[valid], -gy[valid])) + 360.0) % 360.0
+        m_valid = mag[valid]
+
+        compass = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+        centers = [0, 45, 90, 135, 180, 225, 270, 315]
+        # Shift by 22.5 deg so N is [-22.5, 22.5)
+        sector_idx = np.floor(((az + 22.5) % 360.0) / 45.0).astype(int)
+        total_n = max(1, az.size)
+
+        sectors: List[Dict[str, Any]] = []
+        dominant_dir = "N"
+        dominant_pct = -1.0
+        for idx, (lbl, ang) in enumerate(zip(compass, centers)):
+            mask = sector_idx == idx
+            cnt = int(mask.sum())
+            pct = round(100.0 * cnt / total_n, 1)
+            mean_mag = round(float(np.mean(m_valid[mask])), 4) if cnt > 0 else 0.0
+            if pct > dominant_pct:
+                dominant_pct = pct
+                dominant_dir = lbl
+            sectors.append({
+                "label": lbl,
+                "angle": ang,
+                "pct": pct,
+                "count": cnt,
+                "mean_magnitude": mean_mag,
+            })
+
+        return {
+            "kind": "polar_rose",
+            "title": title,
+            "unit": "%",
+            "value_unit": unit,
+            "dominant_direction": dominant_dir,
+            "dominant_pct": dominant_pct,
+            "sectors": sectors,
+        }
+    except Exception:
+        return None
+
+
+def compute_combo_bar_line_from_series(
+    series_obj: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """
+    Build a ComboBarLine dataset from a time series:
+    - Line series: absolute trajectory values
+    - Bar series: Z-score anomaly (or period-over-period delta)
+    """
+    labels = series_obj.get("labels") or []
+    values = series_obj.get("values") or []
+    if len(labels) < 2 or len(values) != len(labels):
+        return None
+    arr = np.asarray(values, dtype=np.float64)
+    mean_v = float(np.mean(arr))
+    std_v = float(np.std(arr))
+    if std_v > 1e-9:
+        anomalies = [round(float((v - mean_v) / std_v), 2) for v in arr]
+        bar_lbl = "Z-Score Anomaly (σ)"
+        bar_unit = "σ"
+    else:
+        anomalies = [0.0] + [round(float(arr[i] - arr[i - 1]), 3) for i in range(1, len(arr))]
+        bar_lbl = "Step Delta"
+        bar_unit = str(series_obj.get("unit") or "")
+
+    return {
+        "kind": "combo_bar_line",
+        "title": f"{series_obj.get('title', 'Time Series')} & Anomaly",
+        "labels": [str(x) for x in labels],
+        "line_values": [round(float(v), 3) for v in values],
+        "line_label": str(series_obj.get("metric") or series_obj.get("title") or "Value"),
+        "line_unit": str(series_obj.get("unit") or ""),
+        "bar_values": anomalies,
+        "bar_label": bar_lbl,
+        "bar_unit": bar_unit,
+        "mean": round(mean_v, 3),
+    }
+
+
+def compute_combo_bar_line_from_distribution(
+    dist_obj: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Build a Pareto/Cumulative ComboBarLine dataset from a continuous distribution:
+    - Bar series: histogram bin frequency (%)
+    - Line series: cumulative percentage (0..100%)
+    """
+    if not dist_obj or not dist_obj.get("bins"):
+        return None
+    bins = dist_obj["bins"]
+    if len(bins) < 3:
+        return None
+    labels = [str(b.get("label", "")) for b in bins]
+    bar_vals = [round(float(b.get("pct", 0.0)), 2) for b in bins]
+    cum_vals: List[float] = []
+    running = 0.0
+    for v in bar_vals:
+        running = min(100.0, round(running + v, 1))
+        cum_vals.append(running)
+
+    return {
+        "kind": "combo_bar_line",
+        "title": f"{dist_obj.get('title', 'Distribution')} & Cumulative %",
+        "labels": labels,
+        "bar_values": bar_vals,
+        "bar_label": "Bin Share (%)",
+        "bar_unit": "%",
+        "line_values": cum_vals,
+        "line_label": "Cumulative (%)",
+        "line_unit": "%",
+    }

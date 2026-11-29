@@ -1,0 +1,279 @@
+import { create } from 'zustand';
+
+export type DomainTheme =
+  | 'hydrology_cyan'
+  | 'lidar_emerald'
+  | 'thermal_coral'
+  | 'spectral_violet'
+  | 'terrain_amber'
+  | 'ocean_teal';
+
+export interface ToolConfigDTO {
+  tool_mode:
+    | 'threshold_mask'
+    | 'band_math'
+    | 'zonal_stats'
+    | 'hotspot_gi'
+    | 'spatial_autocorr_lisa'
+    | 'layer_diff'
+    | 'transect_profile'
+    | 'temporal_anomaly'
+    | 'pixel_probe';
+  target_layer: string;
+  compare_layer?: string;
+  expression?: string;
+  threshold_min: number;
+  threshold_max: number;
+  threshold_default: number;
+  threshold_step: number;
+  percentile_default?: number;
+  transect_direction?: 'sw_ne' | 'nw_se' | 'w_e' | 's_n';
+  unit: string;
+  button_label: string;
+  parameter_label?: string;
+}
+
+export interface WidgetSpecDTO {
+  id: string;
+  widget_type: string;
+  title: string;
+  subtitle: string;
+  scope: 'task' | 'active_file';
+  data_path: string;
+  col_span: number;
+  height_tier: 'sm' | 'md' | 'lg';
+  tool_config?: ToolConfigDTO | null;
+}
+
+export interface DashboardPlanDTO {
+  scientific_domain: string;
+  domain_theme: DomainTheme;
+  left: WidgetSpecDTO[];
+  right: WidgetSpecDTO[];
+  bottom_middle: WidgetSpecDTO[];
+}
+
+export interface TempGlobeToolOverlay {
+  taskId: string;
+  title: string;
+  subtitle?: string;
+  pngUrl?: string;
+  bounds?: [number, number, number, number];
+  coordinates?: [[number, number], [number, number], [number, number], [number, number]];
+  hotspots?: Array<{
+    lat: number;
+    lon: number;
+    z_score?: number;
+    value?: number;
+    label?: string;
+    color?: string;
+    bbox?: [number, number, number, number];
+  }>;
+  transectLine?: [[number, number], [number, number]];
+}
+
+export interface ExpandedWidgetModal {
+  title: string;
+  subtitle?: string;
+  widgetType: string;
+  data: any;
+  domainTheme: DomainTheme;
+}
+
+export interface TaskDashboardState {
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  error: string | null;
+  fromCache: boolean;
+  scientificDomain: string;
+  domainTheme: DomainTheme;
+  plan: DashboardPlanDTO | null;
+  dataModel: Record<string, any> | null;
+  a2uiMessages: any[];
+  pendingPatches: any[];
+  activeFilePath: string | null;
+  versionNonce: number;
+}
+
+interface DashboardStoreState {
+  currentTaskId: string;
+  byTaskId: Record<string, TaskDashboardState>;
+  isVisible: boolean;
+  expandedWidget: ExpandedWidgetModal | null;
+  tempGlobeOverlay: TempGlobeToolOverlay | null;
+
+  setCurrentTaskId: (taskId: string) => void;
+  setVisible: (visible: boolean) => void;
+  toggleVisible: () => void;
+  setExpandedWidget: (modal: ExpandedWidgetModal | null) => void;
+  setTempGlobeOverlay: (overlay: TempGlobeToolOverlay | null) => void;
+
+  setTaskLoading: (taskId: string, activeFilePath?: string | null) => void;
+  setTaskSnapshot: (
+    taskId: string,
+    payload: {
+      fromCache: boolean;
+      scientificDomain: string;
+      domainTheme: DomainTheme;
+      plan: DashboardPlanDTO;
+      dataModel: Record<string, any>;
+    }
+  ) => void;
+  appendA2uiMessage: (taskId: string, msg: any) => void;
+  setTaskReady: (taskId: string) => void;
+  setTaskError: (taskId: string, error: string) => void;
+  applyActiveFilePatch: (
+    taskId: string,
+    filePath: string,
+    activeFileBundle: Record<string, any>,
+    a2uiPatches: any[]
+  ) => void;
+  consumePendingPatches: (taskId: string) => any[];
+}
+
+const DEFAULT_TASK_DASH: TaskDashboardState = {
+  status: 'idle',
+  error: null,
+  fromCache: false,
+  scientificDomain: 'Geospatial Scientific Analysis',
+  domainTheme: 'hydrology_cyan',
+  plan: null,
+  dataModel: null,
+  a2uiMessages: [],
+  pendingPatches: [],
+  activeFilePath: null,
+  versionNonce: 0,
+};
+
+export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
+  currentTaskId: 'task_1',
+  byTaskId: {},
+  isVisible: true,
+  expandedWidget: null,
+  tempGlobeOverlay: null,
+
+  setCurrentTaskId: (taskId) => set({ currentTaskId: taskId }),
+  setVisible: (visible) => set({ isVisible: visible }),
+  toggleVisible: () => set((s) => ({ isVisible: !s.isVisible })),
+  setExpandedWidget: (modal) => set({ expandedWidget: modal }),
+  setTempGlobeOverlay: (overlay) => set({ tempGlobeOverlay: overlay }),
+
+  setTaskLoading: (taskId, activeFilePath) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            status: 'loading',
+            error: null,
+            a2uiMessages: [],
+            pendingPatches: [],
+            activeFilePath: activeFilePath ?? prev.activeFilePath,
+          },
+        },
+      };
+    }),
+
+  setTaskSnapshot: (taskId, payload) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            fromCache: payload.fromCache,
+            scientificDomain: payload.scientificDomain,
+            domainTheme: payload.domainTheme || 'hydrology_cyan',
+            plan: payload.plan,
+            dataModel: payload.dataModel,
+            activeFilePath:
+              payload.dataModel?.active_file?.path || prev.activeFilePath,
+          },
+        },
+      };
+    }),
+
+  appendA2uiMessage: (taskId, msg) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            a2uiMessages: [...prev.a2uiMessages, msg],
+          },
+        },
+      };
+    }),
+
+  setTaskReady: (taskId) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            status: 'ready',
+            error: null,
+            versionNonce: prev.versionNonce + 1,
+          },
+        },
+      };
+    }),
+
+  setTaskError: (taskId, error) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            status: 'error',
+            error,
+          },
+        },
+      };
+    }),
+
+  applyActiveFilePatch: (taskId, filePath, activeFileBundle, a2uiPatches) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId];
+      if (!prev) return state;
+      const nextDataModel = prev.dataModel
+        ? { ...prev.dataModel, active_file: activeFileBundle }
+        : { active_file: activeFileBundle };
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            activeFilePath: filePath,
+            dataModel: nextDataModel,
+            pendingPatches: [...prev.pendingPatches, ...a2uiPatches],
+            versionNonce: prev.versionNonce + 1,
+          },
+        },
+      };
+    }),
+
+  consumePendingPatches: (taskId) => {
+    const cur = get().byTaskId[taskId];
+    if (!cur || cur.pendingPatches.length === 0) return [];
+    const patches = cur.pendingPatches;
+    set((state) => ({
+      byTaskId: {
+        ...state.byTaskId,
+        [taskId]: {
+          ...state.byTaskId[taskId],
+          pendingPatches: [],
+        },
+      },
+    }));
+    return patches;
+  },
+}));

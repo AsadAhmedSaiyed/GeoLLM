@@ -1,28 +1,15 @@
 """
-Structured, Bounded Scientific Evidence Collector for GeoLLM A2UI.
+Lean Scientific Evidence Collector for GeoLLM's 3-Region A2UI v0.9 Dashboard.
 
-Zero domain hardcoding:
-- Recursively inspects `result.json` (`statistics`, `change_detection`,
-  `key_findings`, `analyses_performed`, `scientific_warning`, `interpretation`,
-  `uncertainty`, `limitations`, `datasets`, `output_artifacts`) without
-  discarding nested scientific metrics or dumping raw multi-MB arrays.
-- Automatically detects & extracts dict-of-dicts time series (`by_date`, `dates`,
-  `class_area_by_year`), dict-of-dicts transition / category matrices
-  (`2020_to_2026_transition_counts`, `transition_matrix`), and parallel-array
-  series (`dates` + `areas_km2`) into `/datasets/<name>`.
-- Filters out per-date raw pixel-counter and internal threshold noise so genuine
-  scientific summary metrics are never crowded out.
-- Preserves parent section context (`Elevation Min`, `Slope P90`) and infers
-  physical units accurately (`km²`, `ha`, `m³`, `m²`, `m`, `°`, `°C`, `%`, `cells`).
-- Computes exact raster telemetry (CRS, WGS84 bounds, dimensions, resolution,
-  NoData %, continuous stats + 10-bin histogram OR per-class % + area_km2)
-  plus an enriched workspace inventory of sibling `.tif` outputs.
-- Inspects GeoJSON vectors from BOTH `outputs/` and `staged_inputs/` (geometry
-  types, feature counts, attribute summaries, bounds).
-- Inspects CSV tables and builds named `/datasets/<key>` arrays for `BarList`
-  and `SparkChart`.
-- Integrates `harness.timeline_service.load_enriched_timeline` and
-  `harness.dem_discovery.has_3d_capability`.
+Responsibilities:
+1. Inspects workspace GeoTIFF rasters, `result.json`, GeoJSON vectors, and CSV tables.
+2. Delegates all statistical math (Histogram+KDE, CDF, Pearson Correlation Matrix,
+   Bivariate Scatter+OLS, Multi-Band & Zonal Boxplots, 2D Transition Matrices,
+   Sankey Flows, 8-Sector Polar Rose, and Combo Bar+Line) to `harness/science_stats.py`.
+3. Splits the A2UI data model into:
+   - `/task/*`: stable workspace-level datasets & metrics
+   - `/active_file/*`: fast-swapping (<50ms, 0 LLM calls) active file telemetry
+4. Produces a strict `DatasetManifest` allowlist of verified `dataPath` pointers.
 """
 
 from __future__ import annotations
@@ -33,36 +20,42 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
+
 from harness.dem_discovery import has_3d_capability
 from harness.science_stats import (
     compute_bivariate_scatter,
+    compute_categorical_sankey,
     compute_cdf_curve,
+    compute_combo_bar_line_from_distribution,
+    compute_combo_bar_line_from_series,
     compute_correlation_matrix,
     compute_distribution_stats,
     compute_multiband_boxplot,
     compute_multiband_correlation_matrix,
+    compute_polar_rose_stats,
     compute_raster_distribution_and_cdf,
     compute_zonal_boxplot,
     extract_matrix_2d_from_transitions,
+    extract_sankey_from_transitions,
 )
 from harness.timeline_service import load_enriched_timeline
 
 _PALETTE = [
-    "#38bdf8",  # sky
-    "#2dd4bf",  # teal
-    "#f59e0b",  # amber
-    "#f43f5e",  # rose
-    "#a78bfa",  # violet
-    "#34d399",  # emerald
-    "#fb923c",  # orange
-    "#60a5fa",  # blue
+    "#38bdf8",
+    "#2dd4bf",
+    "#f59e0b",
+    "#f43f5e",
+    "#a78bfa",
+    "#34d399",
+    "#fb923c",
+    "#60a5fa",
 ]
 
 _DIMENSIONLESS_INDEX_RE = re.compile(
     r"\b(ndvi|msavi2?|ndmi|ndwi|mndwi|ibi|bsi|ui|twi|evi|savi|nbr|albedo|fraction|index|ratio)\b",
     re.IGNORECASE,
 )
-
 _DATE_KEY_RE = re.compile(r"^(?:19|20)\d{2}(?:[-_]\d{2}(?:[-_]\d{2})?)?$")
 
 
@@ -70,7 +63,11 @@ def humanize_key(raw: str) -> str:
     clean = re.sub(r"[_\-]+", " ", str(raw or "")).strip()
     if not clean:
         return "Metric"
-    acronyms = {"ndvi", "ndwi", "mndwi", "ndmi", "msavi", "msavi2", "ibi", "bsi", "ui", "twi", "evi", "savi", "nbr", "dem", "dsm", "dtm", "chm", "uhi", "lst", "sar", "rgb", "osm", "crs", "aoi", "qa", "scl"}
+    acronyms = {
+        "ndvi", "ndwi", "mndwi", "ndmi", "msavi", "msavi2", "ibi", "bsi", "ui",
+        "twi", "evi", "savi", "nbr", "dem", "dsm", "dtm", "chm", "uhi", "lst",
+        "sar", "rgb", "osm", "crs", "aoi", "qa", "scl",
+    }
     words = []
     for w in clean.split():
         wl = w.lower()
@@ -87,11 +84,8 @@ def humanize_key(raw: str) -> str:
 def infer_unit_from_key(key: str) -> str:
     kl = key.lower()
     tokens = [t for t in re.split(r"[^a-z0-9]+", kl) if t]
-
-    # Temperature
     if kl.endswith("_c") or "_temp_c" in kl or "_delta_c" in kl or "anomaly_c" in kl or "celsius" in kl:
         return "°C"
-    # Area & Volume
     if "km2" in tokens or "area_km2" in kl:
         return "km²"
     if "m3" in tokens or "storage_m3" in kl or "volume_m3" in kl:
@@ -102,28 +96,13 @@ def infer_unit_from_key(key: str) -> str:
         return "ha"
     if "km" in tokens:
         return "km"
-    # Angles / Slope
     if "deg" in tokens or "degrees" in tokens or "slope_deg" in kl:
         return "°"
-    # Percentage (explicitly exclude 'percentile')
-    if (
-        "pct" in tokens
-        or "percent" in tokens
-        or ("percent" in kl and "percentile" not in kl)
-    ):
+    if "pct" in tokens or "percent" in tokens or ("percent" in kl and "percentile" not in kl):
         return "%"
-    # Dimensionless spectral/terrain indices must NOT be assigned 'm'
     if _DIMENSIONLESS_INDEX_RE.search(kl) and not any(t in tokens for t in ("ha", "km2", "m2", "m3", "pixels", "cells")):
         return ""
-    # Elevation / Depth / Height / Length in meters (supports parent prefix like elevation_m_min)
-    if (
-        "m" in tokens
-        or kl.endswith("_m")
-        or "_depth_m" in kl
-        or "_elevation_m" in kl
-        or "_height_m" in kl
-        or "_cutoff_m" in kl
-    ):
+    if "m" in tokens or kl.endswith("_m") or any(s in kl for s in ("_depth_m", "_elevation_m", "_height_m", "_cutoff_m")):
         return "m"
     if "cells" in tokens:
         return "cells"
@@ -149,66 +128,28 @@ def format_metric_value(val: float, unit: str = "") -> str:
     return f"{num_s} {unit}".strip()
 
 
-def _clean_text(val: Any, max_chars: int = 280) -> str:
-    """Convert narrative/list/dict metadata into clean readable prose (never raw Python repr)."""
-    if val is None:
-        return ""
-    if isinstance(val, str):
-        s = val
-    elif isinstance(val, list):
-        parts: List[str] = []
-        for item in val[:5]:
-            if isinstance(item, str):
-                parts.append(item.strip())
-            elif isinstance(item, dict):
-                kv = [f"{humanize_key(k)}: {v}" for k, v in list(item.items())[:4] if not isinstance(v, (dict, list))]
-                if kv:
-                    parts.append(", ".join(kv))
-        s = " • ".join(p for p in parts if p)
-    elif isinstance(val, dict):
-        kv = [f"{humanize_key(k)}: {v}" for k, v in list(val.items())[:5] if not isinstance(v, (dict, list))]
-        s = ", ".join(kv)
-    else:
-        s = str(val)
-    s = re.sub(r"\s+", " ", s).strip()
-    if len(s) > max_chars:
-        s = s[: max_chars - 1].rsplit(" ", 1)[0] + "…"
-    return s
-
-
 def find_outputs_dir(run_dir: Path, raster_file: Optional[Path] = None) -> Path:
     if raster_file is not None and raster_file.exists():
         try:
-            in_run_dir = raster_file.resolve().is_relative_to(run_dir.resolve())
+            if raster_file.resolve().is_relative_to(run_dir.resolve()):
+                if raster_file.parent.name == "outputs":
+                    return raster_file.parent
+                for parent in raster_file.parents:
+                    if parent.name == "outputs" and parent.resolve().is_relative_to(run_dir.resolve()):
+                        return parent
         except Exception:
-            in_run_dir = False
-        if in_run_dir:
-            if raster_file.parent.name == "outputs":
-                return raster_file.parent
-            for parent in raster_file.parents:
-                if parent.name == "outputs" and parent.resolve().is_relative_to(run_dir.resolve()):
-                    return parent
+            pass
     for ad in sorted(run_dir.glob("attempt_*"), reverse=True):
         od = ad / "outputs"
         if od.is_dir() and any(od.iterdir()):
             return od
-    if (run_dir / "scratch" / "outputs").is_dir() and any((run_dir / "scratch" / "outputs").iterdir()):
-        return run_dir / "scratch" / "outputs"
-    if (run_dir / "outputs").is_dir() and any((run_dir / "outputs").iterdir()):
-        return run_dir / "outputs"
-    if (run_dir / "scratch" / "outputs").is_dir():
-        return run_dir / "scratch" / "outputs"
-    if (run_dir / "outputs").is_dir():
-        return run_dir / "outputs"
-    return run_dir
+    for candidate in (run_dir / "scratch" / "outputs", run_dir / "outputs"):
+        if candidate.is_dir() and any(candidate.iterdir()):
+            return candidate
+    return run_dir / "outputs" if (run_dir / "outputs").is_dir() else run_dir
 
 
 def resolve_primary_workspace_raster(run_dir: Path) -> Optional[Path]:
-    """
-    Auto-resolve the primary thematic GeoTIFF for a workspace when no specific
-    file has been clicked yet. Prefers analytical/thematic rasters (e.g. change,
-    transition, classification, accumulation, corridor, index) over raw RGB frames.
-    """
     outputs_dir = find_outputs_dir(run_dir, None)
     tifs: List[Path] = []
     for folder in (outputs_dir, run_dir / "outputs", run_dir / "scratch" / "outputs", run_dir / "staged_inputs"):
@@ -221,10 +162,8 @@ def resolve_primary_workspace_raster(run_dir: Path) -> Optional[Path]:
 
     def _score_primary(p: Path) -> Tuple[int, str]:
         s = p.stem.lower()
-        # Deprioritize raw RGB animation base frames
         if any(k in s for k in ("rgb_frame", "truecolor_frame", "base_frame")):
             return (3, s)
-        # Prioritize primary thematic change / transition / classification / scientific layers
         if any(k in s for k in ("change", "transition", "class", "landcover", "accumulation", "corridor", "wetness", "ndvi", "water", "temperature", "canopy", "chm")):
             return (0, s)
         return (1, s)
@@ -239,8 +178,7 @@ def _compute_active_raster_telemetry(
     stats_data: Dict[str, Any],
     band: int,
 ) -> Dict[str, Any]:
-    """Compute complete metadata, stats, class shares, and histogram for the active GeoTIFF."""
-    import numpy as np
+    """Compute metadata, stats, class shares, KDE distribution, CDF, Polar Rose, and Combo stats for the active GeoTIFF."""
     import rasterio
     from rasterio.warp import transform_bounds
 
@@ -253,7 +191,6 @@ def _compute_active_raster_telemetry(
 
     band_count = int(stats_data.get("band_count") or stats_data.get("count") or 1)
     band_labels = stats_data.get("band_labels") or [f"Band {i}" for i in range(1, band_count + 1)]
-    default_cmap = str(stats_data.get("recommended_cmap") or stats_data.get("default_cmap") or "viridis")
 
     meta: Dict[str, Any] = {
         "title": humanize_key(raster_file.stem),
@@ -266,26 +203,25 @@ def _compute_active_raster_telemetry(
         "band_count": band_count,
         "active_band": band,
         "band_labels": band_labels[:16],
-        "band_description": stats_data.get("band_description") or "",
-        "artifact_description": stats_data.get("artifact_description") or "",
         "unit": units,
         "is_categorical": is_classified,
         "is_rgb": False,
-        "default_cmap": default_cmap,
         "min": raw_stats.get("min", stats_data.get("min")),
         "max": raw_stats.get("max", stats_data.get("max")),
         "p2": raw_stats.get("p02", raw_stats.get("p2", stats_data.get("p2"))),
         "p98": raw_stats.get("p98", stats_data.get("p98")),
         "mean": raw_stats.get("mean", stats_data.get("mean")),
         "median": raw_stats.get("median", stats_data.get("median")),
-        "nodata_pct": 0.0,
-        "valid_pct": 100.0,
         "std": raw_stats.get("std", stats_data.get("std")),
         "iqr": raw_stats.get("iqr", stats_data.get("iqr")),
+        "nodata_pct": 0.0,
+        "valid_pct": 100.0,
         "classes": [],
         "histogram": [],
         "distribution": None,
         "cdf": None,
+        "polar_rose": None,
+        "combo_dist_cdf": None,
     }
 
     try:
@@ -337,18 +273,16 @@ def _compute_active_raster_telemetry(
             valid_vals = arr[valid_mask]
 
             if valid_vals.size > 0:
-                if meta["min"] is None:
-                    meta["min"] = round(float(np.min(valid_vals)), 4)
-                if meta["max"] is None:
-                    meta["max"] = round(float(np.max(valid_vals)), 4)
-                if meta["mean"] is None:
-                    meta["mean"] = round(float(np.mean(valid_vals)), 4)
-                if meta["median"] is None:
-                    meta["median"] = round(float(np.median(valid_vals)), 4)
-                if meta["p2"] is None:
-                    meta["p2"] = round(float(np.percentile(valid_vals, 2)), 4)
-                if meta["p98"] is None:
-                    meta["p98"] = round(float(np.percentile(valid_vals, 98)), 4)
+                ws_cmap = _collect_workspace_class_labels(raster_file.parent)
+                if not is_classified and not raw_classes:
+                    uniq = np.unique(valid_vals)
+                    if uniq.size <= 16 and bool(np.all(uniq == np.floor(uniq))):
+                        is_classified = True
+                        meta["is_categorical"] = True
+                        raw_classes = [
+                            {"value": int(u), "label": ws_cmap.get(int(u), f"Class {int(u)}")}
+                            for u in uniq
+                        ]
 
                 if is_classified and raw_classes:
                     scale_area = px_area_km2 * (scale * scale)
@@ -359,82 +293,58 @@ def _compute_active_raster_telemetry(
                         cid = c.get("value", c.get("id"))
                         if cid is None:
                             continue
-                        cnt = int(np.sum(np.rint(valid_vals) == int(round(float(cid)))))
+                        cid_int = int(round(float(cid)))
+                        cnt = int(np.sum(np.rint(valid_vals) == cid_int))
                         if cnt == 0 and len(raw_classes) > 6:
                             continue
                         pct = round(100.0 * cnt / max(1, valid_px), 1)
                         area_km2 = round(cnt * scale_area, 2)
-                        lbl = str(c.get("label") or f"Class {cid}")
-                        is_unchanged = "unchanged" in lbl.lower() or (
-                            "→" in lbl and [x.strip() for x in lbl.split("→")][0] == [x.strip() for x in lbl.split("→")][-1]
-                        ) or (
-                            "->" in lbl and [x.strip() for x in lbl.split("->")][0] == [x.strip() for x in lbl.split("->")][-1]
-                        )
+                        raw_lbl = str(c.get("label") or "").strip()
+                        if not raw_lbl or raw_lbl.isdigit() or re.match(r"^Class\s+\d+$", raw_lbl, re.I):
+                            raw_lbl = ws_cmap.get(cid_int, raw_lbl or f"Class {cid_int}")
                         cls_list.append({
-                            "id": int(round(float(cid))),
-                            "label": lbl,
+                            "id": cid_int,
+                            "label": raw_lbl,
                             "value": pct,
                             "area_km2": area_km2,
                             "unit": "%",
                             "color": c.get("color") or _PALETTE[idx_c % len(_PALETTE)],
-                            "group": "unchanged" if is_unchanged else "class",
                         })
                     cls_list.sort(key=lambda x: x["value"], reverse=True)
                     meta["classes"] = cls_list
                 elif not is_rgb:
-                    p02 = float(np.percentile(valid_vals, 2))
-                    p98 = float(np.percentile(valid_vals, 98))
-                    hi = p98 if p98 > p02 else float(np.max(valid_vals))
-                    lo = p02 if hi > p02 else float(np.min(valid_vals))
-                    if hi <= lo:
-                        hi = lo + 1.0
-                    counts, edges = np.histogram(np.clip(valid_vals, lo, hi), bins=10, range=(lo, hi))
-                    total_c = max(1, int(counts.sum()))
-                    max_pct = max((100.0 * int(c) / total_c for c in counts), default=1.0) or 1.0
-                    bins_out: List[Dict[str, Any]] = []
-                    for i_b, cnt in enumerate(counts):
-                        bmin = float(edges[i_b])
-                        bmax = float(edges[i_b + 1])
-                        pct = round(100.0 * int(cnt) / total_c, 1)
-                        mid = (bmin + bmax) / 2.0
-                        bins_out.append({
-                            "label": f"{mid:.0f}" if abs(hi - lo) >= 20 else f"{mid:.2f}",
-                            "min": round(bmin, 4),
-                            "max": round(bmax, 4),
-                            "pct": pct,
-                            "norm": round(min(100.0, (pct / max_pct) * 100.0), 1),
-                        })
-                    meta["histogram"] = bins_out
                     dist_obj = compute_distribution_stats(
                         valid_vals,
                         unit=units,
                         title=f"{meta['title']} Distribution",
                     )
                     meta["distribution"] = dist_obj
+                    meta["histogram"] = dist_obj.get("bins") or []
                     meta["cdf"] = compute_cdf_curve(
                         valid_vals,
                         unit=units,
                         title=f"{meta['title']} Exceedance (CDF)",
                     )
-                    if dist_obj.get("summary"):
-                        s_d = dist_obj["summary"]
-                        meta["std"] = s_d.get("std")
-                        meta["iqr"] = s_d.get("iqr")
-                        meta["skewness"] = s_d.get("skewness")
-                        meta["p05"] = s_d.get("p05")
-                        meta["p10"] = s_d.get("p10")
-                        meta["p25"] = s_d.get("p25")
-                        meta["p75"] = s_d.get("p75")
-                        meta["p90"] = s_d.get("p90")
-                        meta["p95"] = s_d.get("p95")
+                    meta["polar_rose"] = compute_polar_rose_stats(
+                        raster_file,
+                        title=f"{meta['title']} Directional Gradient Rose",
+                        unit=units,
+                        band=eff_band,
+                    )
+                    meta["combo_dist_cdf"] = compute_combo_bar_line_from_distribution(dist_obj)
+                    s_d = dist_obj.get("summary") or {}
+                    for k_stat in ("min", "max", "mean", "median", "std", "iqr", "skewness"):
+                        if s_d.get(k_stat) is not None:
+                            meta[k_stat] = s_d[k_stat]
+                    meta["p2"] = s_d.get("p02", meta["p2"])
+                    meta["p98"] = s_d.get("p98", meta["p98"])
     except Exception:
         pass
 
     px_s = f"{meta['pixel_size_m']:.1f} m" if isinstance(meta.get("pixel_size_m"), (int, float)) else str(meta.get("crs") or "EPSG:4326")
     dims = meta.get("dimensions") or [None, None]
-    dim_s = f"{dims[0]}×{dims[1]} px" if dims[0] and dims[1] else f"{meta.get('valid_pct', 100.0):.1f}% valid"
     meta["resolution_label"] = px_s
-    meta["dimensions_label"] = dim_s
+    meta["dimensions_label"] = f"{dims[0]}×{dims[1]} px" if dims[0] and dims[1] else f"{meta.get('valid_pct', 100.0):.1f}% valid"
     meta["coverage_label"] = f"{meta.get('valid_pct', 100.0):.1f}%"
 
     if meta["is_categorical"] and meta["classes"]:
@@ -447,22 +357,73 @@ def _compute_active_raster_telemetry(
         meta["range_stat_sub"] = f"{top_c.get('area_km2', 0):.2f} km² top"
     else:
         u_str = f" {units}".rstrip()
-        mean_v = meta.get("mean")
-        med_v = meta.get("median")
-        p2_v = meta.get("p2")
-        p98_v = meta.get("p98")
+        mean_v, med_v, p2_v, p98_v = meta.get("mean"), meta.get("median"), meta.get("p2"), meta.get("p98")
         meta["primary_stat_label"] = "Mean"
         meta["primary_stat_value"] = f"{float(mean_v):.2f}{u_str}" if isinstance(mean_v, (int, float)) else px_s
-        meta["primary_stat_sub"] = f"Median {float(med_v):.2f}{u_str}" if isinstance(med_v, (int, float)) else dim_s
+        meta["primary_stat_sub"] = f"Median {float(med_v):.2f}{u_str}" if isinstance(med_v, (int, float)) else meta["dimensions_label"]
         meta["range_stat_label"] = "Range (2–98%)"
         meta["range_stat_value"] = (
             f"{float(p2_v):.2f}–{float(p98_v):.2f}"
             if isinstance(p2_v, (int, float)) and isinstance(p98_v, (int, float))
-            else f"{meta.get('valid_pct', 100.0):.1f}%"
+            else meta["coverage_label"]
         )
         meta["range_stat_sub"] = units or "continuous"
 
     return meta
+
+
+def _collect_workspace_class_labels(outputs_dir: Path) -> Dict[int, str]:
+    """Discover integer class labels from GeoTIFF tags and result.json across the workspace."""
+    cmap: Dict[int, str] = {}
+    if not outputs_dir.is_dir():
+        return cmap
+    try:
+        import rasterio
+        for tf in sorted(outputs_dir.glob("*.tif"))[:12]:
+            try:
+                with rasterio.open(tf) as src:
+                    for td in (src.tags() or {}, src.tags(1) if src.count >= 1 else {}):
+                        for tk, tv in td.items():
+                            mk = re.match(r"^(?:class|label|category|cat|val|value|code)[_-]?(-?\d+)$", str(tk).strip(), re.I)
+                            if mk and str(tv).strip():
+                                cid = int(mk.group(1))
+                                if cid not in cmap:
+                                    cmap[cid] = str(tv).strip()[:40]
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    res_path = outputs_dir / "result.json"
+    if res_path.is_file():
+        try:
+            rj = json.loads(res_path.read_text(encoding="utf-8", errors="ignore"))
+            def _walk_labels(obj: Any) -> None:
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if isinstance(v, str) and v.strip() and len(v.strip()) <= 48:
+                            mk = re.match(r"^(?:class[_-]?|label[_-]?|val[_-]?)?(-?\d+)$", str(k).strip(), re.I)
+                            if mk:
+                                cid = int(mk.group(1))
+                                if cid not in cmap:
+                                    cmap[cid] = re.sub(r"\s+proxy$", "", v.strip(), flags=re.I)
+                        elif isinstance(v, dict):
+                            m_tr = re.match(r"^(\d+)\s*:\s*(.+?)\s*(?:->|→)\s*(\d+)\s*:\s*(.+)$", str(k).strip())
+                            if m_tr:
+                                c1, l1, c2, l2 = int(m_tr.group(1)), m_tr.group(2).strip(), int(m_tr.group(3)), m_tr.group(4).strip()
+                                cmap.setdefault(c1, re.sub(r"\s+proxy$", "", l1, flags=re.I))
+                                cmap.setdefault(c2, re.sub(r"\s+proxy$", "", l2, flags=re.I))
+                                cmap.setdefault(c1 * 10 + c2, f"{cmap[c1]} → {cmap[c2]}")
+                            _walk_labels(v)
+                        elif isinstance(v, list):
+                            _walk_labels(v)
+                elif isinstance(obj, list):
+                    for it in obj[:30]:
+                        _walk_labels(it)
+            _walk_labels(rj)
+        except Exception:
+            pass
+    return cmap
 
 
 def _collect_sibling_rasters(
@@ -470,18 +431,16 @@ def _collect_sibling_rasters(
     active_file: Path,
     artifact_descriptions: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Summarize all sibling GeoTIFFs in `outputs_dir` joined with `result.json` descriptions."""
     import rasterio
 
     desc_map = artifact_descriptions or {}
+    ws_cmap = _collect_workspace_class_labels(outputs_dir)
     siblings: List[Dict[str, Any]] = []
     if not outputs_dir.is_dir():
         return siblings
-    import numpy as np
 
     tifs = sorted(outputs_dir.glob("*.tif")) + sorted(outputs_dir.glob("*.tiff"))
     for tf in tifs[:14]:
-        # Skip raw RGB animation frames if thematic rasters exist
         if len(tifs) > 4 and any(k in tf.stem.lower() for k in ("rgb_frame", "truecolor_frame")):
             continue
         try:
@@ -491,7 +450,7 @@ def _collect_sibling_rasters(
                 unit = btags.get("units") or tags.get("units") or ""
                 entry: Dict[str, Any] = {
                     "file_name": tf.name,
-                    "is_active": tf.resolve() == active_file.resolve(),
+                    "is_active": tf.resolve() == active_file.resolve() if active_file.exists() else False,
                     "title": humanize_key(tf.stem),
                     "description": desc_map.get(tf.name, ""),
                     "bands": src.count,
@@ -499,7 +458,6 @@ def _collect_sibling_rasters(
                     "dtype": str(src.dtypes[0]),
                     "unit": str(unit) if unit else "",
                 }
-                # Real per-layer statistics so the LLM can ground thresholds & recipes in actual data
                 scale = min(1.0, 256 / max(src.height, src.width))
                 arr = src.read(
                     1,
@@ -522,7 +480,7 @@ def _collect_sibling_rasters(
                     })
                     uniq = np.unique(vals)
                     if uniq.size <= 24 and bool(np.all(uniq == np.floor(uniq))):
-                        labels: Dict[str, str] = {}
+                        labels: Dict[str, str] = {str(k): v for k, v in ws_cmap.items()}
                         for tk, tv in {**tags, **btags}.items():
                             mk = re.match(r"^(?:class|label|category|cat|val|value|code)[_-]?(-?\d+)$", str(tk).strip(), re.I)
                             if mk and str(tv).strip():
@@ -538,11 +496,9 @@ def _collect_sibling_rasters(
 
 
 def _collect_geojson_vectors(run_dir: Path, outputs_dir: Path) -> List[Dict[str, Any]]:
-    """Discover GeoJSON vector layers across `outputs/` and `staged_inputs/` with attribute summaries."""
     cwd = Path.cwd()
     candidates: List[Tuple[Path, str]] = []
     seen: set[Path] = set()
-
     for folder, src_label in ((outputs_dir, "output"), (run_dir / "staged_inputs", "staged_input")):
         if folder.is_dir():
             for gj in sorted(folder.glob("*.geojson")):
@@ -560,140 +516,45 @@ def _collect_geojson_vectors(run_dir: Path, outputs_dir: Path) -> List[Dict[str,
             feats = gdata.get("features") if isinstance(gdata, dict) else None
             if not isinstance(feats, list):
                 continue
-            cnt = len(feats)
-            geom_types: Dict[str, int] = {}
-            attr_counts: Dict[str, Dict[str, int]] = {}
-
-            for f in feats[:1500]:
-                if not isinstance(f, dict):
-                    continue
-                gt = (f.get("geometry") or {}).get("type")
+            geom_types: set[str] = set()
+            for f in feats[:500]:
+                gt = (f.get("geometry") or {}).get("type") if isinstance(f, dict) else None
                 if gt:
-                    geom_types[str(gt)] = geom_types.get(str(gt), 0) + 1
-                props = f.get("properties")
-                if isinstance(props, dict):
-                    for pk, pv in list(props.items())[:8]:
-                        if pv is None or pk.lower() in ("id", "osm_id", "fid", "gid", "uid", "name"):
-                            continue
-                        if isinstance(pv, str) and len(pv) <= 32:
-                            bucket = attr_counts.setdefault(pk, {})
-                            bucket[pv] = bucket.get(pv, 0) + 1
-
-            top_attr: Optional[Dict[str, Any]] = None
-            for ak, bucket in attr_counts.items():
-                if 1 < len(bucket) <= 20:
-                    sorted_b = sorted(bucket.items(), key=lambda x: -x[1])[:5]
-                    top_attr = {
-                        "field": ak,
-                        "top_values": [{"label": k, "count": v} for k, v in sorted_b],
-                    }
-                    break
-
+                    geom_types.add(str(gt))
             try:
                 gj_rel = gj.relative_to(cwd).as_posix()
             except ValueError:
                 gj_rel = str(gj)
-            try:
-                url_rel = gj.resolve().relative_to((cwd / "runs").resolve()).as_posix()
-                gj_url = f"/runs/{url_rel}"
-            except ValueError:
-                gj_url = ""
-
             vectors_out.append({
                 "id": gj_rel,
                 "label": humanize_key(gj.stem),
-                "value": cnt,
+                "value": len(feats),
                 "unit": "feat",
                 "color": _PALETTE[idx % len(_PALETTE)],
                 "path": gj_rel,
-                "url": gj_url,
                 "source": src_label,
-                "geometry_types": list(geom_types.keys()),
-                "attribute_summary": top_attr,
+                "geometry_types": list(geom_types),
             })
         except Exception:
             continue
     return vectors_out
 
 
-def _collect_outputs_class_map(outputs_dir: Path) -> Dict[int, str]:
-    """Read integer class/transition labels dynamically from sibling GeoTIFF tags in `outputs_dir`."""
-    cmap: Dict[int, str] = {}
-    if not outputs_dir.is_dir():
-        return cmap
-    try:
-        import rasterio
-    except Exception:
-        return cmap
-    for tf in sorted(outputs_dir.glob("*.tif"))[:12]:
-        try:
-            with rasterio.open(tf) as src:
-                for tag_dict in (src.tags() or {}, src.tags(1) if src.count >= 1 else {}):
-                    for tk, tv in tag_dict.items():
-                        if not tv or not str(tv).strip():
-                            continue
-                        mk = re.match(r"^(?:class|label|category|cat|val|value|code)[_-]?(-?\d+)$", str(tk).strip(), re.I)
-                        if mk:
-                            cid = int(mk.group(1))
-                            lbl = str(tv).strip()
-                            lbl = re.sub(r"\s+to\s+", " → ", lbl, flags=re.I)
-                            if cid not in cmap:
-                                cmap[cid] = lbl[0].upper() + lbl[1:]
-        except Exception:
-            continue
-    return cmap
-
-
-def _clean_transition_label(raw_key: str, class_map: Optional[Dict[int, str]] = None) -> str:
-    """Clean coded transition keys like '1:Green -> 3:Bare' or '3_to_2' into readable labels."""
-    s = str(raw_key or "").strip()
-    if "->" in s or "→" in s:
-        sep = "->" if "->" in s else "→"
-        parts = [re.sub(r"^\d+\s*:\s*", "", p.strip()) for p in s.split(sep)]
-        parts = [re.sub(r"\s+proxy$", "", p, flags=re.I).strip() for p in parts]
-        return " → ".join(parts)
-    m_to = re.match(r"^(\d+)\s*(?:_to_|to|-)\s*(\d+)$", s, re.I)
-    if m_to:
-        f_id, t_id = int(m_to.group(1)), int(m_to.group(2))
-        if class_map:
-            tc = f_id * 10 + t_id
-            if tc in class_map:
-                return class_map[tc]
-            if f_id in class_map and t_id in class_map:
-                return f"{class_map[f_id]} → {class_map[t_id]}"
-        return f"{f_id} → {t_id}"
-    return humanize_key(s)
-
-
-def _extract_result_science(
-    outputs_dir: Path,
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """
-    Extract lossless, bounded scientific evidence and named chart/bar datasets
-    from `result.json` across the entire workspace without domain hardcoding.
-    """
+def _extract_result_science(outputs_dir: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Extract quantitative metrics and chart datasets (series, bars, transition matrices, Sankey flows) from `result.json`."""
     science: Dict[str, Any] = {
         "has_result_json": False,
         "status": None,
         "confidence": None,
-        "quantitative_metrics": [],
-        "key_findings": [],
-        "analyses_performed": [],
-        "scientific_warning": "",
-        "limitations": "",
-        "uncertainty": "",
-        "interpretation": "",
         "summary": "",
-        "datasets_provenance": [],
+        "analyses_performed": [],
+        "quantitative_metrics": [],
         "artifact_descriptions": {},
     }
     named_datasets: Dict[str, Any] = {}
-
     res_path = outputs_dir / "result.json"
     if not res_path.is_file():
         return science, named_datasets
-
-    outputs_class_map = _collect_outputs_class_map(outputs_dir)
 
     try:
         rj = json.loads(res_path.read_text(encoding="utf-8", errors="ignore"))
@@ -705,62 +566,10 @@ def _extract_result_science(
     science["has_result_json"] = True
     science["status"] = rj.get("status")
     science["confidence"] = str(rj["confidence"]) if rj.get("confidence") is not None else None
-
-    # 1. Clean narrative & caveat fields
-    science["summary"] = _clean_text(rj.get("summary") or rj.get("answer") or rj.get("conclusion"), 280)
-    science["scientific_warning"] = _clean_text(rj.get("scientific_warning") or rj.get("warnings"), 260)
-    science["limitations"] = _clean_text(rj.get("limitations") or rj.get("caveats"), 260)
-    science["uncertainty"] = _clean_text(rj.get("uncertainty"), 220)
-    interp_raw = rj.get("interpretation")
-    if isinstance(interp_raw, dict):
-        if not science["confidence"] and interp_raw.get("confidence"):
-            science["confidence"] = str(interp_raw.get("confidence"))[:64]
-        meaning = interp_raw.get("physical_meaning") or interp_raw.get("meaning") or interp_raw
-        science["interpretation"] = _clean_text(meaning, 240)
-    else:
-        science["interpretation"] = _clean_text(interp_raw, 240)
-
-    # 2. Key findings & analyses performed
-    raw_kf = rj.get("key_findings")
-    if isinstance(raw_kf, list):
-        for item in raw_kf[:6]:
-            cleaned = _clean_text(item, 190)
-            if cleaned:
-                science["key_findings"].append(cleaned)
-    elif raw_kf:
-        cleaned = _clean_text(raw_kf, 220)
-        if cleaned:
-            science["key_findings"].append(cleaned)
-
-    raw_ap = rj.get("analyses_performed") or rj.get("methodology") or rj.get("method")
+    science["summary"] = str(rj.get("summary") or rj.get("answer") or "")[:280]
+    raw_ap = rj.get("analyses_performed") or rj.get("methodology") or []
     if isinstance(raw_ap, list):
-        for step in raw_ap[:6]:
-            cs = _clean_text(step, 150)
-            if cs:
-                science["analyses_performed"].append(cs)
-    elif raw_ap:
-        cs = _clean_text(raw_ap, 200)
-        if cs:
-            science["analyses_performed"].append(cs)
-
-    # 3. Source datasets provenance & output_artifacts descriptions
-    if isinstance(rj.get("datasets"), list):
-        for ds in rj["datasets"][:5]:
-            if isinstance(ds, dict):
-                science["datasets_provenance"].append({
-                    "file": ds.get("file") or ds.get("name"),
-                    "crs": ds.get("crs"),
-                    "dimensions": ds.get("dimensions"),
-                    "sensor": ds.get("sensor"),
-                    "date": ds.get("date"),
-                })
-    elif isinstance(rj.get("datasets"), dict):
-        ds_d = rj["datasets"]
-        science["datasets_provenance"].append({
-            "sensor": ds_d.get("sensor"),
-            "crs": ds_d.get("crs"),
-            "dates": ds_d.get("dates"),
-        })
+        science["analyses_performed"] = [str(x)[:140] for x in raw_ap[:6]]
 
     if isinstance(rj.get("output_artifacts"), list):
         for oa in rj["output_artifacts"]:
@@ -770,310 +579,136 @@ def _extract_result_science(
                 if fn and desc:
                     science["artifact_descriptions"][Path(str(fn)).name] = str(desc)
 
-    # 4. Structure-aware extraction of scalar quantitative metrics & chart/bar datasets
     seen_metric_keys: set[str] = set()
     raw_candidates: List[Dict[str, Any]] = []
 
-    def _extract_list_dataset(list_key: str, rows: List[Dict[str, Any]]) -> None:
-        if len(named_datasets) >= 8 or not rows:
-            return
-        sample = rows[0]
-        cols = list(sample.keys())
-        date_col = next((c for c in cols if any(t in c.lower() for t in ("date", "year", "period", "time"))), None)
-        label_col = next((c for c in cols if any(t in c.lower() for t in ("label", "transition", "class", "name", "category", "type"))), None)
-        num_cols = [
-            c for c in cols
-            if c not in (date_col, label_col, "row", "col", "index", "id", "longitude", "latitude", "lon", "lat", "centroid_lon", "centroid_lat", "previous_date")
-            and isinstance(sample.get(c), (int, float))
-            and not isinstance(sample.get(c), bool)
-        ]
-        if not num_cols:
-            return
-        val_col = next(
-            (c for c in num_cols if any(p in c.lower() for p in ("area_km2", "area_ha", "area", "pct", "percent", "contributing", "value", "mean", "depth", "storage"))),
-            num_cols[0],
-        )
-        unit = infer_unit_from_key(val_col)
-        ds_name = re.sub(r"[^a-z0-9_]", "_", list_key.lower()).strip("_") or f"table_{len(named_datasets)}"
-        if ds_name in named_datasets:
-            return
-
-        if date_col and len(rows) >= 2:
-            labels = [str(r.get(date_col, ""))[:10] for r in rows[:24] if isinstance(r.get(val_col), (int, float))]
-            values = [round(float(r.get(val_col, 0.0)), 3) for r in rows[:24] if isinstance(r.get(val_col), (int, float))]
-            if len(values) >= 2:
-                named_datasets[ds_name] = {
-                    "kind": "series",
-                    "title": humanize_key(list_key),
-                    "metric": humanize_key(val_col),
-                    "unit": unit,
-                    "labels": labels,
-                    "values": values,
-                }
-        else:
-            bar_items: List[Dict[str, Any]] = []
-            for idx_r, r in enumerate(rows[:10]):
-                if not isinstance(r.get(val_col), (int, float)):
-                    continue
-                if label_col and r.get(label_col):
-                    lbl = str(r[label_col])
-                elif "from" in r and "to" in r:
-                    lbl = f"{r['from']} → {r['to']}"
-                elif "centroid_lat" in r and "centroid_lon" in r:
-                    depth_s = f" · {float(r['max_fill_depth_m']):.1f}m deep" if isinstance(r.get("max_fill_depth_m"), (int, float)) else ""
-                    lbl = f"Patch #{idx_r + 1} ({float(r['centroid_lat']):.3f}°, {float(r['centroid_lon']):.3f}°){depth_s}"
-                elif "latitude" in r and "longitude" in r:
-                    lbl = f"({float(r['latitude']):.3f}°, {float(r['longitude']):.3f}°)"
-                else:
-                    lbl = f"Item #{idx_r + 1}"
-                item_dict: Dict[str, Any] = {
-                    "id": f"{ds_name}_{idx_r}",
-                    "label": lbl,
-                    "value": round(float(r[val_col]), 2),
-                    "unit": unit,
-                    "color": _PALETTE[idx_r % len(_PALETTE)],
-                }
-                lat_v = r.get("centroid_lat", r.get("latitude", r.get("lat")))
-                lon_v = r.get("centroid_lon", r.get("longitude", r.get("lon")))
-                if isinstance(lat_v, (int, float)) and isinstance(lon_v, (int, float)):
-                    item_dict["lat"] = float(lat_v)
-                    item_dict["lon"] = float(lon_v)
-                if isinstance(r.get("bbox"), list) and len(r["bbox"]) >= 4:
-                    item_dict["bbox"] = [float(x) for x in r["bbox"][:4]]
-                bar_items.append(item_dict)
-            if bar_items:
-                named_datasets[ds_name] = {
-                    "kind": "bars",
-                    "title": humanize_key(list_key),
-                    "metric": humanize_key(val_col),
-                    "unit": unit,
-                    "items": bar_items,
-                }
-
     def _try_extract_dict_table(dict_key: str, obj: Dict[str, Any]) -> bool:
-        """
-        Detect and convert dict-of-dicts tables in `result.json` into named datasets:
-        1. Date-keyed dict-of-dicts (`by_date`, `dates`, `class_area_by_year`) -> time-series `SparkChart`
-           AND latest-date class breakdown `BarList`.
-        2. Category/Transition-keyed dict-of-dicts (`2020_to_2026_transition_counts`, `transition_matrix`)
-           -> ranked `BarList`.
-        Returns True if `obj` was consumed as a structured multi-row table (so its raw cells don't pollute scalar metrics).
-        """
         if not obj or not all(isinstance(v, dict) for v in obj.values()):
             return False
-
         keys = list(obj.keys())
-        # Case A: Date-keyed dictionary (e.g. "2020-05-20", "2018", etc.)
+
+        # Case A: Date-keyed dictionary -> Time Series
         if len(keys) >= 2 and all(_DATE_KEY_RE.match(str(k).strip()) for k in keys):
             date_keys = sorted(keys)
             first_val = obj[date_keys[0]]
-
-            # Subcase A1: Nested `class_areas` dict inside each date (like task_2 `statistics.dates`)
-            if isinstance(first_val.get("class_areas"), dict):
-                all_classes = list(first_val["class_areas"].keys())
-                for cls_idx, cls_name in enumerate(all_classes[:3]):
-                    vals: List[float] = []
-                    lbls: List[str] = []
-                    unit = "ha"
-                    for dk in date_keys:
-                        c_entry = (obj[dk].get("class_areas") or {}).get(cls_name)
-                        if isinstance(c_entry, dict):
-                            v = c_entry.get("area_km2", c_entry.get("area_ha", c_entry.get("share_of_valid_percent")))
-                            if isinstance(v, (int, float)):
-                                vals.append(round(float(v), 2))
-                                lbls.append(str(dk)[:10])
-                                unit = "km²" if "area_km2" in c_entry else ("ha" if "area_ha" in c_entry else "%")
-                    if len(vals) >= 2:
-                        ds_slug = re.sub(r"[^a-z0-9_]", "_", f"trend_{cls_name}".lower()).strip("_")[:28]
-                        if ds_slug not in named_datasets and len(named_datasets) < 8:
-                            named_datasets[ds_slug] = {
-                                "kind": "series",
-                                "title": f"{humanize_key(cls_name)} Trajectory",
-                                "metric": f"Area ({unit})",
-                                "unit": unit,
-                                "labels": lbls,
-                                "values": vals,
-                            }
-                return True
-
-            # Subcase A2: Class code sub-dicts inside each year (like task_3 `class_area_by_year["2018"]["1"]`)
-            if all(isinstance(v, dict) for v in first_val.values()):
-                sub_keys = list(first_val.keys())
-                for sk in sub_keys[:3]:
-                    sample_sub = first_val[sk]
-                    cls_title = str(sample_sub.get("class") or sample_sub.get("label") or f"Class {sk}")
-                    val_k = next((k for k in ("area_km2", "area_ha", "pct", "pixels") if isinstance(sample_sub.get(k), (int, float))), None)
-                    if not val_k:
-                        continue
-                    unit = infer_unit_from_key(val_k)
-                    vals = []
-                    lbls = []
-                    for dk in date_keys:
-                        sv = (obj[dk].get(sk) or {}).get(val_k)
-                        if isinstance(sv, (int, float)):
-                            vals.append(round(float(sv), 2))
-                            lbls.append(str(dk)[:10])
-                    if len(vals) >= 2:
-                        ds_slug = re.sub(r"[^a-z0-9_]", "_", f"yearly_{cls_title}".lower()).strip("_")[:28]
-                        if ds_slug not in named_datasets and len(named_datasets) < 8:
-                            named_datasets[ds_slug] = {
-                                "kind": "series",
-                                "title": f"{cls_title[:32]} ({date_keys[0]}–{date_keys[-1]})",
-                                "metric": humanize_key(val_k),
-                                "unit": unit,
-                                "labels": lbls,
-                                "values": vals,
-                            }
-                return True
-
-            # Subcase A3: Flat numeric properties per date (like task_5 `by_date["2020-05-20"]["green_vegetation_ha"]`)
             cand_fields = [
                 k for k, v in first_val.items()
                 if isinstance(v, (int, float))
                 and not isinstance(v, bool)
-                and not any(skip in k.lower() for skip in ("valid_land_pixels", "valid_land_area", "valid_pixels", "change_vs_first", "loss_vs_first"))
+                and not any(skip in k.lower() for skip in ("valid_pixel", "valid_land_pixel", "pixel_area", "threshold", "pixels"))
             ]
+            if not cand_fields:
+                cand_fields = [
+                    k for k, v in first_val.items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and "valid" not in k.lower()
+                ]
+            cand_fields.sort(
+                key=lambda c: 0 if any(p in c.lower() for p in ("area_km2", "km2", "area_ha", "ha", "area", "pct", "mean", "depth", "storage")) else 1
+            )
             for cf in cand_fields[:3]:
-                vals = []
-                lbls = []
-                for dk in date_keys:
-                    sv = obj[dk].get(cf)
-                    if isinstance(sv, (int, float)):
-                        vals.append(round(float(sv), 3))
-                        lbls.append(str(dk)[:10])
+                vals = [round(float(obj[dk][cf]), 3) for dk in date_keys if isinstance(obj[dk].get(cf), (int, float))]
+                lbls = [str(dk)[:10] for dk in date_keys if isinstance(obj[dk].get(cf), (int, float))]
                 if len(vals) >= 2:
-                    unit = infer_unit_from_key(cf)
                     ds_slug = re.sub(r"[^a-z0-9_]", "_", f"series_{cf}".lower()).strip("_")[:28]
-                    if ds_slug not in named_datasets and len(named_datasets) < 8:
-                        named_datasets[ds_slug] = {
-                            "kind": "series",
-                            "title": f"{humanize_key(cf)} ({date_keys[0][:4]}–{date_keys[-1][:4]})",
-                            "metric": humanize_key(cf),
-                            "unit": unit,
-                            "labels": lbls,
-                            "values": vals,
-                        }
+                    named_datasets[ds_slug] = {
+                        "kind": "series",
+                        "title": humanize_key(cf),
+                        "metric": humanize_key(cf),
+                        "unit": infer_unit_from_key(cf),
+                        "labels": lbls,
+                        "values": vals,
+                    }
             return True
 
-        # Case B: Transition / Category matrix dict-of-dicts (e.g. `2020_to_2026_transition_counts`, `transition_matrix`)
+        # Case B: Transition / Category matrix dict-of-dicts -> Bars + 2D Matrix + Sankey Flow
         if len(keys) >= 2:
             first_row = obj[keys[0]]
-            # Check if nested Date-pair -> Transition dict (like task_5 `transition_matrices_consecutive_dates`)
-            if all(isinstance(v, dict) for v in first_row.values()) and any("_to_" in str(k) for k in keys):
-                last_period_k = keys[-1]
-                _try_extract_dict_table(last_period_k, obj[last_period_k])
-                return True
-
             val_col = next(
                 (c for c in ("area_km2", "area_ha", "percent_of_common_valid", "pct_common_land", "pct", "pixels") if isinstance(first_row.get(c), (int, float))),
                 None,
             )
             if val_col:
+                ws_cmap = _collect_workspace_class_labels(outputs_dir)
                 unit = infer_unit_from_key(val_col)
                 items: List[Dict[str, Any]] = []
+                matrix_pairs: List[Tuple[str, str, float]] = []
                 for idx_k, (rk, rv) in enumerate(obj.items()):
                     if not isinstance(rv, dict) or not isinstance(rv.get(val_col), (int, float)):
                         continue
                     if "from" in rv and "to" in rv:
-                        f_s = str(rv["from"]).split("(")[0].strip()
-                        t_s = str(rv["to"]).split("(")[0].strip()
+                        f_s = re.sub(r"^\d+\s*:\s*", "", str(rv["from"]).split("(")[0].strip())
+                        t_s = re.sub(r"^\d+\s*:\s*", "", str(rv["to"]).split("(")[0].strip())
                         lbl = f"{f_s} → {t_s}"
-                        is_same = f_s.lower() == t_s.lower()
+                    elif isinstance(rv.get("class") or rv.get("label"), str):
+                        lbl = str(rv.get("class") or rv.get("label"))
                     else:
-                        lbl = _clean_transition_label(rk, outputs_class_map)
-                        parts_arrow = [x.strip().lower() for x in lbl.split("→")]
-                        m_same_code = re.match(r"^(\d+)\s*(?:_to_|to|-)\s*(\d+)$", str(rk).strip(), re.I)
-                        is_same = (
-                            (len(parts_arrow) == 2 and parts_arrow[0] == parts_arrow[1])
-                            or (bool(m_same_code) and m_same_code.group(1) == m_same_code.group(2))
-                            or ("persistent" in lbl.lower())
-                        )
+                        rk_s = str(rk).strip()
+                        if rk_s.lstrip("-").isdigit() and int(rk_s) in ws_cmap:
+                            lbl = ws_cmap[int(rk_s)]
+                        else:
+                            m_to = re.match(r"^(\d+)\s*(?:_to_|to|->|→)\s*(\d+)$", rk_s, re.I)
+                            if m_to:
+                                c1, c2 = int(m_to.group(1)), int(m_to.group(2))
+                                lbl = f"{ws_cmap.get(c1, f'Class {c1}')} → {ws_cmap.get(c2, f'Class {c2}')}"
+                            else:
+                                lbl = re.sub(r"\d+\s*:\s*", "", rk_s.replace("_to_", " → ").replace("->", " → "))
+                    val_f = round(float(rv[val_col]), 2)
                     items.append({
                         "id": f"tr_{idx_k}",
                         "label": lbl,
-                        "value": round(float(rv[val_col]), 2),
+                        "value": val_f,
                         "unit": unit,
-                        "is_unchanged": is_same,
+                        "color": _PALETTE[idx_k % len(_PALETTE)],
                     })
-                if items:
-                    # Prioritize actual transitions (changes) first if there are > 4 items, then sort by magnitude
-                    changed_items = [it for it in items if not it.get("is_unchanged") and it["value"] > 0]
-                    ranked = sorted(changed_items if len(changed_items) >= 3 else items, key=lambda x: -abs(x["value"]))[:8]
-                    for i_c, it in enumerate(ranked):
-                        it.pop("is_unchanged", None)
-                        it["color"] = _PALETTE[i_c % len(_PALETTE)]
-                    ds_slug = re.sub(r"[^a-z0-9_]", "_", dict_key.lower()).strip("_")[:28] or "transitions"
-                    if ds_slug not in named_datasets and len(named_datasets) < 8:
-                        named_datasets[ds_slug] = {
-                            "kind": "bars",
-                            "title": humanize_key(dict_key),
-                            "metric": humanize_key(val_col),
-                            "unit": unit,
-                            "items": ranked,
-                        }
-                    # Also preserve full 2D transition/confusion matrix for MatrixChart heatmap
-                    matrix_pairs: List[Tuple[str, str, float]] = []
-                    for it in items:
-                        lbl_s = str(it.get("label") or "")
-                        if "→" in lbl_s:
-                            p_from, p_to = [x.strip() for x in lbl_s.split("→", 1)]
-                            if p_from and p_to:
-                                matrix_pairs.append((p_from, p_to, float(it.get("value") or 0.0)))
-                    mat_obj = extract_matrix_2d_from_transitions(
-                        title=f"{humanize_key(dict_key)} Matrix",
-                        unit=unit,
-                        raw_pairs=matrix_pairs,
-                    )
-                    mat_slug = f"matrix_{ds_slug[:20]}"
-                    if mat_obj and mat_slug not in named_datasets and len(named_datasets) < 10:
-                        named_datasets[mat_slug] = mat_obj
-                    return True
+                    if "→" in lbl:
+                        p_from, p_to = [x.strip() for x in lbl.split("→", 1)]
+                        if p_from and p_to:
+                            matrix_pairs.append((p_from, p_to, val_f))
 
+                if items:
+                    ds_slug = re.sub(r"[^a-z0-9_]", "_", dict_key.lower()).strip("_")[:24] or "transitions"
+                    named_datasets[ds_slug] = {
+                        "kind": "bars",
+                        "title": humanize_key(dict_key),
+                        "metric": humanize_key(val_col),
+                        "unit": unit,
+                        "items": sorted(items, key=lambda x: -abs(x["value"]))[:8],
+                    }
+                    mat_obj = extract_matrix_2d_from_transitions(f"{humanize_key(dict_key)} Matrix", unit, matrix_pairs)
+                    if mat_obj:
+                        named_datasets[f"matrix_{ds_slug[:18]}"] = mat_obj
+                    sankey_obj = extract_sankey_from_transitions(f"{humanize_key(dict_key)} Flow", unit, matrix_pairs)
+                    if sankey_obj:
+                        named_datasets[f"sankey_{ds_slug[:18]}"] = sankey_obj
+                    return True
         return False
 
-    def _try_extract_parallel_arrays(section_name: str, obj: Dict[str, Any]) -> None:
-        """Detect parallel `dates` + numeric array (e.g. task_4 `dates` + `areas_km2`)."""
-        if not isinstance(obj, dict) or len(named_datasets) >= 8:
-            return
-        date_list = obj.get("dates") or obj.get("years")
-        if not isinstance(date_list, list) or len(date_list) < 2:
-            return
-        for k, v in obj.items():
-            if k in ("dates", "years") or not isinstance(v, list) or len(v) != len(date_list):
-                continue
-            if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
-                ds_slug = re.sub(r"[^a-z0-9_]", "_", f"{section_name}_{k}".lower()).strip("_")[:28]
-                if ds_slug not in named_datasets:
-                    unit = infer_unit_from_key(k)
-                    named_datasets[ds_slug] = {
-                        "kind": "series",
-                        "title": humanize_key(k),
-                        "metric": humanize_key(k),
-                        "unit": unit,
-                        "labels": [str(d)[:10] for d in date_list],
-                        "values": [round(float(x), 3) for x in v],
-                    }
-
-    def _metric_priority(full_k: str) -> int:
-        kl = full_k.lower()
-        # Deprioritize raw pixel counts, cell size dx/dy, and internal thresholds
-        if any(w in kl for w in ("threshold", "cell_size_m_d", "pixel_area_m2", "common_valid_pixel", "valid_pixels", "pixel_count")):
-            return 3
-        if kl.endswith("_pixels") and any(u in " ".join(seen_metric_keys) for u in ("_ha", "_km2", "_m2")):
-            return 2
-        # High priority for real scientific domain measurements (areas, deltas, depths, elevations, slopes, volumes, exposures)
-        if any(w in kl for w in ("net", "change", "delta", "loss", "lost", "gain", "area", "storage", "depth", "elevation", "slope", "corridor", "depression", "road", "building", "uhi", "albedo", "water")):
-            return 0
-        return 1
-
     def _walk_metrics(prefix: str, obj: Any, depth: int = 0) -> None:
-        if depth > 3 or len(raw_candidates) >= 48:
+        if depth > 3 or len(raw_candidates) >= 36:
             return
         if isinstance(obj, dict):
-            _try_extract_parallel_arrays(prefix or "series", obj)
+            date_list = obj.get("dates") or obj.get("years")
+            if isinstance(date_list, list) and len(date_list) >= 2:
+                for k, v in obj.items():
+                    if (
+                        k not in ("dates", "years")
+                        and not any(skip in k.lower() for skip in ("valid_pixel", "valid_land_pixel", "pixel_area", "threshold", "pixels"))
+                        and isinstance(v, list)
+                        and len(v) == len(date_list)
+                        and all(isinstance(x, (int, float)) for x in v)
+                    ):
+                        slug = re.sub(r"[^a-z0-9_]", "_", f"{prefix}_{k}".lower()).strip("_")[:28]
+                        named_datasets[slug] = {
+                            "kind": "series",
+                            "title": humanize_key(k),
+                            "metric": humanize_key(k),
+                            "unit": infer_unit_from_key(k),
+                            "labels": [str(d)[:10] for d in date_list],
+                            "values": [round(float(x), 3) for x in v],
+                        }
             for k, v in obj.items():
                 kl = str(k).lower()
-                if kl in ("row", "col", "x", "y", "lon", "lat", "longitude", "latitude", "crs", "bounds", "bbox", "not_applicable", "transition_encoding", "comparison", "major_patch_coordinates"):
+                if kl in ("row", "col", "x", "y", "lon", "lat", "longitude", "latitude", "crs", "bounds", "bbox"):
                     continue
                 full_k = f"{prefix}_{k}" if prefix else str(k)
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -1081,94 +716,29 @@ def _extract_result_science(
                         seen_metric_keys.add(full_k)
                         unit = infer_unit_from_key(full_k)
                         fv = float(v)
-                        # Always include parent context when leaf key is generic (e.g. min, max, median, p90, area_ha, pixels)
-                        use_full_label = depth >= 1 and (
-                            kl in ("min", "max", "mean", "median", "p10", "p90", "p95", "p99", "dx", "dy", "area_ha", "area_km2", "pixels", "patch_count")
-                            or len(kl) <= 6
-                        )
                         raw_candidates.append({
                             "key": full_k,
-                            "label": humanize_key(full_k if use_full_label else (k if depth == 0 else full_k)),
+                            "label": humanize_key(full_k),
                             "raw_value": round(fv, 4),
                             "unit": unit,
                             "formatted": format_metric_value(fv, unit),
-                            "_prio": _metric_priority(full_k),
                         })
                 elif isinstance(v, dict):
-                    if set(v.keys()) in ({"x", "y"}, {"dx", "dy"}) and all(isinstance(vv, (int, float)) for vv in v.values()):
-                        vals_xy = list(v.values())
-                        avg_v = (float(vals_xy[0]) + float(vals_xy[1])) / 2.0
-                        unit = infer_unit_from_key(full_k) or "m"
-                        raw_candidates.append({
-                            "key": full_k,
-                            "label": humanize_key(k),
-                            "raw_value": round(avg_v, 2),
-                            "unit": unit,
-                            "formatted": f"{float(vals_xy[0]):.1f}×{float(vals_xy[1]):.1f} {unit}".strip(),
-                            "_prio": 2,
-                        })
-                    else:
-                        # Check if this sub-dict is a date-keyed or transition-keyed table first!
-                        if _try_extract_dict_table(str(k), v):
-                            continue
+                    if not _try_extract_dict_table(str(k), v):
                         _walk_metrics(k if depth == 0 else full_k, v, depth + 1)
-                elif isinstance(v, list) and v and isinstance(v[0], dict):
-                    _extract_list_dataset(str(k), v)
 
     for section_key in ("change_detection", "statistics", "metrics", "area_summary"):
         if section_key in rj:
             _walk_metrics("", rj[section_key], 0)
 
-    for top_list_key in ("transitions", "change_matrix"):
-        if isinstance(rj.get(top_list_key), list) and rj[top_list_key]:
-            _extract_list_dataset(top_list_key, rj[top_list_key])
-        elif isinstance(rj.get(top_list_key), dict) and rj[top_list_key]:
-            _try_extract_dict_table(top_list_key, rj[top_list_key])
-
-    # Sort extracted scalar metrics by scientific priority (preserving discovery order within each tier)
-    # and deduplicate metrics that share the exact same formatted value + semantic meaning across change_detection & statistics
-    raw_candidates.sort(key=lambda m: m["_prio"])
-    quant_metrics: List[Dict[str, Any]] = []
-    seen_val_signatures: set[Tuple[str, str]] = set()
-    for m in raw_candidates:
-        # Normalize label words (drop generic prefix words like 'endpoint', 'first', 'last', '2018', '2024', 'candidate')
-        norm_words = tuple(
-            sorted(
-                w.lower()
-                for w in m["label"].split()
-                if w.lower() not in ("endpoint", "candidate", "change", "delta", "area", "first", "last", "to", "2018", "2020", "2024", "2026")
-            )
-        )
-        sig = (m["formatted"], " ".join(norm_words[:3]))
-        if sig in seen_val_signatures and m["_prio"] >= 0 and len(norm_words) >= 1:
-            continue
-        seen_val_signatures.add(sig)
-        quant_metrics.append({k: v for k, v in m.items() if k != "_prio"})
-        if len(quant_metrics) >= 16:
-            break
-
-    # Deduplicate named_datasets that contain identical numeric values arrays
-    deduped_datasets: Dict[str, Any] = {}
-    seen_series_vals: set[Tuple[float, ...]] = set()
-    for ds_k, ds_v in named_datasets.items():
-        if ds_v.get("kind") == "series":
-            v_tup = tuple(round(float(x), 2) for x in (ds_v.get("values") or []))
-            if v_tup and v_tup in seen_series_vals:
-                continue
-            if v_tup:
-                seen_series_vals.add(v_tup)
-        deduped_datasets[ds_k] = ds_v
-
-    science["quantitative_metrics"] = quant_metrics
-    return science, deduped_datasets
+    science["quantitative_metrics"] = raw_candidates[:12]
+    return science, named_datasets
 
 
 def _collect_csv_datasets(outputs_dir: Path, named_datasets: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Parse sibling CSV files into structured summaries and `/datasets/<name>` chart/bar sources."""
     summaries: List[Dict[str, Any]] = []
     if not outputs_dir.is_dir():
         return summaries
-
     for cp in sorted(outputs_dir.glob("*.csv"))[:4]:
         try:
             with cp.open("r", encoding="utf-8", errors="ignore") as cf:
@@ -1176,77 +746,386 @@ def _collect_csv_datasets(outputs_dir: Path, named_datasets: Dict[str, Any]) -> 
             if not rows or not rows[0]:
                 continue
             cols = list(rows[0].keys())
-            summaries.append({
-                "file": cp.name,
-                "row_count": len(rows),
-                "columns": cols[:10],
-                "sample_rows": rows[:3],
-            })
+            summaries.append({"file": cp.name, "row_count": len(rows), "columns": cols[:10]})
             ds_key = f"csv_{re.sub(r'[^a-z0-9_]', '_', cp.stem.lower())[:24]}"
-            if ds_key in named_datasets or len(named_datasets) >= 8:
-                continue
-
             date_col = next((c for c in cols if any(k in c.lower() for k in ("date", "time", "year", "period"))), None)
-            label_col = next((c for c in cols if any(k in c.lower() for k in ("class", "label", "name", "category", "transition", "zone", "district"))), None)
-            num_cols: List[str] = []
+            num_cols = []
             for c in cols:
-                if c in (date_col, label_col):
+                if c == date_col:
                     continue
-                if any(skip in c.lower() for skip in ("valid_pixel", "pixel_area", "threshold")):
+                if any(skip in c.lower() for skip in ("valid_pixel", "pixel_area", "threshold", "pixels")):
                     continue
                 try:
                     float(rows[0][c])
                     num_cols.append(c)
                 except (TypeError, ValueError):
                     continue
-            if not num_cols:
-                continue
-            val_col = num_cols[0]
-            unit = infer_unit_from_key(val_col)
-
-            if date_col and len(rows) >= 2:
-                labels: List[str] = []
-                vals: List[float] = []
-                for r in rows[:30]:
-                    try:
-                        vals.append(round(float(r[val_col]), 3))
-                        labels.append(str(r.get(date_col, ""))[:10])
-                    except (TypeError, ValueError):
-                        continue
-                if len(vals) >= 2:
-                    named_datasets[ds_key] = {
-                        "kind": "series",
-                        "title": humanize_key(cp.stem),
-                        "metric": humanize_key(val_col),
-                        "unit": unit,
-                        "labels": labels,
-                        "values": vals,
-                    }
-            elif label_col:
-                items: List[Dict[str, Any]] = []
-                for idx_r, r in enumerate(rows[:10]):
-                    try:
-                        fv = round(float(r[val_col]), 2)
-                        items.append({
-                            "id": f"{ds_key}_{idx_r}",
-                            "label": str(r.get(label_col) or f"Row {idx_r+1}"),
-                            "value": fv,
-                            "unit": unit,
-                            "color": _PALETTE[idx_r % len(_PALETTE)],
-                        })
-                    except (TypeError, ValueError):
-                        continue
-                if items:
-                    named_datasets[ds_key] = {
-                        "kind": "bars",
-                        "title": humanize_key(cp.stem),
-                        "metric": humanize_key(val_col),
-                        "unit": unit,
-                        "items": items,
-                    }
+            if date_col and num_cols and len(rows) >= 2:
+                val_col = next(
+                    (c for c in num_cols if any(p in c.lower() for p in ("area_km2", "km2", "area_ha", "ha", "area", "pct", "mean", "value"))),
+                    num_cols[0],
+                )
+                named_datasets[ds_key] = {
+                    "kind": "series",
+                    "title": humanize_key(cp.stem),
+                    "metric": humanize_key(val_col),
+                    "unit": infer_unit_from_key(val_col),
+                    "labels": [str(r.get(date_col, ""))[:10] for r in rows[:30]],
+                    "values": [round(float(r.get(val_col, 0) or 0), 3) for r in rows[:30]],
+                }
         except Exception:
             continue
     return summaries
+
+
+def _synthesize_interpretation(ds: Any, unit_override: str = "") -> str:
+    """
+    Generate a verified, data-backed 1-sentence plain-English takeaway for any dataset
+    so non-technical users immediately understand what the chart communicates.
+    Zero fabricated numbers — computed strictly from the dataset's actual values.
+    """
+    if isinstance(ds, list) and ds and isinstance(ds[0], dict):
+        top = ds[0]
+        lbl = top.get("label") or top.get("name") or "Top category"
+        val = top.get("value", top.get("pct"))
+        u = top.get("unit") or unit_override or "%"
+        area_s = f" ({top['area_km2']} km²)" if top.get("area_km2") is not None else ""
+        if len(ds) >= 2:
+            sec = ds[1]
+            sec_s = f", followed by {sec.get('label', 'second class')} ({sec.get('value', '')}{u})"
+        else:
+            sec_s = ""
+        return f"Dominated by {lbl} at {val}{u}{area_s}{sec_s}."
+
+    if not isinstance(ds, dict):
+        return ""
+
+    if ds.get("is_categorical") and isinstance(ds.get("classes"), list) and ds["classes"]:
+        return _synthesize_interpretation(ds["classes"])
+
+    kind = ds.get("kind")
+    unit = str(ds.get("unit") or unit_override or "").strip()
+    u_s = f" {unit}" if unit else ""
+
+    if kind == "distribution" or (isinstance(ds.get("distribution"), dict) and ds["distribution"].get("summary")):
+        s = (ds.get("distribution") or ds).get("summary") or {}
+        if s.get("mean") is not None and s.get("median") is not None:
+            return (
+                f"Typical value is {s['median']}{u_s} (average {s['mean']}{u_s}), "
+                f"with 90% of observations falling below {s.get('p90', s.get('max'))}{u_s}."
+            )
+
+    if kind == "series" or ("labels" in ds and "values" in ds):
+        vals = [float(x) for x in (ds.get("values") or []) if isinstance(x, (int, float))]
+        lbls = [str(x) for x in (ds.get("labels") or [])]
+        if len(vals) >= 2 and len(lbls) == len(vals):
+            delta = vals[-1] - vals[0]
+            pct = (delta / abs(vals[0]) * 100.0) if abs(vals[0]) > 1e-9 else 0.0
+            dir_word = "increased" if delta > 0 else ("decreased" if delta < 0 else "remained stable")
+            max_i = int(np.argmax(vals))
+            min_i = int(np.argmin(vals))
+            return (
+                f"Overall {dir_word} by {delta:+.2f}{u_s} ({pct:+.1f}%) from {lbls[0]} to {lbls[-1]} "
+                f"(peak: {vals[max_i]:.2f}{u_s} in {lbls[max_i]}; low: {vals[min_i]:.2f}{u_s} in {lbls[min_i]})."
+            )
+
+    if kind == "combo_bar_line":
+        l_vals = [float(x) for x in (ds.get("line_values") or []) if isinstance(x, (int, float))]
+        b_vals = [float(x) for x in (ds.get("bar_values") or []) if isinstance(x, (int, float))]
+        lbls = [str(x) for x in (ds.get("labels") or [])]
+        if len(b_vals) >= 2 and len(lbls) == len(b_vals):
+            ext_i = int(np.argmax(np.abs(b_vals)))
+            return (
+                f"Largest deviation occurred at {lbls[ext_i]} ({b_vals[ext_i]:+.2f} {ds.get('bar_unit', '')}), "
+                f"with trajectory ranging from {min(l_vals or [0]):.2f} to {max(l_vals or [0]):.2f} {ds.get('line_unit', '')}."
+            )
+
+    if kind == "scatter":
+        r = float(ds.get("pearson_r") or 0.0)
+        r2 = float(ds.get("r2") or 0.0)
+        strength = "Strong" if abs(r) >= 0.65 else ("Moderate" if abs(r) >= 0.35 else "Weak / negligible")
+        direction = "positive" if r > 0.05 else ("negative" if r < -0.05 else "flat")
+        return f"{strength} {direction} relationship between {ds.get('x_label', 'X')} and {ds.get('y_label', 'Y')} (r = {r:.2f}, R² = {r2:.2f})."
+
+    if kind == "sankey":
+        p_pct = ds.get("persistence_pct")
+        links = ds.get("links") or []
+        changed = [lk for lk in links if not lk.get("is_unchanged")]
+        top_chg = changed[0] if changed else (links[0] if links else None)
+        if top_chg:
+            return (
+                f"Largest shift is {top_chg['source']} → {top_chg['target']} ({top_chg['value']}{u_s}); "
+                f"overall class persistence is {p_pct}%."
+            )
+
+    if kind == "matrix_2d":
+        if ds.get("diverging"):
+            return "Blue cells indicate positive spatial correlation (layers rise together); red cells indicate inverse relationship."
+        if ds.get("diagonal_pct") is not None:
+            return f"Diagonal cells represent unchanged areas ({ds['diagonal_pct']}% persistence); off-diagonal cells show class transitions."
+
+    if kind == "boxplot":
+        cats = ds.get("categories") or []
+        means = ds.get("means") or []
+        if cats and len(means) == len(cats):
+            hi_i = int(np.argmax(means))
+            return f"{cats[hi_i]} exhibits the highest average ({means[hi_i]}{u_s}); boxes show middle 50% (Q1–Q3) and whiskers span p5–p95."
+
+    if kind == "polar_rose":
+        dom = ds.get("dominant_direction")
+        dpct = ds.get("dominant_pct")
+        if dom:
+            return f"Spatial slope/gradient is oriented primarily toward the {dom} sector ({dpct}% of directional flow)."
+
+    return ""
+
+
+def build_active_file_bundle(active_raster: Dict[str, Any]) -> Dict[str, Any]:
+    """Build the `/active_file` subtree for the A2UI data model (<50ms, 0 LLM calls on file switch)."""
+    is_cat = bool(active_raster.get("is_categorical"))
+    dist = active_raster.get("distribution")
+    cdf = active_raster.get("cdf")
+    classes = active_raster.get("classes") or []
+    hist = active_raster.get("histogram") or []
+    title = str(active_raster.get("title") or active_raster.get("file_name") or "Active Layer")
+    unit = str(active_raster.get("unit") or "")
+
+    if isinstance(dist, dict):
+        dist["interpretation"] = _synthesize_interpretation(dist, unit)
+    if isinstance(active_raster.get("polar_rose"), dict):
+        active_raster["polar_rose"]["interpretation"] = _synthesize_interpretation(active_raster["polar_rose"])
+    if isinstance(active_raster.get("combo_dist_cdf"), dict):
+        active_raster["combo_dist_cdf"]["interpretation"] = _synthesize_interpretation(active_raster["combo_dist_cdf"])
+
+    primary_chart_data = {
+        "is_categorical": is_cat,
+        "title": title,
+        "unit": unit,
+        "file_name": active_raster.get("file_name"),
+        "distribution": dist,
+        "cdf": cdf,
+        "classes": classes,
+        "histogram": hist,
+    }
+    primary_chart_data["interpretation"] = _synthesize_interpretation(primary_chart_data, unit)
+
+    kpi_items = [
+        {
+            "label": str(active_raster.get("primary_stat_label") or "Primary"),
+            "value": str(active_raster.get("primary_stat_value") or "—"),
+            "sub": str(active_raster.get("primary_stat_sub") or ""),
+            "unit": unit,
+        },
+        {
+            "label": str(active_raster.get("range_stat_label") or "Range"),
+            "value": str(active_raster.get("range_stat_value") or "—"),
+            "sub": str(active_raster.get("range_stat_sub") or ""),
+            "unit": unit,
+        },
+        {
+            "label": "Resolution",
+            "value": str(active_raster.get("resolution_label") or "—"),
+            "sub": str(active_raster.get("dimensions_label") or ""),
+            "unit": "",
+        },
+        {
+            "label": "Valid Coverage",
+            "value": str(active_raster.get("coverage_label") or "100%"),
+            "sub": str(active_raster.get("crs") or "EPSG:4326"),
+            "unit": "%",
+        },
+    ]
+
+    return {
+        "title": title,
+        "file_name": active_raster.get("file_name"),
+        "path": active_raster.get("path"),
+        "unit": unit,
+        "is_categorical": is_cat,
+        "is_rgb": bool(active_raster.get("is_rgb")),
+        "band_count": int(active_raster.get("band_count") or 1),
+        "active_band": int(active_raster.get("active_band") or 1),
+        "band_labels": active_raster.get("band_labels") or ["Band 1"],
+        "crs": active_raster.get("crs") or "EPSG:4326",
+        "dimensions": active_raster.get("dimensions"),
+        "pixel_size_m": active_raster.get("pixel_size_m"),
+        "min": active_raster.get("min"),
+        "max": active_raster.get("max"),
+        "mean": active_raster.get("mean"),
+        "median": active_raster.get("median"),
+        "std": active_raster.get("std"),
+        "iqr": active_raster.get("iqr"),
+        "p2": active_raster.get("p2"),
+        "p98": active_raster.get("p98"),
+        "valid_pct": active_raster.get("valid_pct", 100.0),
+        "distribution": dist,
+        "cdf": cdf,
+        "classes": classes,
+        "histogram": hist,
+        "polar_rose": active_raster.get("polar_rose"),
+        "combo_dist_cdf": active_raster.get("combo_dist_cdf"),
+        "primary_chart_data": primary_chart_data,
+        "kpis": kpi_items,
+    }
+
+
+def build_dashboard_data_model_and_manifest(
+    evidence: Dict[str, Any],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Construct the split A2UI data model (`/task/*` and `/active_file/*`) plus the `DatasetManifest` allowlist."""
+    active_raster = evidence.get("active_raster") or {}
+    active_file_bundle = build_active_file_bundle(active_raster)
+    result_science = evidence.get("result_science") or {}
+    quant_metrics = result_science.get("quantitative_metrics") or []
+    datasets = evidence.get("datasets") or {}
+    sibling_rasters = evidence.get("sibling_rasters") or []
+    output_files = evidence.get("output_files") or []
+    vectors = evidence.get("vectors") or []
+    timeline = evidence.get("enriched_timeline") or {}
+
+    first_series = next((v for v in datasets.values() if isinstance(v, dict) and "values" in v and "labels" in v), None)
+    spark_vals = (first_series.get("values") or [])[:12] if isinstance(first_series, dict) else []
+    task_kpis: List[Dict[str, Any]] = []
+    for idx_m, m in enumerate(quant_metrics[:8]):
+        task_kpis.append({
+            "label": m.get("label") or m.get("key") or f"Metric {idx_m + 1}",
+            "value": m.get("formatted") or str(m.get("raw_value", "—")),
+            "raw_value": m.get("raw_value"),
+            "unit": m.get("unit") or "",
+            "sparkline": spark_vals if idx_m == 0 and len(spark_vals) >= 3 else [],
+        })
+    if not task_kpis:
+        task_kpis = list(active_file_bundle["kpis"])
+
+    task_datasets = dict(datasets)
+    if not any(isinstance(v, list) for v in task_datasets.values()) and sibling_rasters:
+        layer_bars = [
+            {
+                "id": f"layer_{idx_s}",
+                "label": str(s.get("title") or s.get("file_name")),
+                "value": round(float(s.get("mean") if isinstance(s.get("mean"), (int, float)) else s.get("valid_pct", 100.0)), 2),
+                "unit": str(s.get("unit") or "%"),
+                "color": _PALETTE[idx_s % len(_PALETTE)],
+            }
+            for idx_s, s in enumerate(sibling_rasters[:8])
+        ]
+        if layer_bars:
+            task_datasets["workspace_layers_summary"] = layer_bars
+
+    data_model: Dict[str, Any] = {
+        "task": {
+            "task_id": evidence.get("task_id"),
+            "status": result_science.get("status"),
+            "confidence": result_science.get("confidence"),
+            "kpis": task_kpis,
+            "metrics": quant_metrics,
+            "datasets": task_datasets,
+            "sibling_rasters": sibling_rasters,
+            "output_files": output_files,
+            "vectors": vectors,
+            "timeline": timeline,
+        },
+        "active_file": active_file_bundle,
+    }
+
+    manifest: List[Dict[str, Any]] = [
+        {
+            "dataPath": "/active_file/primary_chart_data",
+            "scope": "active_file",
+            "compatibleWidgets": (
+                ["DonutBreakdown", "RankedBarChart"]
+                if active_file_bundle.get("is_categorical")
+                else ["DistributionPlot", "ComboBarLine"]
+            ),
+            "title": f"{active_file_bundle['title']} Distribution & Class Share",
+            "unit": active_file_bundle["unit"],
+            "description": active_file_bundle["primary_chart_data"].get("interpretation", ""),
+        }
+    ]
+    if active_file_bundle.get("polar_rose"):
+        manifest.append({
+            "dataPath": "/active_file/polar_rose",
+            "scope": "active_file",
+            "compatibleWidgets": ["PolarRose"],
+            "title": active_file_bundle["polar_rose"].get("title", "Directional Gradient Rose"),
+            "unit": "%",
+            "description": active_file_bundle["polar_rose"].get("interpretation", ""),
+        })
+    if active_file_bundle.get("combo_dist_cdf"):
+        manifest.append({
+            "dataPath": "/active_file/combo_dist_cdf",
+            "scope": "active_file",
+            "compatibleWidgets": ["ComboBarLine", "DistributionPlot"],
+            "title": active_file_bundle["combo_dist_cdf"].get("title", "Distribution & Cumulative %"),
+            "unit": "%",
+            "description": active_file_bundle["combo_dist_cdf"].get("interpretation", ""),
+        })
+
+    # Expose /task/timeline when >= 2 temporal frames exist (enables Globe-Synchronized TemporalAnimationPlayer!)
+    if isinstance(timeline, dict) and len(timeline.get("frames") or []) >= 2:
+        timeline["interpretation"] = _synthesize_interpretation(timeline, str(timeline.get("unit") or ""))
+        manifest.append({
+            "dataPath": "/task/timeline",
+            "scope": "task",
+            "compatibleWidgets": ["TemporalAnimationPlayer", "TimeSeriesPlot", "ComboBarLine"],
+            "title": str(timeline.get("metric_name") or timeline.get("title") or "Multi-Date Temporal Progression"),
+            "unit": str(timeline.get("unit") or ""),
+            "frame_count": len(timeline.get("frames") or []),
+            "description": timeline.get("interpretation", "Animated multi-date progression synchronized with the 3D globe."),
+        })
+
+    manifest.append({
+        "dataPath": "/task/kpis",
+        "scope": "task",
+        "compatibleWidgets": ["KpiSparkStrip"],
+        "title": "Workspace Key Scientific Measurements",
+    })
+
+    kind_to_widgets: Dict[str, List[str]] = {
+        "distribution": ["DistributionPlot", "ComboBarLine"],
+        "matrix_2d": ["HeatmapMatrix"],
+        "scatter": ["ScatterRegression"],
+        "boxplot": ["BoxViolinPlot"],
+        "sankey": ["SankeyFlow"],
+        "polar_rose": ["PolarRose"],
+        "combo_bar_line": ["ComboBarLine", "TimeSeriesPlot"],
+    }
+
+    for k, ds in task_datasets.items():
+        path_str = f"/task/datasets/{k}"
+        if isinstance(ds, list):
+            interp = _synthesize_interpretation(ds)
+            manifest.append({
+                "dataPath": path_str,
+                "scope": "task",
+                "compatibleWidgets": ["RankedBarChart", "DonutBreakdown"],
+                "title": humanize_key(k),
+                "unit": ds[0].get("unit", "") if ds and isinstance(ds[0], dict) else "",
+                "description": interp,
+            })
+        elif isinstance(ds, dict):
+            ds["interpretation"] = _synthesize_interpretation(ds)
+            kind = str(ds.get("kind") or "")
+            if kind in kind_to_widgets:
+                manifest.append({
+                    "dataPath": path_str,
+                    "scope": "task",
+                    "compatibleWidgets": kind_to_widgets[kind],
+                    "title": ds.get("title", humanize_key(k)),
+                    "unit": ds.get("unit", ""),
+                    "description": ds.get("interpretation", ""),
+                })
+            elif "labels" in ds and "values" in ds:
+                manifest.append({
+                    "dataPath": path_str,
+                    "scope": "task",
+                    "compatibleWidgets": ["TimeSeriesPlot", "ComboBarLine"],
+                    "title": ds.get("title", humanize_key(k)),
+                    "unit": ds.get("unit", ""),
+                    "description": ds.get("interpretation", ""),
+                })
+
+    return data_model, manifest
 
 
 def collect_scientific_evidence(
@@ -1258,11 +1137,11 @@ def collect_scientific_evidence(
     band: int = 1,
     ts_files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """
-    Collect the complete, bounded workspace-level `ScientificEvidence` bundle for `task_id`
-    plus active layer telemetry for `raster_file`.
-    Used identically by both LLM A2UI generation and deterministic fallback synthesis.
-    """
+    """Collect the complete workspace-level evidence bundle and `/task/*` + `/active_file/*` data model."""
+    print(
+        f"[A2UI Dashboard] Step 1/3: Collecting scientific evidence for task={task_id}, active_file={raster_file.name}...",
+        flush=True,
+    )
     outputs_dir = find_outputs_dir(run_dir, raster_file)
     result_science, named_datasets = _extract_result_science(outputs_dir)
     active_raster = _compute_active_raster_telemetry(raster_file, rel_path, stats_data, band)
@@ -1276,77 +1155,50 @@ def collect_scientific_evidence(
     enriched_timeline = load_enriched_timeline(task_id, run_dir)
     can_3d = has_3d_capability(run_dir, ts_files)
 
-    # Compute multi-band BoxPlot & Band Correlation when active raster is multi-band continuous (non-RGB)
-    if (
-        not active_raster.get("is_categorical")
-        and not active_raster.get("is_rgb")
-        and int(active_raster.get("band_count") or 1) >= 2
-    ):
-        bp = compute_multiband_boxplot(
-            raster_file,
-            band_labels=active_raster.get("band_labels") or [],
-            unit=active_raster.get("unit") or "",
-            title=f"{active_raster['title']} Band Spread",
-        )
+    if not active_raster.get("is_categorical") and not active_raster.get("is_rgb") and int(active_raster.get("band_count") or 1) >= 2:
+        bp = compute_multiband_boxplot(raster_file, active_raster.get("band_labels") or [], active_raster.get("unit") or "", f"{active_raster['title']} Band Spread")
         if bp:
             named_datasets["band_boxplot"] = bp
-        bc = compute_multiband_correlation_matrix(
-            raster_file,
-            band_labels=active_raster.get("band_labels") or [],
-            title=f"{active_raster['title']} Band Correlation",
-        )
+        bc = compute_multiband_correlation_matrix(raster_file, active_raster.get("band_labels") or [], f"{active_raster['title']} Band Correlation")
         if bc:
             named_datasets["band_correlation"] = bc
 
-    # Identify continuous & categorical sibling rasters for cross-layer analytics
     cont_siblings = [
         s for s in sibling_rasters
-        if not s.get("categorical")
-        and "rgb" not in str(s.get("file_name", "")).lower()
-        and "truecolor" not in str(s.get("file_name", "")).lower()
+        if not s.get("categorical") and not any(x in str(s.get("file_name", "")).lower() for x in ("rgb", "truecolor"))
         and (outputs_dir / str(s.get("file_name", ""))).is_file()
     ]
     cat_siblings = [
         s for s in sibling_rasters
-        if s.get("categorical")
-        and (outputs_dir / str(s.get("file_name", ""))).is_file()
+        if s.get("categorical") and (outputs_dir / str(s.get("file_name", ""))).is_file()
     ]
 
-    # Compute per-raster KDE distributions for up to 3 non-active continuous sibling rasters
     dist_added = 0
     for s in cont_siblings:
         if s.get("is_active") or dist_added >= 3:
             continue
         sp = outputs_dir / str(s["file_name"])
         slug = f"dist_{re.sub(r'[^a-z0-9_]', '_', sp.stem.lower())[:22]}"
-        if slug in named_datasets:
-            continue
-        d_obj, _ = compute_raster_distribution_and_cdf(
-            sp,
-            title=str(s.get("title") or sp.stem),
-            unit=str(s.get("unit") or ""),
-        )
+        d_obj, _ = compute_raster_distribution_and_cdf(sp, str(s.get("title") or sp.stem), str(s.get("unit") or ""))
         if d_obj and d_obj.get("bins"):
             named_datasets[slug] = d_obj
             dist_added += 1
 
-    # Compute bivariate scatter + OLS correlation pairing active continuous raster (or top 2 continuous siblings)
     if len(cont_siblings) >= 2 and "bivariate_scatter" not in named_datasets:
-        active_cont = next((s for s in cont_siblings if s.get("is_active")), cont_siblings[0])
-        other_cont = next((s for s in cont_siblings if s["file_name"] != active_cont["file_name"]), None)
-        if other_cont:
+        a_c = next((s for s in cont_siblings if s.get("is_active")), cont_siblings[0])
+        o_c = next((s for s in cont_siblings if s["file_name"] != a_c["file_name"]), None)
+        if o_c:
             sc = compute_bivariate_scatter(
-                outputs_dir / str(active_cont["file_name"]),
-                outputs_dir / str(other_cont["file_name"]),
-                label_a=str(active_cont.get("title") or active_cont["file_name"]),
-                label_b=str(other_cont.get("title") or other_cont["file_name"]),
-                unit_a=str(active_cont.get("unit") or ""),
-                unit_b=str(other_cont.get("unit") or ""),
+                outputs_dir / str(a_c["file_name"]),
+                outputs_dir / str(o_c["file_name"]),
+                str(a_c.get("title") or a_c["file_name"]),
+                str(o_c.get("title") or o_c["file_name"]),
+                str(a_c.get("unit") or ""),
+                str(o_c.get("unit") or ""),
             )
             if sc:
                 named_datasets["bivariate_scatter"] = sc
 
-    # Compute N×N inter-layer correlation matrix when >= 2 continuous sibling rasters exist
     if len(cont_siblings) >= 2 and "correlation_matrix" not in named_datasets:
         corr = compute_correlation_matrix(
             [(outputs_dir / str(s["file_name"]), str(s.get("title") or s["file_name"])) for s in cont_siblings[:6]],
@@ -1355,24 +1207,58 @@ def collect_scientific_evidence(
         if corr:
             named_datasets["correlation_matrix"] = corr
 
-    # Compute zonal boxplot cross-tabbing a continuous raster by a categorical raster when both exist
     if cont_siblings and cat_siblings and "zonal_boxplot" not in named_datasets:
         c_s = next((s for s in cont_siblings if s.get("is_active")), cont_siblings[0])
         k_s = next((s for s in cat_siblings if s.get("is_active")), cat_siblings[0])
-        raw_lbls = k_s.get("class_labels") or {}
-        int_lbls = {int(k): str(v) for k, v in raw_lbls.items() if str(k).lstrip("-").isdigit()}
+        int_lbls = {int(k): str(v) for k, v in (k_s.get("class_labels") or {}).items() if str(k).lstrip("-").isdigit()}
         zb = compute_zonal_boxplot(
             outputs_dir / str(c_s["file_name"]),
             outputs_dir / str(k_s["file_name"]),
-            cont_title=str(c_s.get("title") or c_s["file_name"]),
-            cat_title=str(k_s.get("title") or k_s["file_name"]),
-            cont_unit=str(c_s.get("unit") or ""),
-            class_labels=int_lbls,
+            str(c_s.get("title") or c_s["file_name"]),
+            str(k_s.get("title") or k_s["file_name"]),
+            str(c_s.get("unit") or ""),
+            int_lbls,
         )
         if zb:
             named_datasets["zonal_boxplot"] = zb
 
-    # Build unified output_files inventory for OutputFilesTable & file switcher
+    # Filter out transition/change/diff rasters when pairing state rasters for Sankey flow
+    state_cat_siblings = [
+        s for s in cat_siblings
+        if not any(tok in str(s.get("file_name", "")).lower() for tok in ("transition", "change", "diff"))
+    ]
+    sankey_pool = state_cat_siblings if len(state_cat_siblings) >= 2 else cat_siblings
+    if len(sankey_pool) >= 2 and not any(ds.get("kind") == "sankey" for ds in named_datasets.values()):
+        first_cat, last_cat = sankey_pool[0], sankey_pool[-1]
+        ws_lbls = _collect_workspace_class_labels(outputs_dir)
+        raw_lbls = last_cat.get("class_labels") or first_cat.get("class_labels") or {}
+        int_lbls = {**ws_lbls, **{int(k): str(v) for k, v in raw_lbls.items() if str(k).lstrip("-").isdigit()}}
+        sk_flow = compute_categorical_sankey(
+            outputs_dir / str(first_cat["file_name"]),
+            outputs_dir / str(last_cat["file_name"]),
+            str(first_cat.get("title") or first_cat["file_name"]),
+            str(last_cat.get("title") or last_cat["file_name"]),
+            int_lbls,
+        )
+        if sk_flow:
+            named_datasets["sankey_transitions"] = sk_flow
+
+    if active_raster.get("polar_rose"):
+        named_datasets["polar_rose_primary"] = active_raster["polar_rose"]
+    elif cont_siblings:
+        c0 = cont_siblings[0]
+        pr_obj = compute_polar_rose_stats(outputs_dir / str(c0["file_name"]), f"{c0.get('title', c0['file_name'])} Directional Rose", str(c0.get("unit") or ""))
+        if pr_obj:
+            named_datasets["polar_rose_primary"] = pr_obj
+
+    first_series_key = next((k for k, v in named_datasets.items() if v.get("kind") == "series"), None)
+    if first_series_key and "combo_series_anomaly" not in named_datasets:
+        cb_s = compute_combo_bar_line_from_series(named_datasets[first_series_key])
+        if cb_s:
+            named_datasets["combo_series_anomaly"] = cb_s
+    if active_raster.get("combo_dist_cdf") and "combo_dist_cdf" not in named_datasets:
+        named_datasets["combo_dist_cdf"] = active_raster["combo_dist_cdf"]
+
     cwd = Path.cwd()
     output_files: List[Dict[str, Any]] = []
     for s in sibling_rasters:
@@ -1381,138 +1267,31 @@ def collect_scientific_evidence(
             rel_p = fp.relative_to(cwd).as_posix()
         except ValueError:
             rel_p = fp.as_posix()
-        try:
-            dl_url = f"/runs/{fp.resolve().relative_to((cwd / 'runs').resolve()).as_posix()}"
-        except ValueError:
-            dl_url = ""
         output_files.append({
             "file_name": s["file_name"],
             "path": rel_p,
             "title": s["title"],
-            "kind": "categorical_raster" if s.get("categorical") else ("multiband_raster" if int(s.get("bands") or 1) > 1 else "continuous_raster"),
+            "kind": "categorical_raster" if s.get("categorical") else "continuous_raster",
             "bands": s.get("bands", 1),
-            "dimensions": s.get("dimensions"),
             "unit": s.get("unit", ""),
-            "valid_pct": s.get("valid_pct"),
-            "min": s.get("min"),
-            "mean": s.get("mean"),
-            "median": s.get("median"),
-            "max": s.get("max"),
             "is_active": bool(s.get("is_active")),
-            "download_url": dl_url,
-        })
-    for v in vectors:
-        output_files.append({
-            "file_name": Path(str(v.get("path") or v.get("id"))).name,
-            "path": str(v.get("path") or v.get("id")),
-            "title": str(v.get("label") or "Vector"),
-            "kind": "vector",
-            "feature_count": v.get("value"),
-            "geometry_types": v.get("geometry_types"),
-            "is_active": False,
-            "download_url": str(v.get("url") or ""),
-        })
-    for cs in csv_summaries:
-        cp = outputs_dir / str(cs["file"])
-        try:
-            rel_c = cp.relative_to(cwd).as_posix()
-        except ValueError:
-            rel_c = cp.as_posix()
-        output_files.append({
-            "file_name": cs["file"],
-            "path": rel_c,
-            "title": humanize_key(cp.stem),
-            "kind": "csv",
-            "row_count": cs.get("row_count"),
-            "columns": cs.get("columns"),
-            "is_active": False,
-            "download_url": f"/runs/{task_id}/outputs/{cs['file']}",
         })
 
-    # Flatten dataset pointers for all scientific chart primitives
     data_model_datasets: Dict[str, Any] = {}
-    dataset_catalog_for_llm: List[Dict[str, Any]] = []
     for k, ds in named_datasets.items():
-        if ds["kind"] == "distribution":
-            data_model_datasets[k] = ds
-            dataset_catalog_for_llm.append({
-                "dataPath": f"/datasets/{k}",
-                "component": "DistributionChart",
-                "title": ds["title"],
-                "unit": ds.get("unit", ""),
-                "summary": ds.get("summary", {}),
-            })
-        elif ds["kind"] == "bars":
+        if ds.get("kind") == "bars":
             data_model_datasets[k] = ds["items"]
-            dataset_catalog_for_llm.append({
-                "dataPath": f"/datasets/{k}",
-                "component": "BarList",
-                "title": ds["title"],
-                "metric": ds["metric"],
-                "unit": ds["unit"],
-                "item_count": len(ds["items"]),
-                "has_coordinates": any(("lat" in it and "lon" in it) or "bbox" in it for it in ds["items"]),
-                "preview": ds["items"][:4],
-            })
-        elif ds["kind"] == "series":
+        elif ds.get("kind") == "series":
             data_model_datasets[k] = {
                 "title": ds["title"],
                 "unit": ds["unit"],
                 "labels": ds["labels"],
                 "values": ds["values"],
             }
-            dataset_catalog_for_llm.append({
-                "dataPath": f"/datasets/{k}",
-                "component": "TimeSeriesChart",
-                "title": ds["title"],
-                "metric": ds["metric"],
-                "unit": ds["unit"],
-                "point_count": len(ds["values"]),
-                "first": f"{ds['labels'][0]}: {ds['values'][0]}" if ds["values"] else "",
-                "last": f"{ds['labels'][-1]}: {ds['values'][-1]}" if ds["values"] else "",
-            })
-        elif ds["kind"] == "matrix_2d":
+        else:
             data_model_datasets[k] = ds
-            dataset_catalog_for_llm.append({
-                "dataPath": f"/datasets/{k}",
-                "component": "MatrixChart",
-                "title": ds["title"],
-                "unit": ds["unit"],
-                "rows": len(ds.get("row_labels") or []),
-                "cols": len(ds.get("col_labels") or []),
-                "diagonal_pct": ds.get("diagonal_pct"),
-            })
-        elif ds["kind"] == "scatter":
-            data_model_datasets[k] = ds
-            dataset_catalog_for_llm.append({
-                "dataPath": f"/datasets/{k}",
-                "component": "ScatterChart",
-                "title": ds["title"],
-                "x_label": ds["x_label"],
-                "y_label": ds["y_label"],
-                "pearson_r": ds["pearson_r"],
-                "r2": ds["r2"],
-                "n_samples": ds["n_samples"],
-            })
-        elif ds["kind"] == "boxplot":
-            data_model_datasets[k] = ds
-            dataset_catalog_for_llm.append({
-                "dataPath": f"/datasets/{k}",
-                "component": "BoxPlotChart",
-                "title": ds["title"],
-                "unit": ds["unit"],
-                "bands": ds.get("categories", []),
-            })
 
-    transitions_list = (
-        data_model_datasets.get("transitions")
-        or data_model_datasets.get("change_matrix")
-        or data_model_datasets.get("2020_to_2026_transition_counts")
-        or data_model_datasets.get("transition_matrix")
-        or []
-    )
-
-    return {
+    ev_bundle: Dict[str, Any] = {
         "task_id": task_id,
         "outputs_dir": outputs_dir,
         "has_3d_terrain": can_3d,
@@ -1522,8 +1301,35 @@ def collect_scientific_evidence(
         "result_science": result_science,
         "csv_summaries": csv_summaries,
         "datasets": data_model_datasets,
-        "dataset_catalog": dataset_catalog_for_llm,
         "output_files": output_files,
-        "transitions": transitions_list if isinstance(transitions_list, list) else [],
         "enriched_timeline": enriched_timeline,
     }
+    data_model, manifest = build_dashboard_data_model_and_manifest(ev_bundle)
+    ev_bundle["data_model"] = data_model
+    ev_bundle["dataset_manifest"] = manifest
+    print(
+        f"[A2UI Dashboard] Step 1/3 Complete: {len(manifest)} verified manifest datasets ready "
+        f"({len(sibling_rasters)} rasters, {len(data_model_datasets)} cross-layer datasets)",
+        flush=True,
+    )
+    return ev_bundle
+
+
+def collect_active_file_patch(
+    raster_file: Path,
+    rel_path: str,
+    stats_data: Dict[str, Any],
+    band: int = 1,
+) -> Dict[str, Any]:
+    """Fast (<50ms, 0 LLM calls) computation of `/active_file` when switching GeoTIFFs in Analysis Overlays."""
+    print(
+        f"[A2UI Dashboard] Active-File Switch (0 LLM calls): Computing /active_file/* patch for {raster_file.name} (band={band})...",
+        flush=True,
+    )
+    active_raster = _compute_active_raster_telemetry(raster_file, rel_path, stats_data, band)
+    bundle = build_active_file_bundle(active_raster)
+    print(
+        f"[A2UI Dashboard] Active-File Switch Complete: {raster_file.name} -> is_categorical={bundle['is_categorical']}",
+        flush=True,
+    )
+    return bundle

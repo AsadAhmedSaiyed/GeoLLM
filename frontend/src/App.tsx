@@ -747,7 +747,10 @@ export function App() {
                               toast.info('Projecting georeferenced raster onto 3D Globe...');
                             }
                           }}
-                          onSeeOutputs={() => setFocusOutputsNonce((n) => n + 1)}
+                          onSeeOutputs={() => {
+                            setIsCollapsed(true);
+                            setFocusOutputsNonce((n) => n + 1);
+                          }}
                           onAnimateOnGlobe={() => {
                             setIsCollapsed(true);
                             setFocusOutputsNonce((n) => n + 1);
