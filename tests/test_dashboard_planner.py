@@ -201,12 +201,14 @@ def test_validator_guarantees_all_three_regions_completely_filled():
 
     balanced = validate_and_balance_plan(flawed_plan, synthetic_evidence)
 
-    # 1. All 3 regions are populated (>= 2 widgets each) and total widgets >= 7
-    assert len(balanced.left) >= 2
-    assert len(balanced.right) >= 2
-    assert len(balanced.bottom_middle) >= 2
+    # 1. All 3 regions are populated and dynamically fitted to their available pixel budgets
+    assert len(balanced.left) >= 1
+    assert len(balanced.right) >= 1
+    assert len(balanced.bottom_middle) >= 1
     total_widgets = len(balanced.left) + len(balanced.right) + len(balanced.bottom_middle)
-    assert 7 <= total_widgets <= 11
+    assert 3 <= total_widgets <= 8
+    for w in balanced.left + balanced.right + balanced.bottom_middle:
+        assert w.allocated_height_px is not None and w.allocated_height_px >= 180
 
     # 2. Bottom-Middle column spans sum to EXACTLY 12 (100% horizontal fill)
     assert sum(w.col_span for w in balanced.bottom_middle) == 12

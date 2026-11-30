@@ -81,6 +81,27 @@ def humanize_key(raw: str) -> str:
     return " ".join(words) or clean.capitalize()
 
 
+def _compact_unit(raw: str) -> str:
+    """Dynamically compact verbose physical unit descriptions (e.g. 'metres above sampled DTM' -> 'm') so labels never collide."""
+    u = str(raw or "").strip()
+    if not u or u.lower() in ("units", "unit", "none"):
+        return ""
+    if len(u) <= 10:
+        return u
+    first = u.split()[0].lower()
+    if first in ("metre", "metres", "meter", "meters"):
+        return "m"
+    if first in ("kilometre", "kilometres", "kilometer", "kilometers"):
+        return "km"
+    if first in ("hectare", "hectares"):
+        return "ha"
+    if first in ("percent", "percentage"):
+        return "%"
+    if first in ("degree", "degrees"):
+        return "°"
+    return u[:10].strip()
+
+
 def infer_unit_from_key(key: str) -> str:
     kl = key.lower()
     tokens = [t for t in re.split(r"[^a-z0-9]+", kl) if t]
@@ -185,9 +206,7 @@ def _compute_active_raster_telemetry(
     raw_stats = stats_data.get("stats") if isinstance(stats_data.get("stats"), dict) else {}
     is_classified = bool(stats_data.get("is_classified") or stats_data.get("is_categorical"))
     raw_classes = stats_data.get("classes") or []
-    units = str(stats_data.get("units") or stats_data.get("unit") or "")
-    if units.lower() == "units":
-        units = ""
+    units = _compact_unit(str(stats_data.get("units") or stats_data.get("unit") or ""))
 
     band_count = int(stats_data.get("band_count") or stats_data.get("count") or 1)
     band_labels = stats_data.get("band_labels") or [f"Band {i}" for i in range(1, band_count + 1)]
@@ -447,7 +466,7 @@ def _collect_sibling_rasters(
             with rasterio.open(tf) as src:
                 btags = src.tags(1) or {}
                 tags = src.tags() or {}
-                unit = btags.get("units") or tags.get("units") or ""
+                unit = _compact_unit(str(btags.get("units") or tags.get("units") or ""))
                 entry: Dict[str, Any] = {
                     "file_name": tf.name,
                     "is_active": tf.resolve() == active_file.resolve() if active_file.exists() else False,
@@ -456,7 +475,7 @@ def _collect_sibling_rasters(
                     "bands": src.count,
                     "dimensions": [src.width, src.height],
                     "dtype": str(src.dtypes[0]),
-                    "unit": str(unit) if unit else "",
+                    "unit": unit,
                 }
                 scale = min(1.0, 256 / max(src.height, src.width))
                 arr = src.read(
@@ -892,14 +911,22 @@ def build_active_file_bundle(active_raster: Dict[str, Any]) -> Dict[str, Any]:
 
     if isinstance(dist, dict):
         dist["interpretation"] = _synthesize_interpretation(dist, unit)
+        dist["subtitle"] = f"Frequency distribution and smooth density across {active_raster.get('file_name') or title}."
     if isinstance(active_raster.get("polar_rose"), dict):
         active_raster["polar_rose"]["interpretation"] = _synthesize_interpretation(active_raster["polar_rose"])
+        active_raster["polar_rose"]["subtitle"] = f"8-sector directional gradient orientation across {active_raster.get('file_name') or title}."
     if isinstance(active_raster.get("combo_dist_cdf"), dict):
         active_raster["combo_dist_cdf"]["interpretation"] = _synthesize_interpretation(active_raster["combo_dist_cdf"])
+        active_raster["combo_dist_cdf"]["subtitle"] = f"Bin frequency share (%) paired with cumulative exceedance across {active_raster.get('file_name') or title}."
 
     primary_chart_data = {
         "is_categorical": is_cat,
-        "title": title,
+        "title": f"{title} {'Class Breakdown' if is_cat else 'Distribution'}",
+        "subtitle": (
+            f"Proportional area share across {len(classes)} categories in {active_raster.get('file_name') or title}."
+            if is_cat
+            else f"Statistical value distribution across {active_raster.get('file_name') or title}."
+        ),
         "unit": unit,
         "file_name": active_raster.get("file_name"),
         "distribution": dist,
@@ -1003,8 +1030,8 @@ def build_dashboard_data_model_and_manifest(
             {
                 "id": f"layer_{idx_s}",
                 "label": str(s.get("title") or s.get("file_name")),
-                "value": round(float(s.get("mean") if isinstance(s.get("mean"), (int, float)) else s.get("valid_pct", 100.0)), 2),
-                "unit": str(s.get("unit") or "%"),
+                "value": round(float(s.get("valid_pct", 100.0)), 1),
+                "unit": "%",
                 "color": _PALETTE[idx_s % len(_PALETTE)],
             }
             for idx_s, s in enumerate(sibling_rasters[:8])
@@ -1028,6 +1055,8 @@ def build_dashboard_data_model_and_manifest(
         "active_file": active_file_bundle,
     }
 
+    primary_data = active_file_bundle["primary_chart_data"]
+    primary_count = len(primary_data.get("classes") or primary_data.get("bins") or [])
     manifest: List[Dict[str, Any]] = [
         {
             "dataPath": "/active_file/primary_chart_data",
@@ -1035,11 +1064,12 @@ def build_dashboard_data_model_and_manifest(
             "compatibleWidgets": (
                 ["DonutBreakdown", "RankedBarChart"]
                 if active_file_bundle.get("is_categorical")
-                else ["DistributionPlot", "ComboBarLine"]
+                else ["DistributionPlot"]
             ),
+            "itemCount": primary_count,
             "title": f"{active_file_bundle['title']} Distribution & Class Share",
             "unit": active_file_bundle["unit"],
-            "description": active_file_bundle["primary_chart_data"].get("interpretation", ""),
+            "description": primary_data.get("interpretation", ""),
         }
     ]
     if active_file_bundle.get("polar_rose"):
@@ -1047,6 +1077,7 @@ def build_dashboard_data_model_and_manifest(
             "dataPath": "/active_file/polar_rose",
             "scope": "active_file",
             "compatibleWidgets": ["PolarRose"],
+            "itemCount": len(active_file_bundle["polar_rose"].get("sectors") or []),
             "title": active_file_bundle["polar_rose"].get("title", "Directional Gradient Rose"),
             "unit": "%",
             "description": active_file_bundle["polar_rose"].get("interpretation", ""),
@@ -1055,7 +1086,8 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/combo_dist_cdf",
             "scope": "active_file",
-            "compatibleWidgets": ["ComboBarLine", "DistributionPlot"],
+            "compatibleWidgets": ["ComboBarLine"],
+            "itemCount": len(active_file_bundle["combo_dist_cdf"].get("labels") or []),
             "title": active_file_bundle["combo_dist_cdf"].get("title", "Distribution & Cumulative %"),
             "unit": "%",
             "description": active_file_bundle["combo_dist_cdf"].get("interpretation", ""),
@@ -1067,7 +1099,8 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/task/timeline",
             "scope": "task",
-            "compatibleWidgets": ["TemporalAnimationPlayer", "TimeSeriesPlot", "ComboBarLine"],
+            "compatibleWidgets": ["TemporalAnimationPlayer", "TimeSeriesPlot"],
+            "itemCount": len(timeline.get("frames") or []),
             "title": str(timeline.get("metric_name") or timeline.get("title") or "Multi-Date Temporal Progression"),
             "unit": str(timeline.get("unit") or ""),
             "frame_count": len(timeline.get("frames") or []),
@@ -1078,11 +1111,12 @@ def build_dashboard_data_model_and_manifest(
         "dataPath": "/task/kpis",
         "scope": "task",
         "compatibleWidgets": ["KpiSparkStrip"],
+        "itemCount": min(4, len(task_kpis)),
         "title": "Workspace Key Scientific Measurements",
     })
 
     kind_to_widgets: Dict[str, List[str]] = {
-        "distribution": ["DistributionPlot", "ComboBarLine"],
+        "distribution": ["DistributionPlot"],
         "matrix_2d": ["HeatmapMatrix"],
         "scatter": ["ScatterRegression"],
         "boxplot": ["BoxViolinPlot"],
@@ -1095,10 +1129,12 @@ def build_dashboard_data_model_and_manifest(
         path_str = f"/task/datasets/{k}"
         if isinstance(ds, list):
             interp = _synthesize_interpretation(ds)
+            compat_list = ["DonutBreakdown", "RankedBarChart"] if len(ds) <= 3 else ["RankedBarChart", "DonutBreakdown"]
             manifest.append({
                 "dataPath": path_str,
                 "scope": "task",
-                "compatibleWidgets": ["RankedBarChart", "DonutBreakdown"],
+                "compatibleWidgets": compat_list,
+                "itemCount": len(ds),
                 "title": humanize_key(k),
                 "unit": ds[0].get("unit", "") if ds and isinstance(ds[0], dict) else "",
                 "description": interp,
@@ -1106,11 +1142,21 @@ def build_dashboard_data_model_and_manifest(
         elif isinstance(ds, dict):
             ds["interpretation"] = _synthesize_interpretation(ds)
             kind = str(ds.get("kind") or "")
+            item_cnt = len(
+                ds.get("nodes")
+                or ds.get("points")
+                or ds.get("categories")
+                or ds.get("row_labels")
+                or ds.get("bins")
+                or ds.get("labels")
+                or []
+            )
             if kind in kind_to_widgets:
                 manifest.append({
                     "dataPath": path_str,
                     "scope": "task",
                     "compatibleWidgets": kind_to_widgets[kind],
+                    "itemCount": item_cnt,
                     "title": ds.get("title", humanize_key(k)),
                     "unit": ds.get("unit", ""),
                     "description": ds.get("interpretation", ""),
@@ -1120,6 +1166,7 @@ def build_dashboard_data_model_and_manifest(
                     "dataPath": path_str,
                     "scope": "task",
                     "compatibleWidgets": ["TimeSeriesPlot", "ComboBarLine"],
+                    "itemCount": len(ds.get("labels") or []),
                     "title": ds.get("title", humanize_key(k)),
                     "unit": ds.get("unit", ""),
                     "description": ds.get("interpretation", ""),
@@ -1179,9 +1226,11 @@ def collect_scientific_evidence(
             continue
         sp = outputs_dir / str(s["file_name"])
         slug = f"dist_{re.sub(r'[^a-z0-9_]', '_', sp.stem.lower())[:22]}"
-        d_obj, _ = compute_raster_distribution_and_cdf(sp, str(s.get("title") or sp.stem), str(s.get("unit") or ""))
+        d_obj, cdf_obj = compute_raster_distribution_and_cdf(sp, str(s.get("title") or sp.stem), str(s.get("unit") or ""))
         if d_obj and d_obj.get("bins"):
             named_datasets[slug] = d_obj
+            if cdf_obj and cdf_obj.get("labels"):
+                named_datasets[f"cdf_{re.sub(r'[^a-z0-9_]', '_', sp.stem.lower())[:20]}"] = cdf_obj
             dist_added += 1
 
     if len(cont_siblings) >= 2 and "bivariate_scatter" not in named_datasets:
@@ -1320,16 +1369,144 @@ def collect_active_file_patch(
     rel_path: str,
     stats_data: Dict[str, Any],
     band: int = 1,
-) -> Dict[str, Any]:
-    """Fast (<50ms, 0 LLM calls) computation of `/active_file` when switching GeoTIFFs in Analysis Overlays."""
+    run_dir: Optional[Path] = None,
+) -> Any:
+    """
+    Fast (<80ms, 0 LLM calls) computation of `/active_file` AND all file-dependent cross-layer
+    datasets (`/task/datasets/bivariate_scatter`, `zonal_boxplot`, `sankey_transitions`,
+    `polar_rose_primary`, `combo_dist_cdf`, and secondary sibling distribution) whenever the
+    user clicks a different GeoTIFF in Analysis Overlays.
+    """
     print(
-        f"[A2UI Dashboard] Active-File Switch (0 LLM calls): Computing /active_file/* patch for {raster_file.name} (band={band})...",
+        f"[A2UI Dashboard] Active-File Switch (0 LLM calls): Computing /active_file/* + cross-layer patch for {raster_file.name} (band={band})...",
         flush=True,
     )
     active_raster = _compute_active_raster_telemetry(raster_file, rel_path, stats_data, band)
     bundle = build_active_file_bundle(active_raster)
+
+    patched_datasets: Dict[str, Any] = {}
+    outputs_dir = find_outputs_dir(run_dir, raster_file) if run_dir else raster_file.parent
+    if outputs_dir and outputs_dir.is_dir():
+        result_science, _ = _extract_result_science(outputs_dir)
+        sibling_rasters = _collect_sibling_rasters(
+            outputs_dir,
+            raster_file,
+            artifact_descriptions=result_science.get("artifact_descriptions"),
+        )
+        cont_siblings = [
+            s for s in sibling_rasters
+            if not s.get("categorical")
+            and not any(x in str(s.get("file_name", "")).lower() for x in ("rgb", "truecolor"))
+            and (outputs_dir / str(s.get("file_name", ""))).is_file()
+        ]
+        cat_siblings = [
+            s for s in sibling_rasters
+            if s.get("categorical") and (outputs_dir / str(s.get("file_name", ""))).is_file()
+        ]
+
+        if bundle.get("polar_rose"):
+            patched_datasets["polar_rose_primary"] = bundle["polar_rose"]
+        if bundle.get("combo_dist_cdf"):
+            patched_datasets["combo_dist_cdf"] = bundle["combo_dist_cdf"]
+
+        # Recompute bivariate_scatter with the newly clicked file as primary axis
+        if len(cont_siblings) >= 2:
+            a_c = next((s for s in cont_siblings if s.get("file_name") == raster_file.name), cont_siblings[0])
+            o_c = next((s for s in cont_siblings if s["file_name"] != a_c["file_name"]), None)
+            if o_c:
+                sc = compute_bivariate_scatter(
+                    outputs_dir / str(a_c["file_name"]),
+                    outputs_dir / str(o_c["file_name"]),
+                    str(a_c.get("title") or a_c["file_name"]),
+                    str(o_c.get("title") or o_c["file_name"]),
+                    str(a_c.get("unit") or ""),
+                    str(o_c.get("unit") or ""),
+                )
+                if sc:
+                    sc["subtitle"] = f"Spatial co-variation of {a_c.get('title')} vs. {o_c.get('title')}."
+                    sc["interpretation"] = _synthesize_interpretation(sc)
+                    patched_datasets["bivariate_scatter"] = sc
+
+        # Recompute zonal_boxplot with the newly clicked continuous or categorical layer
+        if cont_siblings and cat_siblings:
+            c_s = next((s for s in cont_siblings if s.get("file_name") == raster_file.name), cont_siblings[0])
+            k_s = next((s for s in cat_siblings if s.get("file_name") == raster_file.name), cat_siblings[0])
+            int_lbls = {int(k): str(v) for k, v in (k_s.get("class_labels") or {}).items() if str(k).lstrip("-").isdigit()}
+            zb = compute_zonal_boxplot(
+                outputs_dir / str(c_s["file_name"]),
+                outputs_dir / str(k_s["file_name"]),
+                str(c_s.get("title") or c_s["file_name"]),
+                str(k_s.get("title") or k_s["file_name"]),
+                str(c_s.get("unit") or ""),
+                int_lbls,
+            )
+            if zb:
+                zb["subtitle"] = f"Quartile spread (p5–p95) of {c_s.get('title')} across {k_s.get('title')} zones."
+                zb["interpretation"] = _synthesize_interpretation(zb)
+                patched_datasets["zonal_boxplot"] = zb
+
+        # Recompute sankey_transitions anchored on the newly clicked categorical layer
+        state_cat_siblings = [
+            s for s in cat_siblings
+            if not any(tok in str(s.get("file_name", "")).lower() for tok in ("transition", "change", "diff"))
+        ]
+        sankey_pool = state_cat_siblings if len(state_cat_siblings) >= 2 else cat_siblings
+        if len(sankey_pool) >= 2:
+            first_cat = next((s for s in sankey_pool if s.get("file_name") == raster_file.name), sankey_pool[0])
+            last_cat = next((s for s in reversed(sankey_pool) if s.get("file_name") != first_cat.get("file_name")), sankey_pool[-1])
+            ws_lbls = _collect_workspace_class_labels(outputs_dir)
+            raw_lbls = last_cat.get("class_labels") or first_cat.get("class_labels") or {}
+            int_lbls = {**ws_lbls, **{int(k): str(v) for k, v in raw_lbls.items() if str(k).lstrip("-").isdigit()}}
+            sk_flow = compute_categorical_sankey(
+                outputs_dir / str(first_cat["file_name"]),
+                outputs_dir / str(last_cat["file_name"]),
+                str(first_cat.get("title") or first_cat["file_name"]),
+                str(last_cat.get("title") or last_cat["file_name"]),
+                int_lbls,
+            )
+            if sk_flow:
+                sk_flow["subtitle"] = f"Category transitions between {first_cat.get('file_name')} and {last_cat.get('file_name')}."
+                sk_flow["interpretation"] = _synthesize_interpretation(sk_flow)
+                patched_datasets["sankey_transitions"] = sk_flow
+
+        # Recompute workspace_layers_summary with the clicked layer promoted first (valid coverage % — never raw mean with %!)
+        ordered_siblings = sorted(sibling_rasters, key=lambda x: 0 if x.get("file_name") == raster_file.name else 1)
+        if ordered_siblings:
+            patched_datasets["workspace_layers_summary"] = [
+                {
+                    "id": f"layer_{idx_s}",
+                    "label": str(s.get("title") or s.get("file_name")),
+                    "value": round(float(s.get("valid_pct", 100.0)), 1),
+                    "unit": "%",
+                    "color": _PALETTE[idx_s % len(_PALETTE)],
+                }
+                for idx_s, s in enumerate(ordered_siblings[:8])
+            ]
+
+        # Also update any secondary dist_* slot so it shows a complementary sibling rather than duplicating the clicked file
+        comp_cont = next((s for s in cont_siblings if s.get("file_name") != raster_file.name), None)
+        if comp_cont:
+            comp_p = outputs_dir / str(comp_cont["file_name"])
+            comp_d, comp_cdf = compute_raster_distribution_and_cdf(
+                comp_p,
+                str(comp_cont.get("title") or comp_p.stem),
+                str(comp_cont.get("unit") or ""),
+            )
+            if comp_d and comp_d.get("bins"):
+                comp_d["subtitle"] = f"Complementary distribution across {comp_cont.get('file_name')} (paired with {raster_file.name})."
+                comp_d["interpretation"] = _synthesize_interpretation(comp_d)
+                for s_all in cont_siblings:
+                    slug = f"dist_{re.sub(r'[^a-z0-9_]', '_', Path(str(s_all['file_name'])).stem.lower())[:22]}"
+                    patched_datasets[slug] = comp_d
+                    if comp_cdf and comp_cdf.get("labels"):
+                        comp_cdf["subtitle"] = f"Cumulative exceedance across {comp_cont.get('file_name')}."
+                        comp_cdf["interpretation"] = _synthesize_interpretation(comp_cdf)
+                        patched_datasets[f"cdf_{re.sub(r'[^a-z0-9_]', '_', Path(str(s_all['file_name'])).stem.lower())[:20]}"] = comp_cdf
+
     print(
-        f"[A2UI Dashboard] Active-File Switch Complete: {raster_file.name} -> is_categorical={bundle['is_categorical']}",
+        f"[A2UI Dashboard] Active-File Switch Complete: {raster_file.name} -> is_categorical={bundle['is_categorical']}, patched_datasets={list(patched_datasets.keys())}",
         flush=True,
     )
+    if run_dir is not None:
+        return bundle, patched_datasets
     return bundle

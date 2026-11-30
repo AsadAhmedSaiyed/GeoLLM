@@ -9,6 +9,7 @@ import {
   ChildListSchema,
   DynamicValueSchema,
 } from '@a2ui/web_core/v0_9';
+import { useDashboardStore } from '@/stores/useDashboardStore';
 import {
   DistributionPlotView,
   DonutBreakdownView,
@@ -44,7 +45,10 @@ const BaseWidgetSchema = z
     scope: z.string().optional(),
     dataPath: z.string().optional(),
     colSpan: z.number().optional(),
+    rowSpan: z.number().optional(),
     heightTier: z.string().optional(),
+    allocatedHeightPx: z.number().nullable().optional(),
+    allocatedWidthPx: z.number().nullable().optional(),
     domainTheme: z.string().optional(),
     data: DynamicValueSchema.optional(),
     toolConfig: z.any().optional(),
@@ -63,8 +67,8 @@ export const RegionBentoComponent = createComponentImplementation(
       <div
         className={
           isBottom
-            ? 'grid grid-cols-12 gap-2 w-full items-stretch'
-            : 'grid grid-cols-2 gap-2 w-full content-start'
+            ? 'grid grid-cols-12 gap-2.5 w-full h-full items-stretch'
+            : 'flex flex-col gap-2.5 w-full h-full min-h-0'
         }
       >
         {childIds.map((cid) => (
@@ -77,6 +81,48 @@ export const RegionBentoComponent = createComponentImplementation(
   }
 );
 
+function resolveJsonPointer(root: any, pointer?: string): any {
+  if (!root || !pointer || typeof pointer !== 'string' || !pointer.startsWith('/')) {
+    return undefined;
+  }
+  const parts = pointer
+    .split('/')
+    .slice(1)
+    .map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let cur = root;
+  for (const seg of parts) {
+    if (cur == null || typeof cur !== 'object') return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+const LiveDataWidgetWrapper: React.FC<{
+  ViewComponent: React.FC<any>;
+  props: any;
+}> = ({ ViewComponent, props }) => {
+  const activeTaskId = useDashboardStore((s) => s.currentTaskId || 'task_1');
+  // Subscribe to versionNonce and dataModel so every widget immediately re-renders whenever a file is clicked in Analysis Overlays!
+  const versionNonce = useDashboardStore(
+    (s) => s.byTaskId[activeTaskId]?.versionNonce ?? 0
+  );
+  const dataModel = useDashboardStore(
+    (s) => s.byTaskId[activeTaskId]?.dataModel
+  );
+
+  const liveData = React.useMemo(() => {
+    const resolved = resolveJsonPointer(dataModel, props.dataPath);
+    return resolved !== undefined ? resolved : props.data;
+  }, [dataModel, props.dataPath, props.data, versionNonce]);
+
+  const region =
+    typeof props.widgetId === 'string' && props.widgetId.startsWith('region-bottom')
+      ? 'bottom_middle'
+      : 'sidebar';
+
+  return <ViewComponent {...props} data={liveData} region={region} />;
+};
+
 function makeWidgetComponent(
   name: string,
   ViewComponent: React.FC<any>
@@ -86,7 +132,9 @@ function makeWidgetComponent(
       name,
       schema: BaseWidgetSchema,
     },
-    ({ props }) => <ViewComponent {...props} />
+    ({ props }) => (
+      <LiveDataWidgetWrapper ViewComponent={ViewComponent} props={props} />
+    )
   );
 }
 

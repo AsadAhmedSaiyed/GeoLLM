@@ -1826,6 +1826,7 @@ async def stream_task_scientific_dashboard(
         resolve_primary_workspace_raster,
     )
 
+    viewport_budgets: Optional[Dict[str, Any]] = None
     if request.method == "POST":
         try:
             body = await request.json()
@@ -1833,6 +1834,8 @@ async def stream_task_scientific_dashboard(
                 path = body.get("path") or path
                 band = int(body.get("band") or band)
                 viewport_tier = str(body.get("viewport_tier") or viewport_tier)
+                if isinstance(body.get("viewport_budgets"), dict):
+                    viewport_budgets = body.get("viewport_budgets")
                 force = bool(body.get("force") if "force" in body else force)
         except Exception:
             pass
@@ -1880,6 +1883,8 @@ async def stream_task_scientific_dashboard(
                 band,
                 ts_files,
             )
+            if viewport_budgets:
+                evidence["viewport_budgets"] = viewport_budgets
             plan, a2ui_messages, from_cache = await asyncio.to_thread(
                 generate_or_load_dashboard_plan,
                 str(task_id),
@@ -1935,11 +1940,14 @@ async def stream_task_scientific_dashboard(
 @app.get("/api/ag-ui/dashboard/{task_id}/file_data")
 async def get_task_dashboard_file_data(task_id: str, path: str, band: int = 1):
     """
-    Instantaneous (<50ms, 0 LLM calls) active-file patch when the user clicks a
-    different GeoTIFF output in Analysis Overlays.
+    Instantaneous (<80ms, 0 LLM calls) active-file + cross-layer dataset patch when the user
+    clicks a different GeoTIFF output in Analysis Overlays. Recomputes all single-layer AND
+    cross-layer scientific comparisons against the newly selected file so EVERY chart, title,
+    KPI, and interactive tool updates immediately.
     """
     from harness.evidence_collector import collect_active_file_patch
 
+    run_dir, _, _ = await _resolve_task_run_dir_and_question(task_id)
     raster_file = resolve_raster_path(path)
     if not raster_file or not raster_file.is_file():
         return JSONResponse({"ok": False, "error": f"Raster not found: {path}"}, status_code=404)
@@ -1953,28 +1961,48 @@ async def get_task_dashboard_file_data(task_id: str, path: str, band: int = 1):
     stats_data = json.loads(stats_resp.body)
 
     try:
-        active_file_bundle = await asyncio.to_thread(
+        active_file_bundle, patched_task_datasets = await asyncio.to_thread(
             collect_active_file_patch,
             raster_file,
             rel_path,
             stats_data,
             band,
+            run_dir,
         )
-        a2ui_patches = [
-            {
+        a2ui_patches = []
+        for sid in ("region-left", "region-right", "region-bottom"):
+            a2ui_patches.append({
                 "version": "v0.9",
                 "updateDataModel": {
                     "surfaceId": sid,
                     "path": "/active_file",
                     "value": active_file_bundle,
                 },
-            }
-            for sid in ("region-left", "region-right", "region-bottom")
-        ]
+            })
+            if patched_task_datasets:
+                for ds_key, ds_val in patched_task_datasets.items():
+                    a2ui_patches.append({
+                        "version": "v0.9",
+                        "updateDataModel": {
+                            "surfaceId": sid,
+                            "path": f"/task/datasets/{ds_key}",
+                            "value": ds_val,
+                        },
+                    })
+            if active_file_bundle.get("kpis"):
+                a2ui_patches.append({
+                    "version": "v0.9",
+                    "updateDataModel": {
+                        "surfaceId": sid,
+                        "path": "/task/kpis",
+                        "value": active_file_bundle["kpis"],
+                    },
+                })
         return JSONResponse({
             "ok": True,
             "task_id": str(task_id),
             "active_file": active_file_bundle,
+            "patched_datasets": patched_task_datasets,
             "a2ui_patches": a2ui_patches,
         })
     except Exception as exc:

@@ -2,12 +2,74 @@ import { useDashboardStore } from '@/stores/useDashboardStore';
 
 const inflightByTask = new Map<string, AbortController>();
 
-function detectViewportTier(): 'compact' | 'desktop' | 'ultrawide' {
-  if (typeof window === 'undefined') return 'desktop';
-  const w = window.innerWidth;
-  if (w < 1440) return 'compact';
-  if (w >= 2100) return 'ultrawide';
-  return 'desktop';
+function computeViewportBudgets(): Record<string, number> {
+  if (typeof window === 'undefined') {
+    return {
+      screen_w: 1600,
+      screen_h: 900,
+      left_w: 320,
+      left_h: 825,
+      right_w: 320,
+      right_h: 510,
+      bottom_w: 840,
+      bottom_h: 224,
+    };
+  }
+  const sw = window.innerWidth;
+  const sh = window.innerHeight;
+  const fallbackColW = Math.min(320, Math.round(sw * 0.23));
+  const fallbackColH = Math.max(420, sh - 60);
+
+  const leftEl = document.querySelector('[data-dashboard-region="left"]') as HTMLElement | null;
+  const rightEl = document.querySelector('[data-dashboard-region="right"]') as HTMLElement | null;
+  const bottomEl = document.querySelector('[data-dashboard-region="bottom_middle"]') as HTMLElement | null;
+  const overlaysEl = document.querySelector('[data-analysis-overlays-slot="true"]') as HTMLElement | null;
+
+  const leftRect = leftEl?.getBoundingClientRect();
+  const rightRect = rightEl?.getBoundingClientRect();
+  const bottomRect = bottomEl?.getBoundingClientRect();
+  const overlaysH = overlaysEl ? Math.round(overlaysEl.getBoundingClientRect().height) + 10 : 280;
+
+  const leftW = leftRect && leftRect.width > 100 ? Math.round(leftRect.width) : fallbackColW;
+  const rightW = rightRect && rightRect.width > 100 ? Math.round(rightRect.width) : fallbackColW;
+  const bottomH =
+    bottomRect && bottomRect.height > 120
+      ? Math.round(bottomRect.height)
+      : Math.min(236, Math.max(190, Math.round(sh * 0.26)));
+
+  const leftExtended = leftEl?.dataset.uExtendLeft === 'true';
+  const rightExtended = rightEl?.dataset.uExtendRight === 'true';
+  const bottomExtLeft = bottomEl?.dataset.uExtendLeft === 'true';
+  const bottomExtRight = bottomEl?.dataset.uExtendRight === 'true';
+
+  const rawLeftH = leftRect && leftRect.height > 120 ? Math.round(leftRect.height) : fallbackColH;
+  const leftH = leftExtended ? rawLeftH + bottomH + 10 : rawLeftH;
+
+  const rawRightH =
+    rightRect && rightRect.height > 80
+      ? Math.round(rightRect.height)
+      : Math.max(195, leftH - overlaysH);
+  const rightH = rightExtended ? rawRightH + bottomH + 10 : rawRightH;
+
+  const rawBottomW =
+    bottomRect && bottomRect.width > 200
+      ? Math.round(bottomRect.width)
+      : Math.max(480, sw - leftW - rightW - 92);
+  const bottomW = Math.max(
+    420,
+    rawBottomW - (bottomExtLeft ? leftW + 10 : 0) - (bottomExtRight ? rightW + 10 : 0)
+  );
+
+  return {
+    screen_w: sw,
+    screen_h: sh,
+    left_w: leftW,
+    left_h: leftH,
+    right_w: rightW,
+    right_h: rightH,
+    bottom_w: bottomW,
+    bottom_h: bottomH,
+  };
 }
 
 /**
@@ -56,7 +118,13 @@ export async function streamTaskDashboard(
       body: JSON.stringify({
         path: options.path || null,
         band: options.band ?? 1,
-        viewport_tier: detectViewportTier(),
+        viewport_tier:
+          typeof window !== 'undefined' && window.innerWidth < 1440
+            ? 'compact'
+            : typeof window !== 'undefined' && window.innerWidth >= 2100
+            ? 'ultrawide'
+            : 'desktop',
+        viewport_budgets: computeViewportBudgets(),
         force: Boolean(options.force),
       }),
       signal: controller.signal,
@@ -93,13 +161,49 @@ export async function streamTaskDashboard(
             console.log(
               `%c[A2UI Dashboard] Received AG-UI STATE_SNAPSHOT for task=${taskId}: domain="${
                 ev.snapshot.scientificDomain
-              }", theme=${ev.snapshot.domainTheme}, fromCache=${Boolean(
+              }", theme=${ev.snapshot.domainTheme}, u_layout=${p?.u_layout || 'left_bottom'}, fromCache=${Boolean(
                 ev.snapshot.fromCache
               )}, widgets=[Left:${p?.left?.length || 0}, Right:${
                 p?.right?.length || 0
               }, Bottom-Middle:${p?.bottom_middle?.length || 0}]`,
               'color: #34d399; font-weight: bold;'
             );
+            console.log('[A2UI Dashboard] Full LLM Dashboard Plan JSON:', p);
+            if (p) {
+              const rows = [
+                ...(p.left || []).map((w: any) => ({
+                  wing: 'left',
+                  id: w.id,
+                  widget_type: w.widget_type,
+                  title: w.title,
+                  data_path: w.data_path,
+                  row_span: w.row_span,
+                  col_span: w.col_span,
+                  size_px: `${w.allocated_width_px || 320}x${w.allocated_height_px || 0}`,
+                })),
+                ...(p.bottom_middle || []).map((w: any) => ({
+                  wing: 'bottom_middle',
+                  id: w.id,
+                  widget_type: w.widget_type,
+                  title: w.title,
+                  data_path: w.data_path,
+                  row_span: w.row_span,
+                  col_span: w.col_span,
+                  size_px: `${w.allocated_width_px || 0}x${w.allocated_height_px || 224}`,
+                })),
+                ...(p.right || []).map((w: any) => ({
+                  wing: 'right',
+                  id: w.id,
+                  widget_type: w.widget_type,
+                  title: w.title,
+                  data_path: w.data_path,
+                  row_span: w.row_span,
+                  col_span: w.col_span,
+                  size_px: `${w.allocated_width_px || 320}x${w.allocated_height_px || 0}`,
+                })),
+              ];
+              console.table(rows);
+            }
             useDashboardStore.getState().setTaskSnapshot(taskId, {
               fromCache: Boolean(ev.snapshot.fromCache),
               scientificDomain: ev.snapshot.scientificDomain || 'Geospatial Scientific Analysis',
@@ -183,7 +287,8 @@ export async function patchActiveFileData(
           taskId,
           filePath,
           json.active_file,
-          Array.isArray(json.a2ui_patches) ? json.a2ui_patches : []
+          Array.isArray(json.a2ui_patches) ? json.a2ui_patches : [],
+          json.patched_datasets || {}
         );
     }
   } catch {

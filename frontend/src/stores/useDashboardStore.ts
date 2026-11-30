@@ -125,7 +125,8 @@ interface DashboardStoreState {
     taskId: string,
     filePath: string,
     activeFileBundle: Record<string, any>,
-    a2uiPatches: any[]
+    a2uiPatches: any[],
+    patchedDatasets?: Record<string, any>
   ) => void;
   consumePendingPatches: (taskId: string) => any[];
 }
@@ -240,12 +241,25 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       };
     }),
 
-  applyActiveFilePatch: (taskId, filePath, activeFileBundle, a2uiPatches) =>
+  applyActiveFilePatch: (taskId, filePath, activeFileBundle, a2uiPatches, patchedDatasets) =>
     set((state) => {
       const prev = state.byTaskId[taskId];
       if (!prev) return state;
+      const prevTask = prev.dataModel?.task || {};
+      const nextDatasets = {
+        ...(prevTask.datasets || {}),
+        ...(patchedDatasets || {}),
+      };
       const nextDataModel = prev.dataModel
-        ? { ...prev.dataModel, active_file: activeFileBundle }
+        ? {
+            ...prev.dataModel,
+            active_file: activeFileBundle,
+            task: {
+              ...prevTask,
+              datasets: nextDatasets,
+              kpis: activeFileBundle.kpis || prevTask.kpis,
+            },
+          }
         : { active_file: activeFileBundle };
       return {
         byTaskId: {

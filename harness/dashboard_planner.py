@@ -150,22 +150,16 @@ def generate_or_load_dashboard_plan(
                 )
                 return validated, messages, True
             else:
-                # Extract summary of previous plan so Regeneration actively diversifies widgets, tools, and region layout
-                prev_items = {
-                    "left": [
-                        f"{w.widget_type}({w.data_path}{', tool=' + w.tool_config.tool_mode if w.tool_config else ''})"
-                        for w in cached_plan.left
-                    ],
-                    "right": [
-                        f"{w.widget_type}({w.data_path}{', tool=' + w.tool_config.tool_mode if w.tool_config else ''})"
-                        for w in cached_plan.right
-                    ],
-                    "bottom_middle": [
-                        f"{w.widget_type}({w.data_path}, span={w.col_span}{', tool=' + w.tool_config.tool_mode if w.tool_config else ''})"
-                        for w in cached_plan.bottom_middle
-                    ],
+                # Extract ONLY the banned signature of the previous plan (never pass the previous JSON layout as a template!)
+                all_prev = cached_plan.left + cached_plan.right + cached_plan.bottom_middle
+                prev_sig = {
+                    "banned_u_layout": cached_plan.u_layout,
+                    "banned_u_wing_counts": f"LeftWing={len(cached_plan.left)}, RightWing={len(cached_plan.right)}, BottomBase={len(cached_plan.bottom_middle)}",
+                    "banned_bottom_spans": [w.col_span for w in cached_plan.bottom_middle],
+                    "banned_primary_pairings": [f"{w.data_path}->{w.widget_type}" for w in all_prev],
+                    "banned_tool_modes": [w.tool_config.tool_mode for w in all_prev if w.tool_config],
                 }
-                previous_plan_summary = json.dumps(prev_items, indent=2)
+                previous_plan_summary = json.dumps(prev_sig)
         except Exception as exc:
             print(f"[A2UI Dashboard] Cache inspection note for {task_id}: {exc}", flush=True)
 
@@ -183,35 +177,50 @@ def generate_or_load_dashboard_plan(
 
     regen_block = ""
     if force_regenerate:
-        focus_angles = [
-            "Focus Angle A: Prioritize spatial clustering, cross-layer relationships, and ranked bar breakdowns.",
-            "Focus Angle B: Prioritize cumulative exceedance (ComboBarLine), zonal cross-tabulation, and transect profiling.",
-            "Focus Angle C: Prioritize multi-date temporal dynamics, anomaly velocity, and regional transition matrices.",
+        structural_archetypes = [
+            "Archetype 1 (`u_layout: \"left_bottom\"` — 6 Widgets Asymmetric): Extend the bottom base across Left + Middle with 2 asymmetric widgets (`8+4` or `9+3`) or 3 widgets (`5+4+3`), place 2 asymmetric widgets (`lg` + `sm`) in the Left upper wing, and place 1–2 widgets in the full-height Right wing.",
+            "Archetype 2 (`u_layout: \"pillars\"` — 6 Widgets Full Vertical Wings): Run both Left and Right wings full height with 2–3 asymmetric (`lg` + `sm` or `lg` + `md` + `sm`) widgets in Left, 2 asymmetric (`8+4` or `7+5`) widgets in the Center Bottom base, and 1–2 widgets in Right.",
+            "Archetype 3 (`u_layout: \"full_bottom\"` — 6–7 Widgets Panoramic Bottom Base): Span the bottom base across the entire bottom line (`left + middle + right`) with 3 asymmetric widgets (`5+4+3` or `6+3+3`) or 2 (`8+4`), place 2 asymmetric widgets (`lg` + `sm`) in the Left upper wing, and 1 widget in the Right upper wing.",
+            "Archetype 4 (`u_layout: \"right_bottom\"` — 6 Widgets Full-Height Left Stack): Run the Left wing full height with 3 stacked widgets (`lg` + `md` + `sm`), and extend the bottom base across Middle + Right with 2–3 asymmetric widgets (`8+4` or `5+4+3`).",
         ]
-        chosen_angle = focus_angles[(regen_seq - 1) % len(focus_angles)]
+        chosen_archetype = structural_archetypes[(regen_seq - 1) % len(structural_archetypes)]
         regen_block = f"""
-### 0. EXPLICIT REGENERATION DIRECTIVE (Variation #{regen_seq} — Timestamp {int(time.time())})
-The user clicked **Regenerate** to get a **genuinely new dashboard composition and analytical perspective**.
-- **Analytical Perspective to Emphasize:** {chosen_angle}
-- **Previous Layout You MUST Diversify From:**
-```json
-{previous_plan_summary or "{}"}
-```
-- **Mandatory Changes vs. Previous Layout:**
-  1. Do NOT simply reorder the same widgets!
-  2. Switch chart representations where `compatibleWidgets` offers multiple choices (e.g. swap `DonutBreakdown` ↔ `RankedBarChart`, `DistributionPlot` ↔ `ComboBarLine`, `TimeSeriesPlot` ↔ `TemporalAnimationPlayer` or `ComboBarLine`).
-  3. Pick **different `tool_mode`s** from `{json.dumps(allowed_tool_modes)}` than the previous layout used.
-  4. Move hero visualizations across regions (`left`, `right`, `bottom_middle`) and change `bottom_middle` column proportions (e.g. `6+6` vs `7+5` vs `4+4+4`).
+### 0. FRESH REGENERATION DIRECTIVE (Variation #{regen_seq} — Seed {int(time.time())})
+The user clicked **Regenerate** because they want a **completely different U-shape dashboard topology, widget sizing, and visual composition** than the previous one.
+- **Required U-Shape Archetype for This Generation:** {chosen_archetype}
+- **Banned Previous Signature (Do NOT repeat this `u_layout`, wing counts, spans, chart pairings, or tool modes):**
+  `{previous_plan_summary or "{}"}`
+- **Mandatory Contrast Rules:**
+  1. Pick a **different `u_layout`** (`"full_bottom"`, `"left_bottom"`, `"right_bottom"`, or `"pillars"`), change the widget counts along the U-shape, and change the bottom `col_span` split (e.g. a single `col_span: 12` full-bottom panoramic element vs `8+4` vs `4+4+4`).
+  2. For every dataset in the manifest whose `compatibleWidgets` has multiple options, pick a **different `widget_type`** than the banned pairings above.
+  3. Pick a **different `tool_mode`** from `{json.dumps(allowed_tool_modes)}` and move `ToolWorkbench` to a different part of the U-shape than before.
 """
+
+    budgets: Dict[str, Any] = evidence.get("viewport_budgets") or {}
+    left_w = int(budgets.get("left_w") or 320)
+    left_h = int(budgets.get("left_h") or 780)
+    right_w = int(budgets.get("right_w") or 320)
+    right_h = int(budgets.get("right_h") or 430)
+    bottom_w = int(budgets.get("bottom_w") or 780)
+    bottom_h = int(budgets.get("bottom_h") or 228)
 
     prompt = f"""Design a production-grade, task-specific Scientific Geospatial Dashboard around the central 3D globe for task `{task_id}`.
 {regen_block}
-### 1. Task Context
+### 1. Task Context & Live DOM Viewport Pixel Budgets
 - **User Query:** {question or "Geospatial scientific analysis"}
 - **Scientific Summary:** {result_science.get("summary") or "Completed geospatial raster/vector analysis"}
 - **Analyses Performed:** {json.dumps(result_science.get("analyses_performed") or [])}
 - **Viewport Tier:** {viewport_tier}
 - **Has Multi-Date Georeferenced Timeline:** {has_temporal}
+- **Measured Combined U-Shape Perimeter Around the 3D Globe (Strictly NO Scrollbars):**
+  Instead of 3 disconnected boxes, the allowed dashboard space is a **single continuous U-shaped region** wrapping around the left, bottom, and right of the central 3D globe:
+  - **Left Vertical Wing (`left`)**: `{left_w}px` wide × up to `{left_h}px` tall (or `{max(185, left_h - bottom_h - 10)}px` tall when the bottom base extends across the bottom-left corner).
+  - **Right Vertical Wing (`right`, below Analysis Overlays)**: `{right_w}px` wide × up to `{right_h}px` tall (or `{max(185, right_h - bottom_h - 10)}px` tall when the bottom base extends across the bottom-right corner).
+  - **Horizontal Bottom Base (`bottom_middle`, 12-column grid, `{bottom_h}px` tall)**:
+    - With `u_layout: "full_bottom"` → spans the **entire bottom line across Left + Middle + Right** (`{bottom_w + left_w + right_w + 20}px` wide!). A single `col_span: 12` widget here takes the entire bottom line of the screen, or 2–3 widgets (`8+4`, `9+3`, `4+4+4`) share the full bottom width.
+    - With `u_layout: "left_bottom"` → spans across **Left + Middle** (`{bottom_w + left_w + 10}px` wide) while the Right wing extends all the way to the bottom corner.
+    - With `u_layout: "right_bottom"` → spans across **Middle + Right** (`{bottom_w + right_w + 10}px` wide) while the Left wing extends all the way to the bottom corner.
+    - With `u_layout: "pillars"` → spans the center gap (`{bottom_w}px` wide) while both Left and Right wings extend all the way to the bottom corners.
 
 ### 2. Verified DatasetManifest Allowlist (You MUST ONLY bind `data_path` to these exact paths, and each `data_path` can be used at most ONCE)
 ```json
@@ -225,40 +234,49 @@ The user clicked **Regenerate** to get a **genuinely new dashboard composition a
 {json.dumps(siblings[:10], indent=2)}
 ```
 
-### 4. Strict Architectural & Layout Requirements
-1. **All 3 Regions Around the Central 3D Globe MUST Be Completely Filled:**
-   - `left` (scrollable vertical column): **2 to 3 widgets**, each with `col_span: 2` (full column width so charts are never squished).
-   - `right` (scrollable vertical column below Analysis Overlays): **2 to 3 widgets**, each with `col_span: 2`.
-   - `bottom_middle` (12-column wide horizontal dock beneath the 3D globe): **2 to 3 widgets** whose `col_span` values (`>= 4`) MUST sum to **exactly `12`** (e.g. `6 + 6`, `7 + 5`, `5 + 7`, or `4 + 4 + 4`).
-   - Total widgets across all 3 regions: **7 to 9 widgets**.
+### 4. LLM-Controlled 12-Unit U-Shape Grid Area Sizing (You Directly Decide `row_span` and `col_span` From Data Density!)
+1. **12-Unit Grid Area System Along the U-Shape Perimeter:**
+   - **`left` Vertical Wing (`12` total vertical row units):** Assign each widget in `left` a `row_span` (`3..12`) so the `row_span` values across `left` **sum to `12`** (where `1 row unit ≈ {round(left_h / 12)}px`).
+     - Example 2-widget asymmetric split: `row_span: 8` (`~67%` height for a rich 2D chart) + `row_span: 4` (`~33%` height for a compact KPI strip, tool, or 2-3 item bar breakdown).
+     - Example 3-widget split (when `{left_h}px >= 640`): `row_span: 5 + 4 + 3 = 12`.
+   - **`right` Vertical Wing (`12` total vertical row units below Analysis Overlays):** Assign each widget in `right` a `row_span` (`4..12`) so the `row_span` values across `right` **sum to `12`** (e.g. `12` for a single card when `{right_h}px < 400`, or `7 + 5 = 12` for a chart + compact tool when `{right_h}px >= 400`).
+   - **`bottom_middle` Horizontal Base (`12` total horizontal column units):** Assign each widget in `bottom_middle` a `col_span` (`3..12`) so the `col_span` values across `bottom_middle` **sum to `12`** (e.g. `8 + 4 = 12`, `7 + 5 = 12`, `9 + 3 = 12`, or `5 + 4 + 3 = 12`).
+2. **Size Every Widget From Its Actual `itemCount` and Content Density (Zero Empty Voids Inside Cards!):**
+   - Look at `itemCount` in Section 2 (`DatasetManifest`) before choosing `row_span` / `col_span`:
+     - **Compact content (`KpiSparkStrip` with 4 tiles, `ToolWorkbench` with 2 dropdowns, or `RankedBarChart` with `itemCount <= 3`):** Give a compact `row_span: 4..5` (in vertical wings) or `col_span: 4..5` (in `bottom_middle`). Never place a 2-bar `RankedBarChart` or 4-tile `KpiSparkStrip` alone with `row_span: 12` in a tall wing (or use `DonutBreakdown` for 2–3 category datasets in taller slots!).
+     - **Rich 2D visualizations (`DistributionPlot`, `ScatterRegression`, `BoxViolinPlot`, `SankeyFlow`, `HeatmapMatrix`, `TemporalAnimationPlayer`, `ComboBarLine`, `PolarRose`):** Give a generous `row_span: 7..8` (in vertical wings) or `col_span: 7..8` (in `bottom_middle`).
+   - **Never Duplicate the Same Time-Series Curve:** If you include `TemporalAnimationPlayer` bound to `"/task/timeline"`, do NOT also add a static `TimeSeriesPlot` of `"/task/datasets/series_0"`.
 2. **Zero Fixed Category-to-Region Rules:**
-   - Place charts, matrices, flows, temporal players, and interactive tools in whichever region creates the clearest analytical narrative.
-3. **Charts, Layman Readability & Task-Specific Tools:**
-   - Give every widget a **descriptive, layman-friendly `title`** and a **1-sentence explanatory `subtitle`** explaining what the visualization shows and why it matters.
+   - Place charts, matrices, flows, temporal players, and interactive 3D globe tools in whichever region best fits their natural dimensions and analytical story.
+3. **Charts, Layman Readability & Interactive 3D Globe Tools:**
+   - Give every widget a **descriptive, layman-friendly `title`** and a concise **1-sentence explanatory `subtitle`** explaining what the visualization shows and why it matters.
    - If `/task/timeline` is in the manifest, include **`TemporalAnimationPlayer`** bound to `"/task/timeline"` so the user can animate multi-date GeoTIFFs on the 3D globe.
-   - Include **5 to 6 diverse charts** chosen from:
-     `DistributionPlot`, `DonutBreakdown`, `RankedBarChart`, `SankeyFlow`, `HeatmapMatrix`, `ScatterRegression`, `TimeSeriesPlot`, `TemporalAnimationPlayer`, `BoxViolinPlot`, `PolarRose`, `ComboBarLine`.
-   - Include **1 or 2 `ToolWorkbench` widgets** with distinct task-relevant `tool_mode`s chosen ONLY from `{json.dumps(allowed_tool_modes)}`, grounded in specific `target_layer` and `compare_layer` filenames from Section 3, with a task-specific `parameter_label` and `button_label`.
-   - Include at most **1 `KpiSparkStrip`**.
+   - Choose the most informative charts and interactive `ToolWorkbench` tools for this task's datasets from:
+     `DistributionPlot`, `DonutBreakdown`, `RankedBarChart`, `SankeyFlow`, `HeatmapMatrix`, `ScatterRegression`, `TimeSeriesPlot`, `TemporalAnimationPlayer`, `BoxViolinPlot`, `PolarRose`, `ComboBarLine`, `KpiSparkStrip`, `ToolWorkbench`.
+   - For any `ToolWorkbench` widget, choose a task-specific `tool_mode` from `{json.dumps(allowed_tool_modes)}`, grounded in specific `target_layer` and `compare_layer` filenames from Section 3.
 
 ### 5. Required Output JSON Schema
-Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"left"`, `"right"`, `"bottom_middle"` matching:
+Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u_layout"`, `"left"`, `"right"`, `"bottom_middle"` matching:
 ```json
 {json.dumps(DashboardPlan.model_json_schema(), indent=2)}
 ```"""
 
-    temp = 0.68 if force_regenerate else 0.2
+    temp = 0.85 if force_regenerate else 0.35
     raw_json_str = _call_dashboard_llm(prompt, temperature=temp)
+    print(
+        f"[A2UI Dashboard] Full Raw LLM Output for task={task_id}:\n{raw_json_str}",
+        flush=True,
+    )
     parsed_dict = _extract_json_dict(raw_json_str)
     raw_plan = DashboardPlan.model_validate(parsed_dict)
     validated_plan = validate_and_balance_plan(raw_plan, evidence, variation_offset=regen_seq)
 
     print(
-        f"[A2UI Dashboard] Step 2/3 Complete: Validated 100% LLM-authored 3-region plan (regen_seq={regen_seq}) → "
+        f"[A2UI Dashboard] Step 2/3 Complete: Validated LLM U-Shape plan (regen_seq={regen_seq}, u_layout={validated_plan.u_layout}) → "
         f"domain=\"{validated_plan.scientific_domain}\", theme={validated_plan.domain_theme}, "
-        f"Left={[w.widget_type for w in validated_plan.left]}, "
-        f"Right={[w.widget_type for w in validated_plan.right]}, "
-        f"Bottom-Middle={[(w.widget_type, w.col_span) for w in validated_plan.bottom_middle]}",
+        f"Left={[(w.widget_type, f'row={w.row_span}', f'{w.allocated_height_px}px') for w in validated_plan.left]}, "
+        f"Right={[(w.widget_type, f'row={w.row_span}', f'{w.allocated_height_px}px') for w in validated_plan.right]}, "
+        f"Bottom-Middle={[(w.widget_type, f'col={w.col_span}', f'{w.allocated_width_px}x{w.allocated_height_px}px') for w in validated_plan.bottom_middle]}",
         flush=True,
     )
 

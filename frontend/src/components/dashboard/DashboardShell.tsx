@@ -20,7 +20,6 @@ import {
   RefreshCw,
   Loader2,
   X,
-  Sparkles,
 } from 'lucide-react';
 
 export interface DashboardShellProps {
@@ -59,7 +58,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         validationConfig: RELAXED_VALIDATION,
         reportErrorsOnly: true,
       }),
-    [taskId]
+    [taskId, taskDash?.a2uiMessages]
   );
 
   const [surfaces, setSurfaces] = useState<{
@@ -68,14 +67,17 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
     bottom?: SurfaceModel<ReactCatalogComponent>;
   }>({});
 
-  // 1. Auto-trigger one-time-per-task dashboard generation when task has outputs
+  // 1. Auto-trigger one-time-per-task dashboard generation after DOM regions mount so getBoundingClientRect() is exact
   useEffect(() => {
     if (!taskId || !hasOutputs) return;
     if (!taskDash || taskDash.status === 'idle') {
-      void streamTaskDashboard(taskId, {
-        path: primaryLayerPath || undefined,
-        band: activeBand,
+      const raf = window.requestAnimationFrame(() => {
+        void streamTaskDashboard(taskId, {
+          path: primaryLayerPath || undefined,
+          band: activeBand,
+        });
       });
+      return () => window.cancelAnimationFrame(raf);
     }
   }, [taskId, hasOutputs, taskDash, primaryLayerPath, activeBand]);
 
@@ -141,6 +143,9 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
 
   const isLoading = taskDash?.status === 'loading';
   const isError = taskDash?.status === 'error';
+  const uLayout = (taskDash?.dataModel as any)?.meta?.u_layout || 'left_bottom';
+  const extendLeft = uLayout === 'full_bottom' || uLayout === 'left_bottom';
+  const extendRight = uLayout === 'full_bottom' || uLayout === 'right_bottom';
   const isReady = taskDash?.status === 'ready' && Boolean(surfaces.left);
 
   // Auto-collapse dashboard when the left Chat drawer expands
@@ -151,26 +156,13 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
       {/* Top-Left Scientific Cockpit Control Bar — identical styling to GlobeView top toolbar & Analysis Overlays */}
       {hasOutputs && !isConsoleOpen && (
         <div className="absolute top-3.5 left-[60px] z-20 flex items-center gap-2 flex-wrap pointer-events-auto">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-card border border-border shadow-lg">
-            <Sparkles className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-            <span className="text-[11.5px] font-semibold text-foreground">
-              {taskDash?.scientificDomain || 'Scientific Geospatial Cockpit'}
-            </span>
-            {taskDash?.dataModel?.active_file?.file_name && (
-              <span className="font-mono text-[10px] text-sky-400 bg-sky-400/15 px-1.5 py-0.5 rounded-md">
-                {taskDash.dataModel.active_file.file_name}
-              </span>
-            )}
-          </div>
-
           <button
             type="button"
             onClick={toggleVisible}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11.5px] font-medium border shadow-lg transition-colors ${
-              isVisible
-                ? 'bg-card text-sky-400 border-sky-400/50'
-                : 'bg-card text-muted-foreground border-border hover:text-foreground'
-            }`}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11.5px] font-medium border shadow-lg transition-colors ${isVisible
+              ? 'bg-card text-sky-400 border-sky-400/50'
+              : 'bg-card text-muted-foreground border-border hover:text-foreground'
+              }`}
             title={isVisible ? 'Hide 3-Region Scientific Dashboard' : 'Show 3-Region Scientific Dashboard'}
           >
             {isVisible ? (
@@ -219,9 +211,17 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* REGION 1: LEFT SCROLLABLE COLUMN (`surfaceId="region-left"`) */}
+      {/* U-SHAPE LEFT WING (Connects seamlessly with U-Shape Bottom Base) */}
       {showRegions && (
-        <div className="absolute top-[52px] left-[60px] bottom-3 w-[clamp(290px,23.5vw,385px)] z-20 pointer-events-auto overflow-y-auto no-scrollbar pr-0.5 flex flex-col gap-2">
+        <div
+          data-dashboard-region="left"
+          data-u-extend-left={extendLeft ? 'true' : 'false'}
+          className={`absolute top-[50px] left-[58px] ${
+            extendLeft
+              ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
+              : 'bottom-2.5'
+          } w-[min(320px,23vw)] z-20 pointer-events-auto overflow-hidden flex flex-col gap-2.5 [&>div]:flex-1 [&>div]:min-h-0 [&>div]:flex [&>div]:flex-col`}
+        >
           {isError ? (
             <div className="rounded-lg bg-card border border-red-500/30 p-3 text-xs text-red-400 shadow-2xl space-y-2">
               <div className="font-semibold text-[11.5px]">Dashboard Planner Error</div>
@@ -243,14 +243,14 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               </button>
             </div>
           ) : isLoading && !surfaces.left ? (
-            <div className="space-y-2">
-              {[1, 2, 3].map((i) => (
+            <div className="flex-1 flex flex-col gap-2.5 min-h-0">
+              {[1, 2].map((i) => (
                 <div
                   key={i}
-                  className="h-[185px] rounded-lg bg-card border border-border p-3 shadow-2xl flex flex-col justify-between animate-pulse"
+                  className="flex-1 min-h-0 rounded-lg bg-card border border-border p-3 shadow-2xl flex flex-col justify-between animate-pulse"
                 >
                   <div className="h-3.5 w-2/3 bg-muted rounded" />
-                  <div className="flex-1 my-3 bg-muted/80 border border-border rounded-md flex items-center justify-center">
+                  <div className="flex-1 my-2 bg-muted/80 border border-border rounded-md flex items-center justify-center">
                     <Loader2 className="w-5 h-5 text-teal-400 animate-spin" />
                   </div>
                   <div className="h-2.5 w-1/3 bg-muted rounded" />
@@ -263,13 +263,22 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* REGION 2: BOTTOM-MIDDLE 12-COLUMN HORIZONTAL DOCK (`surfaceId="region-bottom"`) */}
+      {/* U-SHAPE HORIZONTAL BOTTOM BASE (Can span full bottom line across Left + Middle + Right, Left + Middle, Middle + Right, or Center) */}
       {showRegions && (
-        <div className="absolute bottom-3 left-[clamp(362px,28vw,458px)] right-[clamp(306px,24.8vw,402px)] z-20 pointer-events-auto max-h-[34vh] overflow-y-auto no-scrollbar">
+        <div
+          data-dashboard-region="bottom_middle"
+          data-u-extend-left={extendLeft ? 'true' : 'false'}
+          data-u-extend-right={extendRight ? 'true' : 'false'}
+          className={`absolute bottom-2.5 ${
+            extendLeft ? 'left-[58px]' : 'left-[calc(58px+min(320px,23vw)+10px)]'
+          } ${
+            extendRight ? 'right-3.5' : 'right-[calc(14px+min(320px,23vw)+10px)]'
+          } h-[clamp(190px,26vh,236px)] z-20 pointer-events-auto overflow-hidden [&>div]:h-full`}
+        >
           {isLoading && !surfaces.bottom ? (
-            <div className="grid grid-cols-12 gap-2">
-              <div className="col-span-7 h-[190px] rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
-              <div className="col-span-5 h-[190px] rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
+            <div className="grid grid-cols-12 gap-2.5 h-full">
+              <div className="col-span-7 h-full rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
+              <div className="col-span-5 h-full rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
             </div>
           ) : (
             surfaces.bottom && <A2uiSurface surface={surfaces.bottom} />
@@ -277,17 +286,29 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* REGION 3: RIGHT SCROLLABLE COLUMN (Collapsible Analysis Overlays docked at top + `surfaceId="region-right"` below) */}
-      <div className="absolute top-[52px] right-4 bottom-3 w-[clamp(290px,23.5vw,385px)] z-20 pointer-events-none flex flex-col gap-2 overflow-y-auto no-scrollbar pb-1">
-        {rightColumnTopSlot}
+      {/* U-SHAPE RIGHT WING (Aligned With Top Edge Since AOI/Inspector Toolbar Is Centered) */}
+      <div
+        className={`absolute top-3.5 right-3.5 ${
+          showRegions && extendRight
+            ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
+            : 'bottom-2.5'
+        } w-[min(320px,23vw)] z-20 pointer-events-none flex flex-col gap-2.5 overflow-hidden`}
+      >
+        <div data-analysis-overlays-slot="true" className="w-full flex flex-col gap-2.5 shrink-0">
+          {rightColumnTopSlot}
+        </div>
         {showRegions && (
-          <div className="pointer-events-auto flex flex-col gap-2">
+          <div
+            data-dashboard-region="right"
+            data-u-extend-right={extendRight ? 'true' : 'false'}
+            className="pointer-events-auto flex-1 min-h-0 flex flex-col overflow-hidden [&>div]:flex-1 [&>div]:min-h-0 [&>div]:flex [&>div]:flex-col"
+          >
             {isLoading && !surfaces.right ? (
-              <div className="space-y-2">
+              <div className="flex-1 flex flex-col gap-2.5 min-h-0">
                 {[1, 2].map((i) => (
                   <div
                     key={i}
-                    className="h-[180px] rounded-lg bg-card border border-border shadow-2xl animate-pulse"
+                    className="flex-1 min-h-0 rounded-lg bg-card border border-border shadow-2xl animate-pulse"
                   />
                 ))}
               </div>

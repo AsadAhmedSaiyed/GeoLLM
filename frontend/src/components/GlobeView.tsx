@@ -937,8 +937,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
       {/* 3D Globe WebGL Container */}
       <div ref={mapContainerRef} className="w-full h-full" />
 
-      {/* Top Floating HUD Toolbar on Far Right Corner */}
-      <div className="absolute top-3.5 right-4 z-20 flex flex-wrap gap-2 items-center justify-end">
+      {/* Top Floating HUD Toolbar Centered */}
+      <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-20 flex flex-wrap gap-2 items-center justify-center max-w-[90vw]">
         {/* Draw AOI Button or Active Drawing Status */}
         {!aoiMode ? (
           <button
@@ -1025,7 +1025,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
 
       {/* Explainable AI Pixel Explanation Floating Card */}
       {(explainLoading || explainedPixel) && (
-        <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-30 w-[340px] max-w-[90vw] max-h-[calc(100vh-290px)] overflow-y-auto no-scrollbar bg-card border border-sky-400/50 rounded-lg p-3 shadow-2xl pointer-events-auto text-[11px]">
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 w-[340px] max-w-[90vw] max-h-[calc(100vh-320px)] overflow-y-auto no-scrollbar bg-card border border-sky-400/50 rounded-lg p-3 shadow-2xl pointer-events-auto text-[11px]">
           <div className="flex items-center justify-between gap-2 mb-1.5 pb-1 border-b border-border">
             <span className="inline-flex items-center gap-1.5 font-semibold text-sky-400">
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
@@ -1125,7 +1125,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
             <>
               {/* Floating Metadata Inspector Card */}
               {showInspector && (
-                <div className="w-full bg-card border border-border rounded-lg p-3 text-[11px] text-muted-foreground shadow-2xl pointer-events-auto shrink-0">
+                <div className="w-full bg-card border border-border rounded-lg p-2.5 text-[11px] text-muted-foreground shadow-2xl pointer-events-auto shrink-0">
                   <div className="flex items-center justify-between mb-2 border-b border-border pb-1.5">
                     <span className="font-semibold text-foreground text-[11.5px]">
                       Metadata Inspector
@@ -1230,9 +1230,9 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                 </div>
               )}
 
-              {/* Clean Analysis Overlays File Picker (All | Rasters | Images | Data) */}
+              {/* Clean Analysis Overlays File Picker (All | Rasters | Images | Data) — Exact Aligned Width with Right Panel */}
               {(workspaceOutputs.length > 0 || activeLayers.length > 0 || overlayError) && (
-                <div className="w-full bg-card border border-border rounded-lg p-3 shadow-2xl pointer-events-auto flex flex-col shrink-0">
+                <div className="w-full bg-card border border-border rounded-lg p-2.5 shadow-2xl pointer-events-auto flex flex-col shrink-0">
                   <div
                     onClick={() => setOverlaysCollapsed((prev) => !prev)}
                     className={`flex justify-between items-center cursor-pointer select-none ${overlaysCollapsed ? '' : 'mb-2'
@@ -1366,7 +1366,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                             </div>
                           )}
 
-                          <div className="flex flex-col gap-1.5 max-h-[210px] overflow-y-auto no-scrollbar">
+                          <div className="flex flex-col gap-1 max-h-[120px] overflow-y-auto no-scrollbar">
                             {visibleFiles.length === 0 ? (
                               <div className="py-2 text-center text-[10.5px] text-muted-foreground">
                                 No files in this category.
