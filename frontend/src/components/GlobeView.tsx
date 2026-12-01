@@ -281,12 +281,28 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     if (!map) return;
     const sid = 'analysis-result-src';
     const lid = 'analysis-result-layer';
+    const setBaseRastersVisibility = (vis: 'visible' | 'none') => {
+      for (const l of activeLayers) {
+        if (map.getLayer(l.id)) {
+          try {
+            map.setLayoutProperty(l.id, 'visibility', vis);
+          } catch {
+            // ignore if style is reloading
+          }
+        }
+      }
+    };
     const remove = () => {
       if (map.getLayer(lid)) map.removeLayer(lid);
       if (map.getSource(sid)) map.removeSource(sid);
     };
-    remove();
-    if (!analysisOverlay) return;
+
+    if (!analysisOverlay) {
+      remove();
+      setBaseRastersVisibility('visible');
+      return;
+    }
+
     let coords = analysisOverlay.coordinates;
     if (!coords && analysisOverlay.bbox && analysisOverlay.bbox.length >= 4) {
       const [w, s, e, n] = analysisOverlay.bbox;
@@ -298,14 +314,54 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
       ];
     }
     if (!coords) return;
-    map.addSource(sid, {
-      type: 'image',
-      url: analysisOverlay.png,
-      coordinates: coords,
-    });
-    map.addLayer({ id: lid, type: 'raster', source: sid, paint: { 'raster-opacity': 0.88, 'raster-fade-duration': 0 } });
-    return remove;
-  }, [analysisOverlay]);
+
+    let cancelled = false;
+    // Wait until the raster PNG is decoded in browser cache before swapping onto the globe (prevents blank/invisible frames!)
+    const applyOverlayToMap = () => {
+      if (cancelled || !mapInstanceRef.current) return;
+      const m = mapInstanceRef.current;
+      // Hide base selected raster layers while animation/tool overlay is active so previous file never bleeds through
+      setBaseRastersVisibility('none');
+
+      const existingSrc = m.getSource(sid) as maplibregl.ImageSource | undefined;
+      if (existingSrc && typeof existingSrc.updateImage === 'function' && m.getLayer(lid)) {
+        try {
+          existingSrc.updateImage({
+            url: analysisOverlay.png,
+            coordinates: coords!,
+          });
+          m.setPaintProperty(lid, 'raster-opacity', Math.max(0.88, layerOpacityRef.current));
+          return;
+        } catch {
+          // fallback to clean add below
+        }
+      }
+      remove();
+      m.addSource(sid, {
+        type: 'image',
+        url: analysisOverlay.png,
+        coordinates: coords!,
+      });
+      m.addLayer({
+        id: lid,
+        type: 'raster',
+        source: sid,
+        paint: {
+          'raster-opacity': Math.max(0.88, layerOpacityRef.current),
+          'raster-fade-duration': 0,
+        },
+      });
+    };
+
+    const preloadImg = new Image();
+    preloadImg.onload = applyOverlayToMap;
+    preloadImg.onerror = applyOverlayToMap;
+    preloadImg.src = analysisOverlay.png;
+
+    return () => {
+      cancelled = true;
+    };
+  }, [analysisOverlay, activeLayers]);
 
   const clearFeatureHighlight = useCallback((force: boolean = false) => {
     if (!force && featurePinnedRef.current) return;

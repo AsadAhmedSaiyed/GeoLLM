@@ -96,6 +96,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
   // 3. Process full A2UI v0.9 messages (`createSurface`, `updateDataModel`, `updateComponents`)
   useEffect(() => {
     if (!taskDash || !taskDash.a2uiMessages || taskDash.a2uiMessages.length === 0) {
+      setSurfaces({});
       return;
     }
     const errs = processor.processMessagesWithErrors(taskDash.a2uiMessages, {
@@ -115,7 +116,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
       'color: #a78bfa; font-weight: bold;'
     );
     setSurfaces(nextSurfaces);
-  }, [processor, taskDash?.a2uiMessages, taskDash?.versionNonce]);
+  }, [taskId, processor, taskDash?.a2uiMessages, taskDash?.versionNonce]);
 
   // 4. Process incremental 0-LLM-call `updateDataModel` patches on file switch
   useEffect(() => {
@@ -196,12 +197,27 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
           </button>
 
           {tempGlobeOverlay && tempGlobeOverlay.taskId === taskId && (
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-card border border-teal-500/40 text-teal-400 text-[11px] font-mono shadow-lg">
-              <span>Tool Overlay: {tempGlobeOverlay.title}</span>
+            <div className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-card border border-teal-500/40 text-teal-400 text-[10.5px] font-mono shadow-lg max-w-[46vw]">
+              <span className="truncate font-semibold">{tempGlobeOverlay.title}</span>
+              {tempGlobeOverlay.legend && (
+                <span
+                  title={tempGlobeOverlay.legend.meaning}
+                  className="inline-flex items-center gap-1.5 text-[9.5px] text-muted-foreground border-l border-border pl-2 shrink-0"
+                >
+                  <span>{tempGlobeOverlay.legend.low_label}</span>
+                  <span
+                    className="w-10 h-2 rounded-full inline-block"
+                    style={{
+                      background: `linear-gradient(90deg, ${tempGlobeOverlay.legend.low_color}, ${tempGlobeOverlay.legend.high_color})`,
+                    }}
+                  />
+                  <span>{tempGlobeOverlay.legend.high_label}</span>
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => setTempGlobeOverlay(null)}
-                className="p-0.5 rounded text-muted-foreground hover:text-rose-400 transition-colors"
+                className="p-0.5 rounded text-muted-foreground hover:text-rose-400 transition-colors shrink-0"
                 title="Clear temporary tool overlay from 3D globe"
               >
                 <X className="w-3.5 h-3.5" />
@@ -211,7 +227,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* U-SHAPE LEFT WING (Connects seamlessly with U-Shape Bottom Base) */}
+      {/* U-SHAPE LEFT WING (Vertically scrollable when cards exceed viewport height) */}
       {showRegions && (
         <div
           data-dashboard-region="left"
@@ -220,7 +236,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
             extendLeft
               ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
               : 'bottom-2.5'
-          } w-[min(320px,23vw)] z-20 pointer-events-auto overflow-hidden flex flex-col gap-2.5 [&>div]:flex-1 [&>div]:min-h-0 [&>div]:flex [&>div]:flex-col`}
+          } w-[min(320px,23vw)] z-20 pointer-events-auto overflow-y-auto no-scrollbar flex flex-col gap-2.5 [&>div]:min-h-full [&>div]:flex [&>div]:flex-col`}
         >
           {isError ? (
             <div className="rounded-lg bg-card border border-red-500/30 p-3 text-xs text-red-400 shadow-2xl space-y-2">
@@ -258,7 +274,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               ))}
             </div>
           ) : (
-            surfaces.left && <A2uiSurface surface={surfaces.left} />
+            surfaces.left && <A2uiSurface key={`${taskId}-left-${taskDash?.versionNonce || 0}`} surface={surfaces.left} />
           )}
         </div>
       )}
@@ -281,7 +297,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               <div className="col-span-5 h-full rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
             </div>
           ) : (
-            surfaces.bottom && <A2uiSurface surface={surfaces.bottom} />
+            surfaces.bottom && <A2uiSurface key={`${taskId}-bottom-${taskDash?.versionNonce || 0}`} surface={surfaces.bottom} />
           )}
         </div>
       )}
@@ -301,7 +317,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
           <div
             data-dashboard-region="right"
             data-u-extend-right={extendRight ? 'true' : 'false'}
-            className="pointer-events-auto flex-1 min-h-0 flex flex-col overflow-hidden [&>div]:flex-1 [&>div]:min-h-0 [&>div]:flex [&>div]:flex-col"
+            className="pointer-events-auto flex-1 min-h-0 flex flex-col overflow-y-auto no-scrollbar [&>div]:min-h-full [&>div]:flex [&>div]:flex-col"
           >
             {isLoading && !surfaces.right ? (
               <div className="flex-1 flex flex-col gap-2.5 min-h-0">
@@ -313,7 +329,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                 ))}
               </div>
             ) : (
-              surfaces.right && <A2uiSurface surface={surfaces.right} />
+              surfaces.right && <A2uiSurface key={`${taskId}-right-${taskDash?.versionNonce || 0}`} surface={surfaces.right} />
             )}
           </div>
         )}

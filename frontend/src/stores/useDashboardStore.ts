@@ -8,6 +8,35 @@ export type DomainTheme =
   | 'terrain_amber'
   | 'ocean_teal';
 
+export interface DynamicControlDTO {
+  id: string;
+  label: string;
+  control_type: 'slider' | 'select' | 'toggle';
+  min?: number | null;
+  max?: number | null;
+  step?: number | null;
+  default?: any;
+  unit?: string;
+  options?: Array<{ label: string; value: string }>;
+}
+
+export interface DeclarativeToolDTO {
+  tool_title: string;
+  scientific_goal?: string;
+  pipeline_op:
+    | 'formula_sim'
+    | 'range_filter'
+    | 'class_transition'
+    | 'buffer_exclusion'
+    | 'line_transect';
+  formula?: string;
+  target_layer?: string;
+  secondary_layer?: string;
+  unit?: string;
+  controls: DynamicControlDTO[];
+  action_label?: string;
+}
+
 export interface ToolConfigDTO {
   tool_mode:
     | 'threshold_mask'
@@ -19,6 +48,7 @@ export interface ToolConfigDTO {
     | 'transect_profile'
     | 'temporal_anomaly'
     | 'pixel_probe';
+  declarative_tool?: DeclarativeToolDTO | null;
   target_layer: string;
   compare_layer?: string;
   expression?: string;
@@ -53,6 +83,14 @@ export interface DashboardPlanDTO {
   bottom_middle: WidgetSpecDTO[];
 }
 
+export interface TempGlobeOverlayLegend {
+  low_color: string;
+  high_color: string;
+  low_label: string;
+  high_label: string;
+  meaning: string;
+}
+
 export interface TempGlobeToolOverlay {
   taskId: string;
   title: string;
@@ -70,6 +108,7 @@ export interface TempGlobeToolOverlay {
     bbox?: [number, number, number, number];
   }>;
   transectLine?: [[number, number], [number, number]];
+  legend?: TempGlobeOverlayLegend;
 }
 
 export interface ExpandedWidgetModal {

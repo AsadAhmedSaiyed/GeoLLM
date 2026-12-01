@@ -135,6 +135,7 @@ def generate_or_load_dashboard_plan(
     cache_path = run_dir / DASHBOARD_CACHE_FILENAME
     previous_plan_summary: Optional[str] = None
 
+    prev_used_paths: set[str] = set()
     if cache_path.is_file():
         try:
             cached_raw = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -150,14 +151,18 @@ def generate_or_load_dashboard_plan(
                 )
                 return validated, messages, True
             else:
-                # Extract ONLY the banned signature of the previous plan (never pass the previous JSON layout as a template!)
                 all_prev = cached_plan.left + cached_plan.right + cached_plan.bottom_middle
+                prev_used_paths = {w.data_path for w in all_prev if w.data_path}
                 prev_sig = {
                     "banned_u_layout": cached_plan.u_layout,
                     "banned_u_wing_counts": f"LeftWing={len(cached_plan.left)}, RightWing={len(cached_plan.right)}, BottomBase={len(cached_plan.bottom_middle)}",
                     "banned_bottom_spans": [w.col_span for w in cached_plan.bottom_middle],
                     "banned_primary_pairings": [f"{w.data_path}->{w.widget_type}" for w in all_prev],
-                    "banned_tool_modes": [w.tool_config.tool_mode for w in all_prev if w.tool_config],
+                    "banned_tool_modes": [
+                        (w.tool_config.declarative_tool.tool_title if w.tool_config.declarative_tool else w.tool_config.tool_mode)
+                        for w in all_prev
+                        if w.tool_config
+                    ],
                 }
                 previous_plan_summary = json.dumps(prev_sig)
         except Exception as exc:
@@ -168,7 +173,16 @@ def generate_or_load_dashboard_plan(
         regen_seq = _REGEN_COUNTER_BY_TASK.get(task_id, 0) + 1
         _REGEN_COUNTER_BY_TASK[task_id] = regen_seq
 
-    manifest = evidence.get("dataset_manifest") or []
+    raw_manifest = evidence.get("dataset_manifest") or []
+    # On Regenerate, annotate previously used secondary datasets so the LLM actively picks fresh datasets & views!
+    if force_regenerate and prev_used_paths:
+        manifest = [
+            {**m, "previouslyUsed": m.get("dataPath") in prev_used_paths}
+            for m in raw_manifest
+        ]
+        manifest.sort(key=lambda m: (1 if m.get("previouslyUsed") else 0))
+    else:
+        manifest = raw_manifest
     siblings = evidence.get("sibling_rasters") or []
     result_science = evidence.get("result_science") or {}
     timeline = evidence.get("enriched_timeline") or {}
@@ -234,17 +248,17 @@ The user clicked **Regenerate** because they want a **completely different U-sha
 {json.dumps(siblings[:10], indent=2)}
 ```
 
-### 4. LLM-Controlled 12-Unit U-Shape Grid Area Sizing (You Directly Decide `row_span` and `col_span` From Data Density!)
-1. **12-Unit Grid Area System Along the U-Shape Perimeter:**
-   - **`left` Vertical Wing (`12` total vertical row units):** Assign each widget in `left` a `row_span` (`3..12`) so the `row_span` values across `left` **sum to `12`** (where `1 row unit ≈ {round(left_h / 12)}px`).
-     - Example 2-widget asymmetric split: `row_span: 8` (`~67%` height for a rich 2D chart) + `row_span: 4` (`~33%` height for a compact KPI strip, tool, or 2-3 item bar breakdown).
-     - Example 3-widget split (when `{left_h}px >= 640`): `row_span: 5 + 4 + 3 = 12`.
-   - **`right` Vertical Wing (`12` total vertical row units below Analysis Overlays):** Assign each widget in `right` a `row_span` (`4..12`) so the `row_span` values across `right` **sum to `12`** (e.g. `12` for a single card when `{right_h}px < 400`, or `7 + 5 = 12` for a chart + compact tool when `{right_h}px >= 400`).
-   - **`bottom_middle` Horizontal Base (`12` total horizontal column units):** Assign each widget in `bottom_middle` a `col_span` (`3..12`) so the `col_span` values across `bottom_middle` **sum to `12`** (e.g. `8 + 4 = 12`, `7 + 5 = 12`, `9 + 3 = 12`, or `5 + 4 + 3 = 12`).
-2. **Size Every Widget From Its Actual `itemCount` and Content Density (Zero Empty Voids Inside Cards!):**
-   - Look at `itemCount` in Section 2 (`DatasetManifest`) before choosing `row_span` / `col_span`:
-     - **Compact content (`KpiSparkStrip` with 4 tiles, `ToolWorkbench` with 2 dropdowns, or `RankedBarChart` with `itemCount <= 3`):** Give a compact `row_span: 4..5` (in vertical wings) or `col_span: 4..5` (in `bottom_middle`). Never place a 2-bar `RankedBarChart` or 4-tile `KpiSparkStrip` alone with `row_span: 12` in a tall wing (or use `DonutBreakdown` for 2–3 category datasets in taller slots!).
-     - **Rich 2D visualizations (`DistributionPlot`, `ScatterRegression`, `BoxViolinPlot`, `SankeyFlow`, `HeatmapMatrix`, `TemporalAnimationPlayer`, `ComboBarLine`, `PolarRose`):** Give a generous `row_span: 7..8` (in vertical wings) or `col_span: 7..8` (in `bottom_middle`).
+### 4. LLM-Controlled 12-Unit U-Shape Grid Area Sizing (Fill 100% of Space Without Shrinking or Stretching!)
+1. **Fill All Available U-Shape Space With Zero Scrollbars & Zero Stretching/Shrinking:**
+   - Every region of the U-shape perimeter (`left`, `right`, `bottom_middle`) MUST be completely filled with dashboard elements (`row_span` summing to `12` in `left` and `right`, `col_span` summing to `12` in `bottom_middle`) with **zero scrollbars** and **zero empty space**.
+   - Keep every widget at its **natural data-driven size** — NEVER shrink a dense chart into too little space and NEVER stretch a small KPI/tool/2-bar card across an entire tall wing or wide dock.
+2. **12-Unit Grid Area System Along the U-Shape Perimeter:**
+   - **`left` Vertical Wing (`12` total vertical row units, `{left_h}px` tall):** Assign each widget in `left` a `row_span` (`3..12`) summing to `12` (`1 row unit ≈ {round(left_h / 12)}px`).
+   - **`right` Vertical Wing (`12` total vertical row units below Analysis Overlays, `{right_h}px` tall):** Assign each widget in `right` a `row_span` (`4..12`) summing to `12`.
+   - **`bottom_middle` Horizontal Base (`12` total horizontal column units, `{bottom_w}px` wide × `{bottom_h}px` tall):** Assign each widget in `bottom_middle` a `col_span` (`3..12`) summing to `12`.
+3. **Size Every Widget Directly From `itemCount` and Content Density:**
+   - **Compact content (`KpiSparkStrip`, `ToolWorkbench`, or `RankedBarChart` with `itemCount <= 3`):** Keep at its natural compact size (`row_span: 4..5` or `col_span: 4..5`) and pair it with a 2D visualization in the same wing so the wing sums to `12` without stretching the compact card.
+   - **Rich 2D visualizations (`DistributionPlot`, `ScatterRegression`, `BoxViolinPlot`, `SankeyFlow`, `HeatmapMatrix`, `TemporalAnimationPlayer`, `ComboBarLine`, `PolarRose`, `DonutBreakdown`):** Assign `row_span: 7..8` or `col_span: 6..8` (or `col_span: 12` when spanning the bottom base as a single panoramic chart).
    - **Never Duplicate the Same Time-Series Curve:** If you include `TemporalAnimationPlayer` bound to `"/task/timeline"`, do NOT also add a static `TimeSeriesPlot` of `"/task/datasets/series_0"`.
 2. **Zero Fixed Category-to-Region Rules:**
    - Place charts, matrices, flows, temporal players, and interactive 3D globe tools in whichever region best fits their natural dimensions and analytical story.
@@ -253,7 +267,13 @@ The user clicked **Regenerate** because they want a **completely different U-sha
    - If `/task/timeline` is in the manifest, include **`TemporalAnimationPlayer`** bound to `"/task/timeline"` so the user can animate multi-date GeoTIFFs on the 3D globe.
    - Choose the most informative charts and interactive `ToolWorkbench` tools for this task's datasets from:
      `DistributionPlot`, `DonutBreakdown`, `RankedBarChart`, `SankeyFlow`, `HeatmapMatrix`, `ScatterRegression`, `TimeSeriesPlot`, `TemporalAnimationPlayer`, `BoxViolinPlot`, `PolarRose`, `ComboBarLine`, `KpiSparkStrip`, `ToolWorkbench`.
-   - For any `ToolWorkbench` widget, choose a task-specific `tool_mode` from `{json.dumps(allowed_tool_modes)}`, grounded in specific `target_layer` and `compare_layer` filenames from Section 3.
+   - **Author a Real Task-Specific & File-Specific `declarative_tool` inside `ToolWorkbench.tool_config`:**
+     - Instead of a generic form, populate `tool_config.declarative_tool` with:
+       - `tool_title` & `scientific_goal` tailored to this exact task (e.g. `"Flood Stage & Storage Simulator"`, `"Urban Structure & Canopy Estimator"`, `"Class Conversion Analyzer"`, `"Spectral Purity & Exclusion Filter"`, `"Elevation Cross-Section Profiler"`).
+       - `pipeline_op` from `["formula_sim", "range_filter", "class_transition", "buffer_exclusion", "line_transect"]`.
+       - `formula` (for `"formula_sim"`): a safe numpy expression using `x` (primary raster), optional `y` (secondary raster), and your slider control `id`s (e.g. `maximum(0, x + rainfall_mm * runoff_c / 1000.0)`).
+       - `controls`: 1–3 domain-specific sliders (`min`, `max`, `step`, `default`, `unit`), selects, or toggles grounded in the workspace rasters in Section 3.
+       - `target_layer` (exact filename from Section 3) and optional `secondary_layer`.
 
 ### 5. Required Output JSON Schema
 Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u_layout"`, `"left"`, `"right"`, `"bottom_middle"` matching:

@@ -75,10 +75,52 @@ ToolMode = Literal[
 ]
 
 
+class DynamicControlOption(BaseModel):
+    label: str
+    value: str
+
+
+class DynamicControlSpec(BaseModel):
+    id: str = Field(description="Variable name referenced in formula or pipeline_op (e.g. 'min_val', 'rainfall_mm', 'direction').")
+    label: str = Field(description="Human-readable label for this scientific parameter.")
+    control_type: Literal["slider", "select", "toggle"] = Field(default="slider")
+    min: Optional[float] = Field(default=None)
+    max: Optional[float] = Field(default=None)
+    step: Optional[float] = Field(default=None)
+    default: Any = Field(default=0)
+    unit: str = Field(default="")
+    options: List[DynamicControlOption] = Field(default_factory=list)
+
+
+class DeclarativeToolSpec(BaseModel):
+    tool_title: str = Field(description="Task-specific scientific analysis tool title (e.g. 'Flood Stage & Storage Simulator').")
+    scientific_goal: str = Field(default="", description="1-sentence explanation of the physical question this tool answers.")
+    pipeline_op: Literal[
+        "formula_sim",
+        "range_filter",
+        "class_transition",
+        "buffer_exclusion",
+        "line_transect",
+    ] = Field(default="range_filter")
+    formula: str = Field(
+        default="",
+        description="Safe numpy expression using 'x' (active raster), optional 'y' (secondary raster), and slider control ids (for pipeline_op='formula_sim').",
+    )
+    target_layer: str = Field(default="", description="Primary GeoTIFF filename.")
+    secondary_layer: str = Field(default="", description="Optional secondary GeoTIFF filename.")
+    unit: str = Field(default="")
+    controls: List[DynamicControlSpec] = Field(default_factory=list)
+    action_label: str = Field(default="Run Scientific Analysis")
+
+
 class ToolConfigSpec(BaseModel):
     tool_mode: ToolMode = Field(
         default="threshold_mask",
         description="Task-specific interactive geospatial tool mode executed on real workspace rasters.",
+    )
+    declarative_tool: Optional[DeclarativeToolSpec] = Field(
+        default=None,
+        description="Preferred LLM-authored declarative scientific tool specification with custom controls, formula/pipeline_op, and live chart output.",
     )
     target_layer: str = Field(
         default="",
@@ -206,44 +248,30 @@ def _is_compact_widget(w: WidgetSpec, valid_paths: Optional[Dict[str, Dict[str, 
     return False
 
 
-def _normalize_bottom_spans_12col(
-    widgets: List[WidgetSpec],
-    valid_paths: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> None:
+def _normalize_bottom_spans_12col(widgets: List[WidgetSpec]) -> None:
     """
-    Respect the LLM's dynamic `col_span` choices for `bottom_middle` across 1, 2, or 3
-    widgets while ensuring compact tools/KPIs never take more width than 2D charts and
-    the 12-column grid always sums to 12.
+    Preserve the LLM's chosen `col_span` proportions across `bottom_middle`, scaling
+    proportionally ONLY if the LLM's values do not already sum to 12.
     """
     if not widgets:
         return
-    if len(widgets) > 3:
-        del widgets[3:]
     if len(widgets) == 1:
         widgets[0].col_span = 12
         return
-    if len(widgets) == 2:
-        w0_compact = _is_compact_widget(widgets[0], valid_paths)
-        w1_compact = _is_compact_widget(widgets[1], valid_paths)
-        raw0 = max(3, min(9, int(widgets[0].col_span or 7)))
-        if w0_compact and not w1_compact:
-            raw0 = min(raw0, 5)
-        elif w1_compact and not w0_compact:
-            raw0 = max(raw0, 7)
-        widgets[0].col_span = raw0
-        widgets[1].col_span = 12 - raw0
+    raws = [max(1, int(w.col_span or 4)) for w in widgets]
+    if sum(raws) == 12:
+        for w, r in zip(widgets, raws):
+            w.col_span = r
         return
-    # 3 widgets: preserve LLM's relative col_span weights across 12 columns (each 3..6)
-    raws = [max(3, min(6, int(w.col_span or 4))) for w in widgets]
-    for idx, w in enumerate(widgets):
-        if _is_compact_widget(w, valid_paths):
-            raws[idx] = min(raws[idx], 4)
-    total = sum(raws) or 12
-    s0 = max(3, min(6, int(round(12 * (raws[0] / total)))))
-    s1 = max(3, min(12 - s0 - 3, int(round(12 * (raws[1] / total)))))
-    widgets[0].col_span = s0
-    widgets[1].col_span = s1
-    widgets[2].col_span = 12 - s0 - s1
+    total = sum(raws) or len(widgets)
+    assigned = 0
+    for idx, (w, r) in enumerate(zip(widgets, raws)):
+        if idx == len(widgets) - 1:
+            w.col_span = max(1, 12 - assigned)
+        else:
+            s = max(2, min(10, int(round(12 * (r / total)))))
+            w.col_span = s
+            assigned += s
 
 
 def _available_tool_modes_for_workspace(
@@ -536,34 +564,7 @@ def validate_and_balance_plan(
             used_paths.add(w.data_path)
             w.scope = "active_file" if w.data_path.startswith("/active_file") else "task"
 
-    # If the workspace has a multi-date georeferenced timeline (/task/timeline), avoid showing a redundant static
-    # TimeSeriesPlot of the same primary observation series when other spatial/categorical datasets exist in the manifest!
-    if "/task/timeline" in valid_paths:
-        for reg in all_regions:
-            for w in reg:
-                if w.widget_type == "TimeSeriesPlot" and w.data_path == "/task/datasets/series_0":
-                    alt_m = next(
-                        (
-                            m for m in manifest
-                            if m["dataPath"] not in used_paths
-                            and m["dataPath"] not in ("/task/timeline", "/task/datasets/series_0")
-                            and m.get("compatibleWidgets")
-                            and m["compatibleWidgets"][0] != "KpiSparkStrip"
-                        ),
-                        None,
-                    )
-                    if alt_m:
-                        used_paths.discard(w.data_path)
-                        compat = alt_m["compatibleWidgets"]
-                        w.widget_type = compat[variation_offset % len(compat)]
-                        w.data_path = alt_m["dataPath"]
-                        w.scope = "active_file" if w.data_path.startswith("/active_file") else "task"
-                        w.title = str(alt_m.get("title") or w.title)
-                        w.subtitle = str(alt_m.get("description") or "")
-                        used_paths.add(w.data_path)
-
-    # If the workspace has a multi-date georeferenced timeline (/task/timeline) and no TemporalAnimationPlayer was included yet,
-    # ensure at least one TemporalAnimationPlayer is present!
+    # Ensure at least one TemporalAnimationPlayer is present ONLY if the LLM omitted /task/timeline completely
     if "/task/timeline" in valid_paths and not any(
         w.widget_type == "TemporalAnimationPlayer"
         for w in (plan.left + plan.right + plan.bottom_middle)
@@ -577,12 +578,11 @@ def validate_and_balance_plan(
             scope="task",
             data_path="/task/timeline",
             col_span=7,
-            height_tier="lg" if variation_offset % 2 == 1 else "md",
+            row_span=6,
+            height_tier="md",
         )
         used_paths.add("/task/timeline")
-        target_tl_regions = [plan.bottom_middle, plan.left]
-        chosen_tl_reg = target_tl_regions[variation_offset % len(target_tl_regions)]
-        chosen_tl_reg.insert(0, tl_widget)
+        plan.bottom_middle.insert(0, tl_widget)
 
     def _make_filler_widget(seq_n: int, preferred_tier: Literal["sm", "md", "lg"] = "md") -> WidgetSpec:
         unused_candidates = [
@@ -640,28 +640,13 @@ def validate_and_balance_plan(
         "full_bottom",
         "right_bottom",
     ]
-    if variation_offset > 0:
-        cur_idx = u_modes.index(plan.u_layout) if plan.u_layout in u_modes else 0
-        plan.u_layout = u_modes[(cur_idx + variation_offset) % len(u_modes)]
-    elif plan.u_layout not in u_modes:
+    if plan.u_layout not in u_modes:
         plan.u_layout = "left_bottom"
 
-    # Right wing sits below Analysis Overlays (`~300px` tall when expanded). Only allow the bottom base to claim the
-    # bottom-right corner if at least 260px remains above the bottom base for a right-wing card (prevents clipping!).
-    can_extend_left = (left_full_h - bottom_avail_h - 10) >= 380
-    can_extend_right = (right_full_h - bottom_avail_h - 10) >= 260
-
-    if plan.u_layout == "full_bottom":
-        if not can_extend_left and not can_extend_right:
-            plan.u_layout = "pillars"
-        elif not can_extend_right:
-            plan.u_layout = "left_bottom" if can_extend_left else "pillars"
-        elif not can_extend_left:
-            plan.u_layout = "right_bottom"
-    elif plan.u_layout == "left_bottom" and not can_extend_left:
-        plan.u_layout = "pillars"
-    elif plan.u_layout == "right_bottom" and not can_extend_right:
-        plan.u_layout = "left_bottom" if can_extend_left else "pillars"
+    # Preserve the LLM's chosen u_layout as long as the right wing has >= 220px above the bottom base
+    can_extend_right = (right_full_h - bottom_avail_h - 10) >= 220
+    if plan.u_layout in ("full_bottom", "right_bottom") and not can_extend_right:
+        plan.u_layout = "left_bottom" if plan.u_layout == "full_bottom" else "pillars"
 
     extend_left = plan.u_layout in ("full_bottom", "left_bottom")
     extend_right = plan.u_layout in ("full_bottom", "right_bottom")
@@ -682,146 +667,52 @@ def validate_and_balance_plan(
         if not region_widgets:
             return
         gap = 10
-        # Keep all LLM-output widgets that fit at >= 180px each (so 2 cards ALWAYS fit whenever avail_h >= 370px!)
-        max_fit = max(1, min(3, (avail_h + gap) // 185))
-        if len(region_widgets) > max_fit:
-            del region_widgets[max_fit:]
-
         n = len(region_widgets)
-        if n == 1:
-            region_widgets[0].row_span = 12
-        elif n == 2:
-            w0, w1 = region_widgets[0], region_widgets[1]
-            c0 = _is_compact_widget(w0, valid_paths)
-            c1 = _is_compact_widget(w1, valid_paths)
-            r0 = int(w0.row_span or 0)
-            r1 = int(w1.row_span or 0)
-            if r0 <= 0 or r1 <= 0 or (r0 == 6 and r1 == 6):
-                # Derive from LLM height_tier or compact widget density
-                if c0 and not c1:
-                    r0 = 4
-                elif c1 and not c0:
-                    r0 = 8
-                elif w0.height_tier == "lg" and w1.height_tier != "lg":
-                    r0 = 8
-                elif w1.height_tier == "lg" and w0.height_tier != "lg":
-                    r0 = 4
-                else:
-                    r0 = 7 if variation_offset % 2 == 0 else 5
+        raws = [max(1, int(w.row_span or 6)) for w in region_widgets]
+        if sum(raws) != 12:
+            if n == 1:
+                raws = [12]
             else:
-                r0 = max(4, min(8, int(round(12 * (r0 / max(1, r0 + r1))))))
-                if c0 and not c1:
-                    r0 = min(r0, 5)
-                elif c1 and not c0:
-                    r0 = max(r0, 7)
-            w0.row_span = r0
-            w1.row_span = 12 - r0
-        else:
-            raws = [max(3, min(6, int(w.row_span or 4))) for w in region_widgets]
-            for idx, w in enumerate(region_widgets):
-                if _is_compact_widget(w, valid_paths):
-                    raws[idx] = min(raws[idx], 4)
-            tot = sum(raws) or 12
-            s0 = max(3, min(6, int(round(12 * (raws[0] / tot)))))
-            s1 = max(3, min(12 - s0 - 3, int(round(12 * (raws[1] / tot)))))
-            region_widgets[0].row_span = s0
-            region_widgets[1].row_span = s1
-            region_widgets[2].row_span = 12 - s0 - s1
+                tot = sum(raws) or n
+                assigned_r = 0
+                norm_r: List[int] = []
+                for idx, r in enumerate(raws):
+                    if idx == n - 1:
+                        norm_r.append(max(2, 12 - assigned_r))
+                    else:
+                        v = max(2, min(10, int(round(12 * (r / tot)))))
+                        norm_r.append(v)
+                        assigned_r += v
+                raws = norm_r
 
-        min_card_h = 180
-        usable_h = max(min_card_h * n, avail_h - gap * max(0, n - 1))
-        extra_h = max(0, usable_h - min_card_h * n)
+        usable_h = max(180 * n, avail_h - gap * max(0, n - 1))
         assigned_sum = 0
-        for idx, w in enumerate(region_widgets):
+        for idx, (w, r_span) in enumerate(zip(region_widgets, raws)):
+            w.row_span = r_span
             w.allocated_width_px = avail_w
-            w.height_tier = "lg" if w.row_span >= 7 else ("sm" if w.row_span <= 4 else "md")
+            w.height_tier = "lg" if r_span >= 7 else ("sm" if r_span <= 4 else "md")
             if idx == n - 1:
-                w.allocated_height_px = max(min_card_h, usable_h - assigned_sum)
+                w.allocated_height_px = max(160, usable_h - assigned_sum)
             else:
-                h_px = min_card_h + int(round(extra_h * (w.row_span / 12.0)))
+                h_px = max(160, int(round(usable_h * (r_span / 12.0))))
                 w.allocated_height_px = h_px
                 assigned_sum += h_px
-            # If a 2-category RankedBarChart was placed in a tall slot (>= 230px), prefer DonutBreakdown if compatible
-            if w.widget_type == "RankedBarChart" and (w.allocated_height_px or 0) >= 230:
-                meta = valid_paths.get(w.data_path) or {}
-                if int(meta.get("itemCount") or 4) <= 3 and "DonutBreakdown" in (meta.get("compatibleWidgets") or []):
-                    w.widget_type = "DonutBreakdown"
 
-    # Ensure each region has at least 1 widget, and never leave a single compact KPI/Tool card alone in a tall wing!
+    # Only fill a region if the LLM left it completely empty (0 widgets)
     seq = 100
     for target_region in (plan.left, plan.right, plan.bottom_middle):
         if len(target_region) == 0:
             seq += 1
-            target_region.append(_make_filler_widget(seq, preferred_tier="lg"))
+            target_region.append(_make_filler_widget(seq, preferred_tier="md"))
 
-    # Left wing: whenever left_avail_h >= 380px (fits 2 cards at >= 185px each), ensure at least 2 cards
-    target_left_min = 3 if (left_avail_h >= 680 and variation_offset % 2 == 1) else (2 if left_avail_h >= 380 else 1)
-    while len(plan.left) < target_left_min:
-        seq += 1
-        tier: Literal["sm", "md", "lg"] = "lg" if len(plan.left) == 0 else "sm"
-        w_new = _make_filler_widget(seq, preferred_tier=tier)
-        w_new.row_span = 8 if tier == "lg" else 4
-        if _is_compact_widget(plan.left[0], valid_paths):
-            plan.left[0].row_span = 4
-            w_new.row_span = 8
-            plan.left.insert(0, w_new)
-        else:
-            plan.left[0].row_span = 8
-            w_new.row_span = 4
-            plan.left.append(w_new)
-
-    # Right wing: 2 cards when right_avail_h >= 390px and (only card is compact OR variation_offset requests 2)
-    target_right_min = (
-        2
-        if (right_avail_h >= 390 and (_is_compact_widget(plan.right[0], valid_paths) or variation_offset % 2 == 0))
-        else 1
-    )
-    while len(plan.right) < target_right_min:
-        seq += 1
-        w_new = _make_filler_widget(seq, preferred_tier="lg")
-        if _is_compact_widget(plan.right[0], valid_paths):
-            plan.right[0].row_span = 5
-            w_new.row_span = 7
-            plan.right.insert(0, w_new)
-        else:
-            plan.right[0].row_span = 7
-            w_new.row_span = 5
-            plan.right.append(w_new)
-
-    # Bottom base: keep LLM's 2 or 3 widgets (or add a 2nd if only 1 was provided on a >= 640px wide bottom base)
-    max_bottom_cards = max(1, min(3, bottom_avail_w // 280))
-    target_bottom_min = (
-        3
-        if (bottom_avail_w >= 1020 and variation_offset % 3 == 1)
-        else (2 if bottom_avail_w >= 640 else 1)
-    )
-    target_bottom_min = min(max_bottom_cards, target_bottom_min)
-    while len(plan.bottom_middle) < target_bottom_min:
-        seq += 1
-        plan.bottom_middle.append(_make_filler_widget(seq, preferred_tier="md"))
-    if len(plan.bottom_middle) > max_bottom_cards:
-        del plan.bottom_middle[max_bottom_cards:]
-
-    # Make 2-card bottom_middle splits asymmetric (8+4, 7+5, 9+3, 5+7) instead of 6+6!
-    if len(plan.bottom_middle) == 2 and plan.bottom_middle[0].col_span == 6 and plan.bottom_middle[1].col_span == 6:
-        asym_splits = [(8, 4), (7, 5), (9, 3), (5, 7), (4, 8)]
-        s0, s1 = asym_splits[variation_offset % len(asym_splits)]
-        plan.bottom_middle[0].col_span = s0
-        plan.bottom_middle[1].col_span = s1
-    elif len(plan.bottom_middle) == 3 and all(w.col_span == 4 for w in plan.bottom_middle) and variation_offset % 2 == 1:
-        plan.bottom_middle[0].col_span = 5
-        plan.bottom_middle[1].col_span = 4
-        plan.bottom_middle[2].col_span = 3
-
-    # Fit left and right using the 12-unit row_span grid
+    # Compute exact allocated pixel heights directly from the LLM's row_span choices
     _normalize_vertical_row_spans_12(plan.left, left_avail_h, left_avail_w)
     _normalize_vertical_row_spans_12(plan.right, right_avail_h, right_avail_w)
 
     # Ensure at least 1 interactive 3D Globe Tool is present across the dashboard
     all_widgets = plan.left + plan.right + plan.bottom_middle
     if not any(w.widget_type == "ToolWorkbench" for w in all_widgets):
-        candidate_regs = [plan.right, plan.bottom_middle, plan.left]
-        target_reg = candidate_regs[variation_offset % len(candidate_regs)] or plan.right
+        target_reg = plan.right if plan.right else plan.bottom_middle
         if target_reg:
             seq += 1
             w_t = WidgetSpec(
@@ -831,8 +722,8 @@ def validate_and_balance_plan(
                 subtitle="",
                 scope="active_file",
                 data_path="/active_file/primary_chart_data",
-                col_span=min(5, target_reg[-1].col_span) if target_reg is plan.bottom_middle else 2,
-                row_span=min(5, target_reg[-1].row_span),
+                col_span=target_reg[-1].col_span,
+                row_span=target_reg[-1].row_span,
                 height_tier="sm",
                 allocated_height_px=target_reg[-1].allocated_height_px,
                 allocated_width_px=target_reg[-1].allocated_width_px,
@@ -840,21 +731,14 @@ def validate_and_balance_plan(
             _ground_tool_config(w_t, sibling_rasters, active_file, used_tool_modes, has_temporal, variation_offset)
             w_t.title = w_t.tool_config.parameter_label  # type: ignore[union-attr]
             target_reg[-1] = w_t
-            if target_reg is plan.right:
-                _normalize_vertical_row_spans_12(plan.right, right_avail_h, right_avail_w)
-            elif target_reg is plan.left:
-                _normalize_vertical_row_spans_12(plan.left, left_avail_h, left_avail_w)
 
     for w in (plan.left + plan.right + plan.bottom_middle):
         if w.height_tier not in ("sm", "md", "lg"):
             w.height_tier = "md"
 
-    if variation_offset > 0 and len(plan.bottom_middle) >= 2:
-        plan.bottom_middle.reverse()
-
     _normalize_column_spans_2col(plan.left)
     _normalize_column_spans_2col(plan.right)
-    _normalize_bottom_spans_12col(plan.bottom_middle, valid_paths)
+    _normalize_bottom_spans_12col(plan.bottom_middle)
 
     usable_bottom_w = max(300, bottom_avail_w - 10 * max(0, len(plan.bottom_middle) - 1))
     for w in plan.bottom_middle:

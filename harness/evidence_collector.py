@@ -1039,6 +1039,85 @@ def build_dashboard_data_model_and_manifest(
         if layer_bars:
             task_datasets["workspace_layers_summary"] = layer_bars
 
+    # Add alternative analytical views so every workspace has 10-14 distinct datasets for genuine Regeneration diversity!
+    primary_summary = (active_file_bundle.get("primary_chart_data") or {}).get("summary") or {}
+    if not active_file_bundle.get("is_categorical") and primary_summary.get("p98") is not None:
+        q_keys = [("p02", "p2"), ("p10", "p10"), ("p25", "p25"), ("median", "p50"), ("p75", "p75"), ("p90", "p90"), ("p98", "p98")]
+        q_labels: List[str] = []
+        q_vals: List[float] = []
+        for k_sum, lbl in q_keys:
+            if primary_summary.get(k_sum) is not None:
+                q_labels.append(lbl)
+                q_vals.append(round(float(primary_summary[k_sum]), 3))
+        if len(q_vals) >= 4:
+            task_datasets["quantile_exceedance"] = {
+                "kind": "combo_bar_line",
+                "title": f"{active_file_bundle['title']} Percentile Profile",
+                "subtitle": f"Quantile progression across {active_file_bundle['file_name']}.",
+                "unit": active_file_bundle["unit"],
+                "labels": q_labels,
+                "bar_values": q_vals,
+                "bar_label": f"Value ({active_file_bundle['unit'] or 'raw'})",
+                "line_values": [round(100.0 * (i + 1) / len(q_vals), 1) for i in range(len(q_vals))],
+                "line_label": "Cumulative %",
+            }
+
+    # If multi-date timeline exists, add period-over-period change velocity bars as a distinct analytical view
+    if isinstance(timeline, dict) and len(timeline.get("frames") or []) >= 3:
+        t_frames = timeline.get("frames") or []
+        vel_labels: List[str] = []
+        vel_deltas: List[float] = []
+        vel_cum: List[float] = []
+        running = 0.0
+        for idx_f in range(1, len(t_frames)):
+            prev_v = float(t_frames[idx_f - 1].get("value") or 0.0)
+            cur_v = float(t_frames[idx_f].get("value") or 0.0)
+            delta = round(cur_v - prev_v, 2)
+            running = round(running + delta, 2)
+            vel_labels.append(str(t_frames[idx_f].get("date") or t_frames[idx_f].get("year") or f"T{idx_f}")[:10])
+            vel_deltas.append(delta)
+            vel_cum.append(running)
+        if len(vel_labels) >= 2:
+            task_datasets["temporal_velocity_bars"] = {
+                "kind": "combo_bar_line",
+                "title": f"{timeline.get('metric_name') or 'Temporal'} Step-by-Step Change",
+                "subtitle": "Period-over-period change bars paired with cumulative net shift.",
+                "unit": str(timeline.get("unit") or ""),
+                "labels": vel_labels,
+                "bar_values": vel_deltas,
+                "bar_label": "Step Change",
+                "line_values": vel_cum,
+                "line_label": "Cumulative Shift",
+            }
+
+    # If sankey_transitions exists, also expose a 2D Transition Heatmap Matrix alternative
+    sankey_ds = task_datasets.get("sankey_transitions")
+    if isinstance(sankey_ds, dict) and sankey_ds.get("links") and "transition_heatmap" not in task_datasets:
+        s_links = sankey_ds.get("links") or []
+        row_set = list(dict.fromkeys(str(lk.get("source", "")).replace(" (Start)", "") for lk in s_links))[:6]
+        col_set = list(dict.fromkeys(str(lk.get("target", "")).replace(" (End)", "") for lk in s_links))[:6]
+        if len(row_set) >= 2 and len(col_set) >= 2:
+            r_idx = {r: i for i, r in enumerate(row_set)}
+            c_idx = {c: i for i, c in enumerate(col_set)}
+            cells = []
+            for lk in s_links:
+                r_name = str(lk.get("source", "")).replace(" (Start)", "")
+                c_name = str(lk.get("target", "")).replace(" (End)", "")
+                if r_name in r_idx and c_name in c_idx:
+                    cells.append([c_idx[c_name], r_idx[r_name], round(float(lk.get("value") or 0.0), 2)])
+            if cells:
+                task_datasets["transition_heatmap"] = {
+                    "kind": "matrix_2d",
+                    "title": f"{sankey_ds.get('title', 'Class Transition')} Matrix",
+                    "subtitle": "2D cross-tabulation matrix of class-to-class transition percentages.",
+                    "row_labels": row_set,
+                    "col_labels": col_set,
+                    "cells": cells,
+                    "min_val": 0,
+                    "max_val": max((c[2] for c in cells), default=100),
+                    "unit": "%",
+                }
+
     data_model: Dict[str, Any] = {
         "task": {
             "task_id": evidence.get("task_id"),

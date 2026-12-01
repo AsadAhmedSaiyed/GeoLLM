@@ -124,6 +124,9 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
     const theme = getThemeColors();
     const liveH = boxH > 0 ? boxH : el?.clientHeight || height || 155;
     const isCompactCanvas = liveH < 175;
+    const isLargeCanvas = liveH >= 300;
+    const axisFontSize = isLargeCanvas ? 12 : 9.5;
+    const titleFontSize = isLargeCanvas ? 12.5 : 9.5;
     const hasCartesian = Boolean(option.xAxis || option.yAxis);
     const hasVisibleLegend = Boolean(option.legend && option.legend?.show !== false);
 
@@ -133,9 +136,18 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
       return {
         ...x,
         ...(stripMiddleName ? { name: '', nameGap: 0 } : {}),
+        ...(x.name && !stripMiddleName
+          ? {
+              nameTextStyle: {
+                ...(x.nameTextStyle || {}),
+                fontSize: titleFontSize,
+              },
+            }
+          : {}),
         axisLabel: {
           hideOverlap: true,
           ...(x.axisLabel || {}),
+          fontSize: axisFontSize,
         },
       };
     };
@@ -155,13 +167,19 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
 
     const topPad =
       hasVisibleLegend && keepYName
-        ? 40
+        ? isLargeCanvas
+          ? 48
+          : 40
         : hasVisibleLegend
-        ? 22
+        ? isLargeCanvas
+          ? 34
+          : 22
         : keepYName
-        ? 22
-        : 10;
-    const bottomPad = xHasMiddleName ? 22 : 6;
+        ? isLargeCanvas
+          ? 30
+          : 22
+        : 12;
+    const bottomPad = xHasMiddleName ? (isLargeCanvas ? 28 : 22) : 8;
     const plotH = Math.max(40, liveH - topPad - bottomPad - 16);
     const dynamicSplits = plotH < 75 ? 2 : plotH < 115 ? 3 : plotH < 165 ? 4 : 5;
 
@@ -177,16 +195,31 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
               align: y.position === 'right' ? 'right' : 'left',
               padding: y.position === 'right' ? [0, -6, 0, 0] : [0, 0, 0, -6],
               ...(y.nameTextStyle || {}),
+              fontSize: titleFontSize,
             },
             axisLabel: {
               hideOverlap: true,
               ...(y.axisLabel || {}),
+              fontSize: axisFontSize,
             },
           }
         : y;
     const patchedYAxis = Array.isArray(option.yAxis)
       ? option.yAxis.map(patchYAxis)
       : patchYAxis(option.yAxis);
+
+    const patchedLegend =
+      option.legend && typeof option.legend === 'object'
+        ? {
+            ...option.legend,
+            itemWidth: isLargeCanvas ? 14 : option.legend.itemWidth ?? 10,
+            itemHeight: isLargeCanvas ? 8 : option.legend.itemHeight ?? 6,
+            textStyle: {
+              ...(option.legend.textStyle || {}),
+              fontSize: isLargeCanvas ? 12 : option.legend.textStyle?.fontSize ?? 9.5,
+            },
+          }
+        : option.legend;
 
     const userGrid = typeof option.grid === 'object' && option.grid ? { ...option.grid } : {};
     if (isCompactCanvas) {
@@ -196,8 +229,8 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
 
     const safeGrid = hasCartesian
       ? {
-          left: 8,
-          right: 12,
+          left: isLargeCanvas ? 14 : 8,
+          right: isLargeCanvas ? 18 : 12,
           top: topPad,
           bottom: bottomPad,
           containLabel: true,
@@ -211,9 +244,10 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
       textStyle: {
         color: theme.muted,
         fontFamily: 'Inter, system-ui, sans-serif',
-        fontSize: 10,
+        fontSize: isLargeCanvas ? 12 : 10,
       },
       ...option,
+      ...(option.legend ? { legend: patchedLegend } : {}),
       ...(option.xAxis ? { xAxis: patchedXAxis } : {}),
       ...(option.yAxis ? { yAxis: patchedYAxis } : {}),
       tooltip: {

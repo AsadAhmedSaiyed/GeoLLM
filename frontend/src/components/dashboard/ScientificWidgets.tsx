@@ -2,6 +2,7 @@ import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react'
 import { EChartBox } from '@/components/a2ui/EChartBox';
 import {
   DomainTheme,
+  DeclarativeToolDTO,
   ToolConfigDTO,
   useDashboardStore,
 } from '@/stores/useDashboardStore';
@@ -268,6 +269,7 @@ export const ScientificCardShell: React.FC<{
     '';
 
   const isTool = widgetType === 'ToolWorkbench';
+  const isCompactType = isTool || widgetType === 'KpiSparkStrip';
   const cardH = isModal ? 560 : measuredH || initialBudgetH;
   const extraControlsH = widgetType === 'TemporalAnimationPlayer' ? 32 : 0;
   const effectiveH = cardH - extraControlsH;
@@ -277,19 +279,28 @@ export const ScientificCardShell: React.FC<{
   const showBottomFooter = Boolean(takeaway) && !isTool && (isModal || effectiveH >= 175);
   const singleLineFooter = !isModal;
 
-  const tierGrow = heightTier === 'lg' ? 1.85 : heightTier === 'sm' ? 1 : 1.35;
   const flexWeight =
     typeof rowSpan === 'number' && rowSpan > 0
-      ? rowSpan * 100
-      : typeof allocatedHeightPx === 'number' && allocatedHeightPx > 120
-      ? allocatedHeightPx
-      : Math.round(tierGrow * 200);
+      ? rowSpan
+      : heightTier === 'lg'
+      ? 8
+      : heightTier === 'sm'
+      ? 4
+      : 6;
+  const sidebarChartH =
+    typeof allocatedHeightPx === 'number' && allocatedHeightPx >= 210
+      ? Math.min(340, Math.round(allocatedHeightPx))
+      : flexWeight >= 7
+      ? 295
+      : flexWeight <= 4
+      ? 220
+      : 255;
   const cardStyle: React.CSSProperties = isModal
     ? {}
     : {
         ...spanStyle,
-        ...(region !== 'bottom_middle'
-          ? { flexGrow: flexWeight, flexBasis: 0 }
+        ...(region !== 'bottom_middle' && !isCompactType
+          ? { height: `${sidebarChartH}px` }
           : {}),
       };
 
@@ -315,40 +326,50 @@ export const ScientificCardShell: React.FC<{
       <div
         ref={cardRef}
         style={cardStyle}
-        className={`group relative flex flex-col gap-1.5 flex-1 min-h-0 h-full bg-card border ${
+        className={`group relative pointer-events-auto flex flex-col ${
+          isModal ? 'gap-3' : region === 'bottom_middle' && isTool ? 'gap-1' : 'gap-1.5'
+        } ${
+          !isModal && region !== 'bottom_middle'
+            ? isCompactType
+              ? 'flex-none shrink-0 h-auto'
+              : 'flex-none shrink-0'
+            : 'flex-1 min-h-0 h-full'
+        } bg-card border ${
           isTool ? 'border-teal-500/45' : 'border-border'
         } rounded-lg shadow-2xl transition-colors overflow-hidden ${
-          isModal ? 'p-5 w-full h-full' : 'p-2.5'
+          isModal ? 'p-6 w-full h-full' : region === 'bottom_middle' && isTool ? 'p-2' : 'p-2.5'
         }`}
       >
-        {/* Header — strictly single-line on dashboard cards so badges NEVER wrap and steal chart height */}
-        <div className="flex items-center justify-between gap-1.5 shrink-0">
-          <div className="min-w-0 flex-1 space-y-0.5">
-            <div className="flex items-center gap-1.5 min-w-0 flex-nowrap">
+        {/* Header — strictly single-line on dashboard cards; scaled up cleanly in expanded modal */}
+        <div className={`flex items-center justify-between gap-2 shrink-0 ${isModal ? 'pr-10' : ''}`}>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-2 min-w-0 flex-nowrap">
               <h4
                 title={
                   !showSubtitleRow && dynamicSubtitle
                     ? `${dynamicTitle} — ${dynamicSubtitle}`
                     : dynamicTitle
                 }
-                className="font-semibold text-[11px] text-foreground leading-snug truncate min-w-0"
+                className={`font-semibold text-foreground leading-snug truncate min-w-0 ${
+                  isModal ? 'text-base' : 'text-[11px]'
+                }`}
               >
                 {dynamicTitle}
               </h4>
               {isModal ? (
                 <>
                   {isTool && (
-                    <span className="font-mono text-[8.5px] text-amber-300 bg-amber-500/15 border border-amber-500/35 px-1.5 py-0.5 rounded-md shrink-0">
+                    <span className="font-mono text-xs text-amber-300 bg-amber-500/15 border border-amber-500/35 px-2.5 py-0.5 rounded-md shrink-0">
                       3D Globe Tool
                     </span>
                   )}
                   {scope === 'active_file' && !isTool && (
-                    <span className="font-mono text-[8.5px] text-teal-400 bg-teal-500/15 border border-teal-500/40 px-1.5 py-0.5 rounded-md shrink-0">
+                    <span className="font-mono text-xs text-teal-400 bg-teal-500/15 border border-teal-500/40 px-2.5 py-0.5 rounded-md shrink-0">
                       Active Layer
                     </span>
                   )}
                   {badgeText && (
-                    <span className="font-mono text-[8.5px] text-sky-400 bg-sky-400/15 px-1.5 py-0.5 rounded-md shrink-0">
+                    <span className="font-mono text-xs text-sky-400 bg-sky-400/15 px-2.5 py-0.5 rounded-md shrink-0">
                       {badgeText}
                     </span>
                   )}
@@ -367,8 +388,8 @@ export const ScientificCardShell: React.FC<{
             {showSubtitleRow && (
               <p
                 title={dynamicSubtitle}
-                className={`font-mono text-[9px] text-muted-foreground leading-tight break-words ${
-                  isModal || isTool ? '' : 'line-clamp-1'
+                className={`font-mono text-muted-foreground leading-snug break-words ${
+                  isModal ? 'text-xs' : 'text-[9px] line-clamp-1'
                 }`}
               >
                 {dynamicSubtitle}
@@ -415,13 +436,15 @@ export const ScientificCardShell: React.FC<{
           {children}
         </div>
 
-        {/* Plain-English Layman Interpretation Footer (constructed only when vertical budget allows) */}
+        {/* Plain-English Layman Interpretation Footer (scaled responsively for modal vs compact card) */}
         {showBottomFooter && (
           <div
             title={takeaway}
-            className="pt-1 border-t border-border/70 flex items-start gap-1.5 text-[9.5px] text-muted-foreground leading-tight shrink-0"
+            className={`border-t border-border/70 flex items-start text-muted-foreground leading-snug shrink-0 ${
+              isModal ? 'pt-2.5 gap-2 text-xs' : 'pt-1 gap-1.5 text-[9.5px]'
+            }`}
           >
-            <Info className="w-3 h-3 text-sky-400 shrink-0 mt-0.5" />
+            <Info className={`text-sky-400 shrink-0 mt-0.5 ${isModal ? 'w-4 h-4' : 'w-3 h-3'}`} />
             <span className={`break-words ${singleLineFooter ? 'line-clamp-1' : ''}`}>
               {takeaway}
             </span>
@@ -558,7 +581,7 @@ export const DistributionPlotView: React.FC<ScientificWidgetProps> = (props) => 
       {bins.length > 0 ? (
         <EChartBox
           option={option}
-          fill={!isModal}
+          fill
           height={resolveChartHeight(heightTier, isModal)}
         />
       ) : (
@@ -646,11 +669,11 @@ export const DonutBreakdownView: React.FC<ScientificWidgetProps> = (props) => {
     >
       {items.length > 0 ? (
         <div className="flex items-stretch gap-2.5 w-full flex-1 h-full min-h-0">
-          <div className="w-[42%] max-w-[145px] min-w-[104px] h-full shrink-0 flex items-center justify-center">
-            <EChartBox option={option} fill={!isModal} height={chartH} className="w-full h-full" />
+          <div className={`${isModal ? 'w-[44%]' : 'w-[42%] max-w-[145px] min-w-[104px]'} h-full shrink-0 flex items-center justify-center`}>
+            <EChartBox option={option} fill height={chartH} className="w-full h-full" />
           </div>
-          <div className="flex-1 min-w-0 h-full flex flex-col justify-evenly gap-1 overflow-hidden">
-            {items.slice(0, maxCats).map((it, idx) => {
+          <div className="flex-1 min-w-0 h-full flex flex-col justify-center gap-1.5 overflow-hidden">
+            {items.slice(0, isModal ? 10 : 5).map((it, idx) => {
               const color =
                 it.color || palette.seriesColors[idx % palette.seriesColors.length];
               const val = Number(it.value ?? it.pct ?? 0);
@@ -659,18 +682,20 @@ export const DonutBreakdownView: React.FC<ScientificWidgetProps> = (props) => {
                 <div
                   key={it.id || idx}
                   title={`${it.label || it.name}: ${val.toFixed(1)} ${unit}`}
-                  className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-md bg-muted/80 border border-border text-[9.5px]"
+                  className={`flex items-center justify-between gap-2 rounded-md bg-muted/80 border border-border ${
+                    isModal ? 'px-3.5 py-2.5 text-sm' : 'px-2 py-1 text-[9.5px]'
+                  }`}
                 >
-                  <div className="flex items-center gap-1.5 text-foreground min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-foreground min-w-0 flex-1">
                     <span
-                      className="w-2 h-2 rounded-full shrink-0"
+                      className={`rounded-full shrink-0 ${isModal ? 'w-3 h-3' : 'w-2 h-2'}`}
                       style={{ backgroundColor: color }}
                     />
-                    <span className="font-mono text-[9px] leading-tight truncate">
+                    <span className={`font-mono leading-tight truncate ${isModal ? 'text-xs' : 'text-[9px]'}`}>
                       {it.label || it.name}
                     </span>
                   </div>
-                  <span className="font-mono text-[9px] text-sky-400 shrink-0">
+                  <span className={`font-mono text-sky-400 shrink-0 ${isModal ? 'text-xs font-semibold' : 'text-[9px]'}`}>
                     {val.toFixed(1)}
                     {unit === '%' ? '%' : ` ${unit}`}
                   </span>
@@ -697,7 +722,7 @@ export const DonutBreakdownView: React.FC<ScientificWidgetProps> = (props) => {
  * 2B. RankedBarChartView (Horizontal Ranked Progress Bars — Distinct Alternative to DonutBreakdown)
  */
 export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
-  const { data, domainTheme, isModal } = props;
+  const { data, domainTheme } = props;
   const palette = getPalette(domainTheme);
 
   const items: any[] = useMemo(() => {
@@ -719,8 +744,8 @@ export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
       badgeText={items.length ? `${items.length} ranked items` : undefined}
     >
       {items.length > 0 ? (
-        <div className="flex-1 min-h-0 h-full flex flex-col justify-evenly gap-1.5 py-0.5">
-          {items.slice(0, isModal ? 12 : Math.max(3, Math.min(6, Math.floor(((props.allocatedHeightPx ?? 224) - 65) / 38)))).map((it, idx) => {
+        <div className="flex-1 min-h-0 flex flex-col justify-center gap-1.5 py-0.5 overflow-hidden">
+          {items.slice(0, 8).map((it, idx) => {
             const val = Number(it.value ?? it.pct ?? 0);
             const unit = it.unit || '%';
             const widthPct = Math.min(100, Math.max(4, (Math.abs(val) / maxVal) * 100));
@@ -729,7 +754,7 @@ export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
             return (
               <div
                 key={it.id || idx}
-                className="flex-1 max-h-[56px] px-2.5 py-1.5 rounded-md bg-muted/80 border border-border flex flex-col justify-center gap-1"
+                className="shrink-0 px-2.5 py-1.5 rounded-md bg-muted/80 border border-border flex flex-col gap-1"
               >
                 <div className="flex items-start justify-between gap-2 text-[10px]">
                   <span
@@ -795,7 +820,7 @@ export const SankeyFlowView: React.FC<ScientificWidgetProps> = (props) => {
         {
           type: 'sankey',
           left: '2%',
-          right: '36%',
+          right: isModal ? '22%' : '36%',
           top: 6,
           bottom: 6,
           nodeWidth: 10,
@@ -808,10 +833,10 @@ export const SankeyFlowView: React.FC<ScientificWidgetProps> = (props) => {
           },
           label: {
             color: '#e2e8f0',
-            fontSize: 9,
+            fontSize: isModal ? 12.5 : 9,
             overflow: 'truncate',
             ellipsis: '…',
-            width: 128,
+            width: isModal ? 220 : 128,
             formatter: (p: any) =>
               String(p.name || '')
                 .replace(/\s*\(Start\)$/i, '')
@@ -836,7 +861,7 @@ export const SankeyFlowView: React.FC<ScientificWidgetProps> = (props) => {
   return (
     <ScientificCardShell {...props} widgetType="SankeyFlow" badgeText={badge}>
       {nodes.length >= 2 && links.length >= 1 ? (
-        <EChartBox option={option} fill={!isModal} height={dynamicHeight} />
+        <EChartBox option={option} fill height={dynamicHeight} />
       ) : (
         <div className="text-[11px] text-muted-foreground py-6 text-center font-mono">
           No transition flow ribbons available
@@ -923,7 +948,7 @@ export const HeatmapMatrixView: React.FC<ScientificWidgetProps> = (props) => {
   return (
     <ScientificCardShell {...props} widgetType="HeatmapMatrix" badgeText={badge}>
       {cells.length > 0 ? (
-        <EChartBox option={option} fill={!isModal} height={dynamicH} />
+        <EChartBox option={option} fill height={dynamicH} />
       ) : (
         <div className="text-[11px] text-muted-foreground py-6 text-center font-mono">
           No matrix cells available
@@ -1008,7 +1033,7 @@ export const ScatterRegressionView: React.FC<ScientificWidgetProps> = (props) =>
       {points.length > 0 ? (
         <EChartBox
           option={option}
-          fill={!isModal}
+          fill
           height={resolveChartHeight(heightTier, isModal)}
         />
       ) : (
@@ -1112,7 +1137,7 @@ export const TimeSeriesPlotView: React.FC<ScientificWidgetProps> = (props) => {
       {values.length > 0 ? (
         <EChartBox
           option={option}
-          fill={!isModal}
+          fill
           height={resolveChartHeight(heightTier, isModal)}
         />
       ) : (
@@ -1143,18 +1168,37 @@ export const TemporalAnimationPlayerView: React.FC<ScientificWidgetProps> = (pro
   const [speedMs, setSpeedMs] = useState(900);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  const resolveChatFrameUrl = useCallback(
+    (fr: any): string | undefined => {
+      if (!fr) return data?.gif_url || undefined;
+      if (fr.png_url) return fr.png_url;
+      if (fr.raster_path) {
+        return `/api/raster/png?path=${encodeURIComponent(fr.raster_path)}&cmap=viridis`;
+      }
+      return fr.gif_url || data?.gif_url || undefined;
+    },
+    [data?.gif_url]
+  );
+
+  // Preload all frame PNGs into browser cache so playback matches the exact chat animation with zero flicker
+  useEffect(() => {
+    frames.forEach((fr) => {
+      const url = resolveChatFrameUrl(fr);
+      if (url) {
+        const img = new Image();
+        img.src = url;
+      }
+    });
+  }, [frames, resolveChatFrameUrl]);
+
   const projectFrameToGlobe = useCallback(
     (idx: number) => {
       const fr = frames[idx];
       if (!fr) return;
       const dateStr = String(fr.date || fr.year || `Frame ${idx + 1}`).slice(0, 10);
-      const pngUrl =
-        fr.png_url ||
-        (fr.raster_path
-          ? `/api/raster/png?path=${encodeURIComponent(fr.raster_path)}&cmap=viridis`
-          : undefined);
+      const pngUrl = resolveChatFrameUrl(fr);
       const bbox = fr.bbox || data?.bbox;
-      const coords = fr.coordinates;
+      const coords = fr.coordinates || data?.coordinates;
       if (pngUrl && (coords || bbox)) {
         setTempGlobeOverlay({
           taskId: activeTaskId,
@@ -1169,7 +1213,7 @@ export const TemporalAnimationPlayerView: React.FC<ScientificWidgetProps> = (pro
         });
       }
     },
-    [frames, activeTaskId, props.title, data?.bbox, data?.unit, setTempGlobeOverlay]
+    [frames, activeTaskId, props.title, data?.bbox, data?.coordinates, data?.unit, resolveChatFrameUrl, setTempGlobeOverlay]
   );
 
   useEffect(() => {
@@ -1253,7 +1297,7 @@ export const TemporalAnimationPlayerView: React.FC<ScientificWidgetProps> = (pro
         <div className="flex-1 min-h-0 w-full">
           <EChartBox
             option={option}
-            fill={!props.isModal}
+            fill
             height={props.isModal ? 390 : 125}
             onPointClick={(p) => {
               if (typeof p?.dataIndex === 'number') {
@@ -1406,7 +1450,7 @@ export const BoxViolinPlotView: React.FC<ScientificWidgetProps> = (props) => {
       {boxes.length > 0 ? (
         <EChartBox
           option={option}
-          fill={!isModal}
+          fill
           height={resolveChartHeight(heightTier, isModal)}
         />
       ) : (
@@ -1438,7 +1482,7 @@ export const PolarRoseView: React.FC<ScientificWidgetProps> = (props) => {
           name: 'Directional Gradient',
           type: 'pie',
           roseType: 'area',
-          radius: ['16%', '78%'],
+          radius: isModal ? ['16%', '70%'] : ['14%', '54%'],
           center: ['50%', '51%'],
           itemStyle: {
             borderRadius: 4,
@@ -1448,8 +1492,12 @@ export const PolarRoseView: React.FC<ScientificWidgetProps> = (props) => {
           label: {
             show: true,
             color: '#cbd5e1',
-            fontSize: 9.5,
+            fontSize: isModal ? 13 : 9,
             formatter: '{b}: {c}%',
+          },
+          labelLine: {
+            length: isModal ? 14 : 6,
+            length2: isModal ? 12 : 6,
           },
           data: sectors.map((s, idx) => ({
             name: s.label,
@@ -1472,7 +1520,7 @@ export const PolarRoseView: React.FC<ScientificWidgetProps> = (props) => {
       {sectors.length > 0 ? (
         <EChartBox
           option={option}
-          fill={!isModal}
+          fill
           height={resolveChartHeight(heightTier, isModal)}
         />
       ) : (
@@ -1581,7 +1629,7 @@ export const ComboBarLineView: React.FC<ScientificWidgetProps> = (props) => {
       {labels.length > 0 ? (
         <EChartBox
           option={option}
-          fill={!isModal}
+          fill
           height={resolveChartHeight(heightTier, isModal)}
         />
       ) : (
@@ -1606,12 +1654,12 @@ export const KpiSparkStripView: React.FC<ScientificWidgetProps> = (props) => {
 
   return (
     <ScientificCardShell {...props} widgetType="KpiSparkStrip">
-      <div className="grid grid-cols-2 gap-1.5 flex-1 min-h-0 h-full items-stretch">
+      <div className="grid grid-cols-2 gap-1.5 overflow-hidden">
         {items.slice(0, 4).map((m, idx) => (
           <div
             key={idx}
             title={String(m.label || '')}
-            className={`px-2.5 py-2 rounded-md border flex flex-col justify-between ${
+            className={`px-2 py-1.5 rounded-md border flex flex-col gap-0.5 ${
               idx === 0
                 ? 'bg-teal-500/15 border-teal-500/40'
                 : 'bg-muted/80 border-border'
@@ -1642,483 +1690,167 @@ export const KpiSparkStripView: React.FC<ScientificWidgetProps> = (props) => {
 };
 
 /**
- * 11. ToolWorkbenchView (Interactive 3D Globe Manipulator — Synchronized with Active Selected Output File, Zero Redundant Mini-Charts)
+ * 11A. DeclarativeScientificToolView (LLM-Authored Task-Specific & File-Specific Interactive Scientific Tool)
  */
-export const ToolWorkbenchView: React.FC<ScientificWidgetProps> = (props) => {
-  const { toolConfig } = props;
+const DeclarativeScientificToolView: React.FC<
+  ScientificWidgetProps & { spec: DeclarativeToolDTO }
+> = (props) => {
+  const { spec, domainTheme } = props;
+  const palette = getPalette(domainTheme);
   const setTempGlobeOverlay = useDashboardStore((s) => s.setTempGlobeOverlay);
   const activeTaskId = useDashboardStore((s) => s.currentTaskId || 'task_1');
-
-  const taskData = useDashboardStore(
-    (s) => s.byTaskId[activeTaskId]?.dataModel?.task
-  );
   const activeFile = useDashboardStore(
     (s) => s.byTaskId[activeTaskId]?.dataModel?.active_file
   );
-  const siblingRasters: any[] = taskData?.sibling_rasters || [];
-  const contRasters = siblingRasters.filter((s) => !s.categorical);
-  const catRasters = siblingRasters.filter((s) => s.categorical);
 
-  // Strict task-specific mode authored by the LLM planner
-  const mode: ToolConfigDTO['tool_mode'] = toolConfig?.tool_mode || 'threshold_mask';
-
-  const [targetLayer, setTargetLayer] = useState<string>(
-    activeFile?.file_name ||
-      toolConfig?.target_layer ||
-      siblingRasters[0]?.file_name ||
-      ''
-  );
-  const [compareLayer, setCompareLayer] = useState<string>(
-    toolConfig?.compare_layer ||
-      siblingRasters[siblingRasters.length - 1]?.file_name ||
-      ''
-  );
-  const [thresholdVal, setThresholdVal] = useState<number>(
-    toolConfig?.threshold_default ?? 50
-  );
-  const [percentileVal, setPercentileVal] = useState<number>(
-    toolConfig?.percentile_default ?? 95
-  );
-  const [alphaVal, setAlphaVal] = useState<number>(0.05);
-  const [transectDir, setTransectDir] = useState<'sw_ne' | 'nw_se' | 'w_e' | 's_n'>(
-    toolConfig?.transect_direction || 'sw_ne'
-  );
-  const [probePreset, setProbePreset] = useState<'center' | 'nw' | 'ne' | 'sw' | 'se'>(
-    'center'
-  );
-  const [expression, setExpression] = useState<string>(
-    toolConfig?.expression || ''
-  );
+  const [liveSpec, setLiveSpec] = useState<DeclarativeToolDTO>(spec);
+  const [params, setParams] = useState<Record<string, any>>(() => {
+    const init: Record<string, any> = {};
+    for (const c of spec.controls || []) {
+      init[c.id] = c.default ?? (c.control_type === 'toggle' ? true : c.min ?? 0);
+    }
+    return init;
+  });
   const [running, setRunning] = useState(false);
-  const [resultMetrics, setResultMetrics] = useState<
+  const [metrics, setMetrics] = useState<
     Array<{ label: string; value: string; accent?: string }>
   >([]);
-  const [resultInterpretation, setResultInterpretation] = useState<string | null>(
-    null
-  );
+  const [resultChart, setResultChart] = useState<any>(null);
+  const [overlayLegend, setOverlayLegend] = useState<{
+    low_color: string;
+    high_color: string;
+    low_label: string;
+    high_label: string;
+    meaning: string;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const lastAdaptedFileRef = useRef<string>(spec.target_layer || '');
 
-  // Resolve live min/max/step/unit for the selected targetLayer so switching files updates slider ranges!
-  const targetLayerMeta = useMemo(() => {
-    const match = siblingRasters.find((s) => s.file_name === targetLayer);
-    if (match) return match;
-    if (activeFile?.file_name === targetLayer) return activeFile;
-    return null;
-  }, [siblingRasters, activeFile, targetLayer]);
-
-  const dynMin = useMemo(() => {
-    const v = targetLayerMeta?.p02 ?? targetLayerMeta?.p2 ?? targetLayerMeta?.min ?? toolConfig?.threshold_min ?? 0;
-    return Number(Number(v).toFixed(4));
-  }, [targetLayerMeta, toolConfig?.threshold_min]);
-
-  const dynMax = useMemo(() => {
-    const v = targetLayerMeta?.p98 ?? targetLayerMeta?.max ?? toolConfig?.threshold_max ?? 100;
-    const num = Number(Number(v).toFixed(4));
-    return num > dynMin ? num : dynMin + 1;
-  }, [targetLayerMeta, toolConfig?.threshold_max, dynMin]);
-
-  const dynStep = useMemo(() => {
-    const span = dynMax - dynMin;
-    if (span <= 0) return 0.01;
-    if (span < 2) return Number((span / 100).toFixed(4));
-    if (span < 20) return Number((span / 100).toFixed(2));
-    return Math.max(1, Math.round(span / 100));
-  }, [dynMin, dynMax]);
-
-  const dynUnit = useMemo(() => {
-    return String(targetLayerMeta?.unit ?? activeFile?.unit ?? toolConfig?.unit ?? '');
-  }, [targetLayerMeta, activeFile?.unit, toolConfig?.unit]);
-
-  // Automatically sync tool's targetLayer and thresholdVal when the user clicks a different GeoTIFF file in Analysis Overlays!
+  // Automatically adapt controls, ranges, and class options when user selects another GeoTIFF in Analysis Overlays
   useEffect(() => {
-    if (!activeFile?.file_name) return;
-    const isContOnly =
-      mode === 'threshold_mask' ||
-      mode === 'hotspot_gi' ||
-      mode === 'spatial_autocorr_lisa' ||
-      mode === 'transect_profile' ||
-      mode === 'zonal_stats';
-    if (!isContOnly || !activeFile.is_categorical || contRasters.length === 0) {
-      setTargetLayer(activeFile.file_name);
-    }
-    if (siblingRasters.length > 1) {
-      const other =
-        siblingRasters.find((s) => s.file_name !== activeFile.file_name) ||
-        siblingRasters[siblingRasters.length - 1];
-      if (other?.file_name && compareLayer === activeFile.file_name) {
-        setCompareLayer(other.file_name);
+    const nextFile = activeFile?.file_name;
+    if (!nextFile || nextFile === lastAdaptedFileRef.current) return;
+    lastAdaptedFileRef.current = nextFile;
+    let cancelled = false;
+    (async () => {
+      try {
+        const resp = await fetch(
+          `/api/tasks/${encodeURIComponent(activeTaskId)}/adapt_tool_for_file`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              tool_spec: liveSpec,
+              path: activeFile?.file_path || nextFile,
+              band: 1,
+            }),
+          }
+        );
+        const res = await resp.json();
+        if (!cancelled && res?.ok && res.tool_spec) {
+          const nextSpec: DeclarativeToolDTO = res.tool_spec;
+          setLiveSpec(nextSpec);
+          const nextParams: Record<string, any> = {};
+          for (const c of nextSpec.controls || []) {
+            nextParams[c.id] = c.default ?? (c.control_type === 'toggle' ? true : c.min ?? 0);
+          }
+          setParams(nextParams);
+        }
+      } catch {
+        // non-fatal
       }
-    }
-  }, [activeFile?.file_name, activeFile?.is_categorical, mode, contRasters.length, siblingRasters, compareLayer]);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFile?.file_name, activeFile?.file_path, activeTaskId, liveSpec]);
 
-  // Reset thresholdVal to the newly selected targetLayer's median when targetLayer changes
-  useEffect(() => {
-    if (!targetLayerMeta) return;
-    const med =
-      targetLayerMeta.median ??
-      ((dynMin + dynMax) / 2);
-    const clamped = Math.min(dynMax, Math.max(dynMin, Number(Number(med).toFixed(3))));
-    setThresholdVal(clamped);
-  }, [targetLayer, targetLayerMeta, dynMin, dynMax]);
-
-  const resolveFullPath = useCallback(
-    (fileNameOrPath: string): string => {
-      if (!fileNameOrPath) return activeFile?.path || '';
-      if (fileNameOrPath.includes('/')) return fileNameOrPath;
-      const match = (taskData?.output_files || []).find(
-        (f: any) => f.file_name === fileNameOrPath
-      );
-      if (match?.path) return match.path;
-      if (activeFile?.path && activeFile?.file_name === fileNameOrPath) {
-        return activeFile.path;
-      }
-      return `runs/${activeTaskId}/outputs/${fileNameOrPath}`;
-    },
-    [activeFile, taskData, activeTaskId]
-  );
-
-  const executeTool = useCallback(
-    async (projectToGlobe: boolean = true) => {
-      if (!targetLayer) return;
+  const runTool = useCallback(
+    async (projectToGlobe: boolean) => {
       setRunning(true);
       setErrorMsg(null);
-      setResultInterpretation(null);
-      const fullTargetPath = resolveFullPath(targetLayer);
-
       try {
-        if (mode === 'threshold_mask') {
-          const qs = new URLSearchParams({
-            path: fullTargetPath,
-            mask_min: String(thresholdVal),
-            task_id: activeTaskId,
+        const resp = await fetch(
+          `/api/tasks/${encodeURIComponent(activeTaskId)}/run_scientific_tool`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              tool_spec: liveSpec,
+              params,
+              target_layer: activeFile?.file_name || liveSpec.target_layer,
+              secondary_layer: liveSpec.secondary_layer,
+              band: 1,
+            }),
+          }
+        );
+        const res = await resp.json();
+        if (!resp.ok || res?.ok === false) {
+          throw new Error(res?.error || `HTTP ${resp.status}`);
+        }
+        setMetrics(Array.isArray(res.metrics) ? res.metrics : []);
+        setResultChart(res.result_chart || null);
+        setOverlayLegend(res.overlay?.legend || null);
+        if (projectToGlobe && res.overlay) {
+          setTempGlobeOverlay({
+            taskId: activeTaskId,
+            title: liveSpec.tool_title || props.title,
+            subtitle: res.interpretation || '',
+            pngUrl: res.overlay.png_url,
+            bounds: res.overlay.bounds,
+            coordinates: res.overlay.coordinates,
+            transectLine: res.overlay.transect_line,
+            hotspots: res.overlay.hotspots,
+            legend: res.overlay.legend,
           });
-          const [fResp, bResp] = await Promise.all([
-            fetch(`/api/raster/filtered_stats?${qs.toString()}`),
-            fetch(`/api/raster/bounds?path=${encodeURIComponent(fullTargetPath)}`),
-          ]);
-          const fJson = await fResp.json();
-          const bJson = await bResp.json();
-          if (!fJson?.ok) throw new Error(fJson?.error || 'Threshold analysis failed');
-
-          const pct = Number(fJson.pct_valid ?? 0).toFixed(1);
-          const km2 = Number(fJson.area_km2 ?? 0).toFixed(2);
-          const metrics: Array<{ label: string; value: string; accent?: string }> = [
-            { label: 'Matched Area', value: `${km2} km²`, accent: 'text-teal-400' },
-            { label: 'Scene Share', value: `${pct}%`, accent: 'text-sky-400' },
-          ];
-          if (typeof fJson.volume_m3 === 'number' && fJson.volume_m3 > 0) {
-            metrics.push({
-              label: 'Est. Volume',
-              value: `${(fJson.volume_m3 / 1e6).toFixed(2)}M m³`,
-              accent: 'text-amber-300',
-            });
-          } else if (fJson.mean !== undefined) {
-            metrics.push({
-              label: 'Zone Mean',
-              value: `${Number(fJson.mean).toFixed(2)} ${toolConfig?.unit || ''}`,
-            });
-          }
-          setResultMetrics(metrics);
-          if (fJson.interpretation) {
-            setResultInterpretation(fJson.interpretation);
-          }
-
-          const bbox = bJson?.bbox || bJson?.bounds;
-          if (projectToGlobe && bbox) {
-            const pngUrl = `/api/raster/png?path=${encodeURIComponent(
-              fullTargetPath
-            )}&mask_below=${thresholdVal}&cmap=plasma`;
-            setTempGlobeOverlay({
-              taskId: activeTaskId,
-              title: `${targetLayer} ≥ ${thresholdVal}`,
-              subtitle: `${pct}% (${km2} km²)`,
-              pngUrl,
-              bounds: bbox,
-            });
-          }
-        } else if (mode === 'hotspot_gi') {
-          const resp = await fetch(
-            `/api/raster/hotspots?path=${encodeURIComponent(
-              fullTargetPath
-            )}&percentile=${percentileVal}&limit=8`
-          );
-          const hJson = await resp.json();
-          if (!hJson?.ok) throw new Error(hJson?.error || 'Hotspot extraction failed');
-          const spots: any[] = hJson.items || [];
-          const totalHa = spots
-            .reduce((acc, s) => acc + Number(s.value ?? 0), 0)
-            .toFixed(1);
-          const peakVal = spots.length
-            ? Math.max(...spots.map((s) => Number(s.peak ?? 0))).toFixed(2)
-            : '—';
-          setResultMetrics([
-            { label: `Clusters ≥ p${percentileVal}`, value: `${spots.length}`, accent: 'text-rose-400' },
-            { label: 'Hotspot Area', value: `${totalHa} ha`, accent: 'text-sky-400' },
-            { label: 'Peak Value', value: `${peakVal}` },
-          ]);
-          if (projectToGlobe && spots.length > 0) {
-            setTempGlobeOverlay({
-              taskId: activeTaskId,
-              title: `p${percentileVal} Hotspots · ${targetLayer}`,
-              subtitle: `${spots.length} spatial clusters`,
-              hotspots: spots,
-            });
-          }
-        } else if (mode === 'spatial_autocorr_lisa') {
-          const resp = await fetch(
-            `/api/raster/spatial_autocorr?path=${encodeURIComponent(
-              fullTargetPath
-            )}&alpha=${alphaVal}`
-          );
-          const lJson = await resp.json();
-          if (!lJson?.ok) throw new Error(lJson?.error || 'Moran LISA analysis failed');
-          const clusters: any[] = lJson.clusters || [];
-          setResultMetrics([
-            { label: "Moran's I", value: `${lJson.global_morans_i}`, accent: 'text-teal-400' },
-            { label: 'Hotspots (HH)', value: `${lJson.hh_pct}%`, accent: 'text-rose-400' },
-            { label: 'Coldspots (LL)', value: `${lJson.ll_pct}%`, accent: 'text-sky-400' },
-          ]);
-          if (projectToGlobe && clusters.length > 0) {
-            setTempGlobeOverlay({
-              taskId: activeTaskId,
-              title: `LISA Clusters (I=${lJson.global_morans_i})`,
-              hotspots: clusters,
-            });
-          }
-        } else if (mode === 'transect_profile') {
-          const bResp = await fetch(
-            `/api/raster/bounds?path=${encodeURIComponent(fullTargetPath)}`
-          );
-          const bJson = await bResp.json();
-          const b = bJson?.bbox || bJson?.bounds;
-          if (!b || b.length < 4) {
-            throw new Error('Could not resolve WGS84 bounding box for transect');
-          }
-          const [w, s, e, n] = b;
-          let lon1 = w,
-            lat1 = s,
-            lon2 = e,
-            lat2 = n;
-          if (transectDir === 'nw_se') {
-            lon1 = w;
-            lat1 = n;
-            lon2 = e;
-            lat2 = s;
-          } else if (transectDir === 'w_e') {
-            lat1 = (s + n) / 2;
-            lat2 = lat1;
-          } else if (transectDir === 's_n') {
-            lon1 = (w + e) / 2;
-            lon2 = lon1;
-          }
-
-          const pResp = await fetch(
-            `/api/raster/profile?path=${encodeURIComponent(
-              fullTargetPath
-            )}&lon1=${lon1}&lat1=${lat1}&lon2=${lon2}&lat2=${lat2}&samples=44`
-          );
-          const pJson = await pResp.json();
-          if (!pJson?.ok) throw new Error(pJson?.error || 'Transect sampling failed');
-
-          setResultMetrics([
-            { label: 'Transect Span', value: `${pJson.distance_km} km`, accent: 'text-amber-300' },
-            { label: 'Min → Max', value: `${pJson.min} → ${pJson.max}`, accent: 'text-sky-400' },
-            { label: 'Mean Along Line', value: `${pJson.mean} ${pJson.unit || ''}` },
-          ]);
-          if (projectToGlobe) {
-            setTempGlobeOverlay({
-              taskId: activeTaskId,
-              title: `Transect (${pJson.distance_km} km) · ${targetLayer}`,
-              transectLine: [
-                [lon1, lat1],
-                [lon2, lat2],
-              ],
-            });
-          }
-        } else if (mode === 'layer_diff') {
-          const fullComparePath = resolveFullPath(compareLayer || targetLayer);
-          const [dResp, bResp] = await Promise.all([
-            fetch(
-              `/api/raster/diff_stats?path_a=${encodeURIComponent(
-                fullTargetPath
-              )}&path_b=${encodeURIComponent(fullComparePath)}`
-            ),
-            fetch(`/api/raster/bounds?path=${encodeURIComponent(fullComparePath)}`),
-          ]);
-          const dJson = await dResp.json();
-          const bJson = await bResp.json();
-          if (!dJson?.ok) throw new Error(dJson?.error || 'Layer difference failed');
-
-          setResultMetrics([
-            { label: 'Area Changed', value: `${dJson.disagreement_pct}%`, accent: 'text-amber-300' },
-            { label: 'Gain Area', value: `+${dJson.gain_ha} ha`, accent: 'text-teal-400' },
-            { label: 'Loss Area', value: `-${dJson.loss_ha} ha`, accent: 'text-rose-400' },
-          ]);
-          const bbox = bJson?.bbox || bJson?.bounds;
-          if (projectToGlobe && bbox) {
-            setTempGlobeOverlay({
-              taskId: activeTaskId,
-              title: `Diff: ${targetLayer} → ${compareLayer}`,
-              subtitle: `Changed ${dJson.disagreement_pct}%`,
-              pngUrl: `/api/raster/png?path=${encodeURIComponent(fullComparePath)}&cmap=coolwarm`,
-              bounds: bbox,
-            });
-          }
-        } else if (mode === 'zonal_stats') {
-          const aliasC = targetLayer.replace(/\.tiff?$/i, '').replace(/[^a-zA-Z0-9_]/g, '_');
-          const aliasZ = (compareLayer || targetLayer)
-            .replace(/\.tiff?$/i, '')
-            .replace(/[^a-zA-Z0-9_]/g, '_');
-          const qs = new URLSearchParams({
-            task_id: activeTaskId,
-            layers: `${aliasC}=${targetLayer},${aliasZ}=${compareLayer}`,
-            expr: aliasC,
-            group_by: aliasZ,
-            title: `${targetLayer} by ${compareLayer}`,
-          });
-          const resp = await fetch(`/api/analysis/run?${qs.toString()}`);
-          const rJson = await resp.json();
-          if (!rJson?.ok) throw new Error(rJson?.error || 'Zonal cross-tabulation failed');
-          const items: any[] = rJson.items || [];
-          setResultMetrics(
-            items.slice(0, 3).map((it: any, idx: number) => ({
-              label: String(it.label || `Zone ${idx + 1}`),
-              value: `${Number(it.value ?? 0).toFixed(2)} ${it.unit || ''}`.trim(),
-              accent: idx === 0 ? 'text-teal-400' : 'text-sky-400',
-            }))
-          );
-          if (projectToGlobe && rJson.png && rJson.bbox) {
-            setTempGlobeOverlay({
-              taskId: activeTaskId,
-              title: `Zonal · ${targetLayer}`,
-              pngUrl: rJson.png,
-              bounds: rJson.bbox,
-            });
-          }
-        } else if (mode === 'temporal_anomaly') {
-          const resp = await fetch(
-            `/api/tasks/${encodeURIComponent(activeTaskId)}/temporal_anomaly`
-          );
-          const tJson = await resp.json();
-          if (!tJson?.ok) throw new Error(tJson?.error || 'Temporal anomaly analysis failed');
-          const rows: any[] = tJson.rows || [];
-          const shocks = rows.filter((r) => r.is_anomaly);
-          const worst = rows.reduce(
-            (acc, r) => (Math.abs(r.z_score ?? 0) > Math.abs(acc?.z_score ?? 0) ? r : acc),
-            rows[0]
-          );
-          setResultMetrics([
-            {
-              label: 'Change Velocity',
-              value: `${tJson.rate_per_year >= 0 ? '+' : ''}${tJson.rate_per_year} ${tJson.unit}/yr`,
-              accent: 'text-teal-400',
-            },
-            {
-              label: 'Peak Anomaly Date',
-              value: worst ? `${worst.date} (${worst.z_score}σ)` : 'None',
-              accent: 'text-rose-400',
-            },
-            {
-              label: 'Shock Snapshots',
-              value: `${shocks.length} / ${rows.length}`,
-              accent: 'text-sky-400',
-            },
-          ]);
-        } else if (mode === 'band_math') {
-          const alias = targetLayer.replace(/\.tiff?$/i, '').replace(/[^a-zA-Z0-9_]/g, '_');
-          const exprToRun = expression || `${alias} > ${thresholdVal}`;
-          const qs = new URLSearchParams({
-            task_id: activeTaskId,
-            layers: `${alias}=${targetLayer}`,
-            expr: exprToRun,
-            title: exprToRun,
-          });
-          const resp = await fetch(`/api/analysis/run?${qs.toString()}`);
-          const rJson = await resp.json();
-          if (!rJson?.ok) throw new Error(rJson?.error || 'Formula evaluation failed');
-          setResultMetrics([
-            { label: 'Formula Status', value: 'Projected on Globe', accent: 'text-teal-400' },
-            { label: 'Target Layer', value: targetLayer, accent: 'text-sky-400' },
-          ]);
-          if (rJson.summary) setResultInterpretation(rJson.summary);
-          if (projectToGlobe && rJson.png && rJson.bbox) {
-            setTempGlobeOverlay({
-              taskId: activeTaskId,
-              title: `Formula: ${exprToRun}`,
-              pngUrl: rJson.png,
-              bounds: rJson.bbox,
-            });
-          }
-        } else {
-          // pixel_probe
-          const bResp = await fetch(
-            `/api/raster/bounds?path=${encodeURIComponent(fullTargetPath)}`
-          );
-          const bJson = await bResp.json();
-          const b = bJson?.bbox || bJson?.bounds;
-          if (!b || b.length < 4) {
-            throw new Error('Could not resolve raster extent for coordinate probe');
-          }
-          const [w, s, e, n] = b;
-          const ratios: Record<typeof probePreset, [number, number]> = {
-            center: [0.5, 0.5],
-            nw: [0.28, 0.72],
-            ne: [0.72, 0.72],
-            sw: [0.28, 0.28],
-            se: [0.72, 0.28],
-          };
-          const [rx, ry] = ratios[probePreset];
-          const lon = Number((w + (e - w) * rx).toFixed(4));
-          const lat = Number((s + (n - s) * ry).toFixed(4));
-
-          const pResp = await fetch(
-            `/api/tasks/${encodeURIComponent(activeTaskId)}/probe_all?lon=${lon}&lat=${lat}`
-          );
-          const pJson = await pResp.json();
-          const layers: any[] = pJson?.layers || [];
-          setResultMetrics(
-            layers.slice(0, 3).map((l: any, idx: number) => ({
-              label: String(l.title || l.file),
-              value: `${l.value} ${l.unit || ''}`.trim(),
-              accent: idx === 0 ? 'text-teal-400' : 'text-sky-400',
-            }))
-          );
-          if (projectToGlobe && layers.length > 0) {
-            setTempGlobeOverlay({
-              taskId: activeTaskId,
-              title: `Probe (${lat}°N, ${lon}°E)`,
-              hotspots: [{ lat, lon, label: `Probe (${lat}°, ${lon}°)`, color: '#2dd4bf' }],
-            });
-          }
         }
       } catch (err: any) {
-        setErrorMsg(err?.message || 'Tool execution failed');
+        setErrorMsg(err?.message || 'Scientific tool execution failed');
       } finally {
         setRunning(false);
       }
     },
-    [
-      targetLayer,
-      compareLayer,
-      mode,
-      thresholdVal,
-      percentileVal,
-      alphaVal,
-      transectDir,
-      probePreset,
-      expression,
-      activeTaskId,
-      resolveFullPath,
-      toolConfig?.unit,
-      setTempGlobeOverlay,
-    ]
+    [activeTaskId, liveSpec, params, activeFile?.file_name, props.title, setTempGlobeOverlay]
   );
 
-  // Auto-run initial scientific telemetry readout when targetLayer changes
+  // Auto-run once on mount and whenever liveSpec changes (e.g. file switch)
   useEffect(() => {
-    if (!targetLayer) return;
-    void executeTool(false);
-  }, [targetLayer, executeTool]);
+    void runTool(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveSpec]);
+
+  const miniChartOption = useMemo(() => {
+    if (!resultChart || !Array.isArray(resultChart.labels) || resultChart.labels.length === 0) {
+      return null;
+    }
+    const isLine = resultChart.type === 'line';
+    return {
+      grid: { left: 6, right: 8, top: 14, bottom: 6, containLabel: true },
+      xAxis: {
+        type: 'category',
+        data: resultChart.labels,
+        axisLabel: { color: '#94a3b8', fontSize: 8.5, hideOverlap: true },
+      },
+      yAxis: {
+        type: 'value',
+        splitNumber: 2,
+        axisLabel: { color: '#94a3b8', fontSize: 8.5 },
+        splitLine: { lineStyle: { color: 'rgba(148,163,184,0.1)' } },
+      },
+      series: [
+        {
+          name: resultChart.y_label || 'Result',
+          type: isLine ? 'line' : 'bar',
+          smooth: isLine,
+          symbolSize: 4,
+          data: resultChart.values,
+          itemStyle: { color: palette.primary, borderRadius: isLine ? 0 : [2, 2, 0, 0] },
+          lineStyle: { width: 2, color: palette.primary },
+          areaStyle: isLine ? { color: palette.primary, opacity: 0.14 } : undefined,
+        },
+      ],
+    };
+  }, [resultChart, palette.primary]);
 
   const darkSelectStyle: React.CSSProperties = {
     backgroundColor: 'var(--muted)',
@@ -2127,270 +1859,153 @@ export const ToolWorkbenchView: React.FC<ScientificWidgetProps> = (props) => {
     colorScheme: 'dark',
   };
 
+  const op = liveSpec.pipeline_op || 'range_filter';
+
   return (
     <ScientificCardShell
       {...props}
+      title={liveSpec.tool_title || props.title}
+      subtitle={liveSpec.scientific_goal || props.subtitle}
       widgetType="ToolWorkbench"
-      badgeText={targetLayer || toolConfig?.parameter_label || mode.replace(/_/g, ' ')}
+      badgeText={activeFile?.file_name || liveSpec.target_layer || op}
     >
-      <div className="flex-1 min-h-0 h-full flex flex-col justify-between gap-1.5 text-[10.5px]">
-        {/* Task-Specific Interactive Globe Controls */}
-        {mode === 'threshold_mask' && (
-          <div className="flex flex-col gap-1">
-            <select
-              value={targetLayer}
-              onChange={(e) => setTargetLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {(contRasters.length ? contRasters : siblingRasters).map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Active Output: {s.file_name}
-                </option>
-              ))}
-            </select>
-            <div className="w-full flex items-center gap-2 px-2 py-1 rounded-md bg-muted/80 border border-border">
-              <span className="text-[9px] font-mono text-muted-foreground shrink-0">
-                Cutoff ≥
-              </span>
-              <input
-                type="range"
-                min={dynMin}
-                max={dynMax}
-                step={dynStep}
-                value={thresholdVal}
-                onChange={(e) => setThresholdVal(Number(e.target.value))}
-                className="flex-1 accent-teal-500 h-1.5 cursor-pointer"
-              />
-              <span className="font-mono text-[9.5px] text-sky-400 shrink-0">
-                {thresholdVal} {dynUnit}
-              </span>
+      <div className="flex flex-col gap-1.5 text-[10px]">
+        {/* Formula Pill for Simulation Tools */}
+        {op === 'formula_sim' && liveSpec.formula && props.region !== 'bottom_middle' && (
+          <div className={`px-2 py-0.5 rounded ${palette.accentBg} border ${palette.accentBorder} font-mono text-[8.5px] ${palette.accentText} truncate`}>
+            f(x) = {liveSpec.formula}
+          </div>
+        )}
+
+        {/* Operation-Specific Control Layouts */}
+        {op === 'line_transect' ? (
+          <div className="grid grid-cols-4 gap-1">
+            {[
+              { id: 'sw_ne', lbl: 'SW→NE' },
+              { id: 'nw_se', lbl: 'NW→SE' },
+              { id: 'w_e', lbl: 'W→E' },
+              { id: 's_n', lbl: 'S→N' },
+            ].map((dir) => {
+              const active = String(params.direction || 'sw_ne') === dir.id;
+              return (
+                <button
+                  key={dir.id}
+                  type="button"
+                  onClick={() => setParams((prev) => ({ ...prev, direction: dir.id }))}
+                  className={`py-1 rounded border font-mono text-[9px] transition-colors ${
+                    active
+                      ? `${palette.accentBg} ${palette.accentBorder} ${palette.accentText} font-semibold`
+                      : 'bg-muted/70 border-border text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {dir.lbl}
+                </button>
+              );
+            })}
+          </div>
+        ) : op === 'class_transition' && (liveSpec.controls || []).length >= 2 ? (
+          <div className="grid grid-cols-2 gap-1.5">
+            {(liveSpec.controls || []).slice(0, 2).map((ctrl) => (
+              <select
+                key={ctrl.id}
+                value={String(params[ctrl.id] ?? ctrl.default ?? '')}
+                onChange={(e) =>
+                  setParams((prev) => ({ ...prev, [ctrl.id]: e.target.value }))
+                }
+                style={darkSelectStyle}
+                className="w-full bg-muted border border-border rounded-md px-1.5 py-1 text-[9px] text-foreground font-mono"
+              >
+                {(ctrl.options || []).map((opt) => (
+                  <option key={opt.value} value={opt.value} style={darkSelectStyle}>
+                    {ctrl.label}: {opt.label}
+                  </option>
+                ))}
+              </select>
+            ))}
+          </div>
+        ) : (
+          (liveSpec.controls || []).slice(0, props.region === 'bottom_middle' ? 2 : 3).map((ctrl) => (
+            <div key={ctrl.id} className="w-full">
+              {ctrl.control_type === 'slider' && (
+                <div className="w-full flex items-center gap-2 px-2 py-1 rounded-md bg-muted/80 border border-border">
+                  <span className="text-[9px] font-mono text-muted-foreground shrink-0 truncate max-w-[105px]">
+                    {ctrl.label}
+                  </span>
+                  <input
+                    type="range"
+                    min={ctrl.min ?? 0}
+                    max={ctrl.max ?? 100}
+                    step={ctrl.step ?? 1}
+                    value={Number(params[ctrl.id] ?? ctrl.default ?? 0)}
+                    onChange={(e) =>
+                      setParams((prev) => ({ ...prev, [ctrl.id]: Number(e.target.value) }))
+                    }
+                    style={{ accentColor: palette.primary }}
+                    className="flex-1 h-1.5 cursor-pointer"
+                  />
+                  <span className={`font-mono text-[9px] shrink-0 ${palette.accentText}`}>
+                    {Number(params[ctrl.id] ?? ctrl.default ?? 0)}
+                    {ctrl.unit ? ` ${ctrl.unit}` : ''}
+                  </span>
+                </div>
+              )}
+              {ctrl.control_type === 'select' && (
+                <select
+                  value={String(params[ctrl.id] ?? ctrl.default ?? '')}
+                  onChange={(e) =>
+                    setParams((prev) => ({ ...prev, [ctrl.id]: e.target.value }))
+                  }
+                  style={darkSelectStyle}
+                  className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[9.5px] text-foreground font-mono"
+                >
+                  {(ctrl.options || []).map((opt) => (
+                    <option key={opt.value} value={opt.value} style={darkSelectStyle}>
+                      {ctrl.label}: {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {ctrl.control_type === 'toggle' && (
+                <label className="flex items-center justify-between gap-2 px-2 py-1 rounded-md bg-muted/80 border border-border cursor-pointer">
+                  <span className="text-[9px] font-mono text-muted-foreground">{ctrl.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(params[ctrl.id] ?? ctrl.default)}
+                    onChange={(e) =>
+                      setParams((prev) => ({ ...prev, [ctrl.id]: e.target.checked }))
+                    }
+                    style={{ accentColor: palette.primary }}
+                    className="cursor-pointer"
+                  />
+                </label>
+              )}
             </div>
+          ))
+        )}
+
+        {/* Live Result Chart Placed Prominently Above Metrics for Transect & Simulator Tools */}
+        {miniChartOption && props.region !== 'bottom_middle' && (op === 'line_transect' || op === 'formula_sim') && (
+          <div className="w-full h-[92px] rounded bg-muted/40 border border-border/60 px-1 py-0.5">
+            <EChartBox option={miniChartOption} height={86} />
           </div>
         )}
 
-        {mode === 'layer_diff' && (
-          <div className="flex flex-col gap-1">
-            <select
-              value={targetLayer}
-              onChange={(e) => setTargetLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {siblingRasters.map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Base: {s.file_name}
-                </option>
-              ))}
-            </select>
-            <select
-              value={compareLayer}
-              onChange={(e) => setCompareLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {siblingRasters.map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Compare: {s.file_name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {mode === 'zonal_stats' && (
-          <div className="flex flex-col gap-1">
-            <select
-              value={targetLayer}
-              onChange={(e) => setTargetLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {(contRasters.length ? contRasters : siblingRasters).map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Value: {s.file_name}
-                </option>
-              ))}
-            </select>
-            <select
-              value={compareLayer}
-              onChange={(e) => setCompareLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {(catRasters.length ? catRasters : siblingRasters).map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Zones: {s.file_name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {mode === 'hotspot_gi' && (
-          <div className="flex flex-col gap-1">
-            <select
-              value={targetLayer}
-              onChange={(e) => setTargetLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {(contRasters.length ? contRasters : siblingRasters).map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Active Output: {s.file_name}
-                </option>
-              ))}
-            </select>
-            <div className="w-full flex items-center gap-2 px-2 py-1 rounded-md bg-muted/80 border border-border">
-              <span className="text-[9px] font-mono text-muted-foreground shrink-0">
-                Hotspot Tail
-              </span>
-              <input
-                type="range"
-                min={80}
-                max={99}
-                step={1}
-                value={percentileVal}
-                onChange={(e) => setPercentileVal(Number(e.target.value))}
-                className="flex-1 accent-teal-500 h-1.5 cursor-pointer"
-              />
-              <span className="font-mono text-[9.5px] text-sky-400 shrink-0">
-                Top p{percentileVal}
-              </span>
-            </div>
-          </div>
-        )}
-
-        {mode === 'spatial_autocorr_lisa' && (
-          <div className="flex flex-col gap-1">
-            <select
-              value={targetLayer}
-              onChange={(e) => setTargetLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {(contRasters.length ? contRasters : siblingRasters).map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Layer: {s.file_name}
-                </option>
-              ))}
-            </select>
-            <select
-              value={alphaVal}
-              onChange={(e) => setAlphaVal(Number(e.target.value))}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              <option value={0.05} style={darkSelectStyle}>
-                Significance: p ≤ 0.05 (95% Confidence)
-              </option>
-              <option value={0.01} style={darkSelectStyle}>
-                Significance: p ≤ 0.01 (99% Confidence)
-              </option>
-            </select>
-          </div>
-        )}
-
-        {mode === 'transect_profile' && (
-          <div className="flex flex-col gap-1">
-            <select
-              value={targetLayer}
-              onChange={(e) => setTargetLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {(contRasters.length ? contRasters : siblingRasters).map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Layer: {s.file_name}
-                </option>
-              ))}
-            </select>
-            <select
-              value={transectDir}
-              onChange={(e) => setTransectDir(e.target.value as any)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              <option value="sw_ne" style={darkSelectStyle}>
-                Orientation: SW → NE Transect
-              </option>
-              <option value="nw_se" style={darkSelectStyle}>
-                Orientation: NW → SE Transect
-              </option>
-              <option value="w_e" style={darkSelectStyle}>
-                Orientation: West → East Line
-              </option>
-              <option value="s_n" style={darkSelectStyle}>
-                Orientation: South → North Line
-              </option>
-            </select>
-          </div>
-        )}
-
-        {mode === 'band_math' && (
-          <div className="flex flex-col gap-1">
-            <select
-              value={targetLayer}
-              onChange={(e) => setTargetLayer(e.target.value)}
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            >
-              {siblingRasters.map((s: any) => (
-                <option key={s.file_name} value={s.file_name} style={darkSelectStyle}>
-                  Active Output: {s.file_name}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              value={expression}
-              onChange={(e) => setExpression(e.target.value)}
-              placeholder="e.g. layer > 25"
-              style={darkSelectStyle}
-              className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-            />
-          </div>
-        )}
-
-        {mode === 'pixel_probe' && (
-          <select
-            value={probePreset}
-            onChange={(e) => setProbePreset(e.target.value as any)}
-            style={darkSelectStyle}
-            className="w-full bg-muted border border-border rounded-md px-2 py-1 text-[10px] text-foreground font-mono"
-          >
-            <option value="center" style={darkSelectStyle}>
-              Probe Location: Scene Centroid (50%, 50%)
-            </option>
-            <option value="nw" style={darkSelectStyle}>
-              Probe Location: Northwest Sector (28%, 72%)
-            </option>
-            <option value="ne" style={darkSelectStyle}>
-              Probe Location: Northeast Sector (72%, 72%)
-            </option>
-            <option value="sw" style={darkSelectStyle}>
-              Probe Location: Southwest Sector (28%, 28%)
-            </option>
-            <option value="se" style={darkSelectStyle}>
-              Probe Location: Southeast Sector (72%, 28%)
-            </option>
-          </select>
-        )}
-
-        {/* Live Quantitative Telemetry Readout Pills (No Redundant Embedded Chart!) */}
-        {resultMetrics.length > 0 && (
-          <div className="grid grid-cols-3 gap-1.5 flex-1 min-h-0 items-stretch">
-            {resultMetrics.map((m, idx) => (
+        {/* Live Domain-Specific Quantitative Metrics */}
+        {metrics.length > 0 && (
+          <div className="grid grid-cols-3 gap-1">
+            {metrics.map((m, idx) => (
               <div
                 key={idx}
-                className="px-2 py-1.5 rounded bg-muted/80 border border-border flex flex-col justify-center gap-0.5"
+                className={`px-2 py-1 rounded border flex flex-col gap-0.5 ${
+                  idx === 0 ? `${palette.accentBg} ${palette.accentBorder}` : 'bg-muted/80 border-border'
+                }`}
               >
-                <span className="text-[8.5px] font-mono text-muted-foreground leading-tight truncate">
+                <span className="text-[8px] font-mono text-muted-foreground leading-tight truncate">
                   {m.label}
                 </span>
                 <span
-                  className={`text-[10.5px] font-mono font-bold truncate ${
-                    m.accent || 'text-foreground'
+                  className={`text-[10px] font-mono font-bold truncate ${
+                    idx === 0 ? palette.accentText : m.accent || 'text-foreground'
                   }`}
                 >
                   {m.value}
@@ -2400,35 +2015,103 @@ export const ToolWorkbenchView: React.FC<ScientificWidgetProps> = (props) => {
           </div>
         )}
 
-        {/* Project / Highlight on 3D Globe Action Button */}
-        <button
-          type="button"
-          disabled={running}
-          onClick={() => void executeTool(true)}
-          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-medium bg-teal-500/15 border border-teal-500/40 text-teal-400 hover:border-sky-400/50 transition-colors disabled:opacity-50"
-        >
-          <Play className="w-3 h-3 shrink-0" />
-          <span>
-            {running
-              ? 'Projecting on 3D Globe…'
-              : toolConfig?.button_label || 'Highlight on 3D Globe'}
-          </span>
-        </button>
-
-        {resultInterpretation && (
-          <div className="text-[9px] text-muted-foreground leading-tight line-clamp-1">
-            {resultInterpretation}
+        {/* Live Result Chart for Filter / Transition Tools */}
+        {miniChartOption && props.region !== 'bottom_middle' && op !== 'line_transect' && op !== 'formula_sim' && (
+          <div className="w-full h-[88px] rounded bg-muted/40 border border-border/60 px-1 py-0.5">
+            <EChartBox option={miniChartOption} height={82} />
           </div>
         )}
 
-        {errorMsg && (
-          <div className="text-[9px] font-mono text-red-400 bg-red-500/10 border border-red-500/30 rounded px-2 py-0.5 truncate">
-            {errorMsg}
+        {/* Highlight Color Legend — Explains Exactly What Highlighted Pixels Mean on the 3D Globe */}
+        {overlayLegend && props.region !== 'bottom_middle' && (
+          <div className="px-2 py-1 rounded bg-muted/60 border border-border/70 flex flex-col gap-0.5">
+            <div className="flex items-center justify-between gap-1.5 text-[8.5px] font-mono text-muted-foreground">
+              <span className="truncate">{overlayLegend.low_label}</span>
+              <span
+                className="flex-1 h-1.5 rounded-full"
+                style={{
+                  background: `linear-gradient(90deg, ${overlayLegend.low_color}, ${overlayLegend.high_color})`,
+                }}
+              />
+              <span className="truncate">{overlayLegend.high_label}</span>
+            </div>
+            <div className="text-[8.5px] text-muted-foreground leading-tight truncate" title={overlayLegend.meaning}>
+              {overlayLegend.meaning}
+            </div>
           </div>
+        )}
+
+        {/* Domain-Themed Run & Project Button (No CSV Button) */}
+        <button
+          type="button"
+          disabled={running}
+          onClick={() => void runTool(true)}
+          className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-medium ${palette.accentBg} border ${palette.accentBorder} ${palette.accentText} hover:brightness-110 transition-all disabled:opacity-50`}
+        >
+          <Play className="w-3 h-3 shrink-0" />
+          <span className="truncate">
+            {running
+              ? 'Computing…'
+              : liveSpec.action_label || 'Highlight on 3D Globe'}
+          </span>
+        </button>
+
+        {errorMsg && (
+          <div className="text-[9px] text-rose-400 font-mono truncate">{errorMsg}</div>
         )}
       </div>
     </ScientificCardShell>
   );
+};
+
+/**
+ * 11. ToolWorkbenchView (Routes to DeclarativeScientificToolView when LLM authored a declarative_tool)
+ */
+export const ToolWorkbenchView: React.FC<ScientificWidgetProps> = (props) => {
+  const cfg = props.toolConfig;
+  const spec: DeclarativeToolDTO = cfg?.declarative_tool || {
+    tool_title: props.title || cfg?.parameter_label || 'Scientific Raster Analyzer',
+    scientific_goal: props.subtitle || 'Analyze physical zones and measure area & volume on the active layer.',
+    pipeline_op:
+      cfg?.tool_mode === 'transect_profile'
+        ? 'line_transect'
+        : cfg?.tool_mode === 'layer_diff'
+        ? 'class_transition'
+        : 'range_filter',
+    target_layer: cfg?.target_layer || '',
+    secondary_layer: cfg?.compare_layer || '',
+    unit: cfg?.unit || '',
+    controls:
+      cfg?.tool_mode === 'transect_profile'
+        ? [
+            {
+              id: 'direction',
+              label: 'Orientation',
+              control_type: 'select',
+              default: cfg?.transect_direction || 'sw_ne',
+              options: [
+                { label: 'SW -> NE', value: 'sw_ne' },
+                { label: 'NW -> SE', value: 'nw_se' },
+                { label: 'W -> E', value: 'w_e' },
+                { label: 'S -> N', value: 's_n' },
+              ],
+            },
+          ]
+        : [
+            {
+              id: 'min_val',
+              label: cfg?.parameter_label || 'Threshold Cutoff',
+              control_type: 'slider',
+              min: cfg?.threshold_min ?? 0,
+              max: cfg?.threshold_max ?? 100,
+              step: cfg?.threshold_step ?? 1,
+              default: cfg?.threshold_default ?? 50,
+              unit: cfg?.unit || '',
+            },
+          ],
+    action_label: cfg?.button_label || 'Run Scientific Analysis',
+  };
+  return <DeclarativeScientificToolView {...props} spec={spec} />;
 };
 
 /**
@@ -2494,7 +2177,7 @@ export const ExpandedWidgetModalView: React.FC = () => {
       onClick={() => setExpanded(null)}
     >
       <div
-        className="relative w-full max-w-4xl bg-card border border-border rounded-lg shadow-2xl overflow-hidden"
+        className="relative w-[min(92vw,960px)] h-[min(82vh,640px)] bg-card border border-border rounded-lg shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <button

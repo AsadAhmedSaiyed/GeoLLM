@@ -2008,6 +2008,92 @@ async def get_task_dashboard_file_data(task_id: str, path: str, band: int = 1):
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
+
+class RunScientificToolPayload(BaseModel):
+    tool_spec: Dict[str, Any]
+    params: Dict[str, Any] = {}
+    target_layer: Optional[str] = None
+    secondary_layer: Optional[str] = None
+    band: int = 1
+
+
+class AdaptToolForFilePayload(BaseModel):
+    tool_spec: Dict[str, Any]
+    path: str
+    band: int = 1
+
+
+def _find_workspace_raster(run_dir: Path, name_or_path: Optional[str]) -> Optional[Path]:
+    if not name_or_path:
+        return None
+    direct = resolve_raster_path(name_or_path)
+    if direct and direct.is_file():
+        return direct
+    for candidate in run_dir.rglob("*.tif"):
+        if candidate.name.lower() == Path(name_or_path).name.lower():
+            return candidate
+    return None
+
+
+@app.post("/api/tasks/{task_id}/run_scientific_tool")
+async def run_task_scientific_tool(task_id: str, payload: RunScientificToolPayload):
+    """Execute any LLM-authored DeclarativeToolSpec against the active GeoTIFF file."""
+    from harness.scientific_tool_engine import run_declarative_scientific_tool
+
+    run_dir, _, _ = await _resolve_task_run_dir_and_question(task_id)
+    target_name = payload.target_layer or payload.tool_spec.get("target_layer")
+    sec_name = payload.secondary_layer or payload.tool_spec.get("secondary_layer")
+    primary_file = _find_workspace_raster(run_dir, target_name)
+    if not primary_file:
+        tifs = sorted(run_dir.rglob("*.tif"))
+        primary_file = tifs[0] if tifs else None
+    if not primary_file or not primary_file.is_file():
+        return JSONResponse({"ok": False, "error": f"Primary raster not found: {target_name}"}, status_code=404)
+    sec_file = _find_workspace_raster(run_dir, sec_name)
+
+    try:
+        res = await asyncio.to_thread(
+            run_declarative_scientific_tool,
+            run_dir,
+            payload.tool_spec,
+            payload.params,
+            primary_file,
+            sec_file,
+            payload.band,
+        )
+        return JSONResponse(res)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/tasks/{task_id}/adapt_tool_for_file")
+async def adapt_task_tool_for_file(task_id: str, payload: AdaptToolForFilePayload):
+    """0-LLM-call instant adaptation of a DeclarativeToolSpec when the user clicks another `.tif` file."""
+    from harness.evidence_collector import collect_active_file_patch, _collect_sibling_rasters
+    from harness.scientific_tool_engine import adapt_declarative_tool_for_file
+
+    run_dir, _, _ = await _resolve_task_run_dir_and_question(task_id)
+    raster_file = _find_workspace_raster(run_dir, payload.path)
+    if not raster_file or not raster_file.is_file():
+        return JSONResponse({"ok": False, "error": f"Raster not found: {payload.path}"}, status_code=404)
+
+    try:
+        rel_path = raster_file.resolve().relative_to(APP_DIR.resolve()).as_posix()
+    except Exception:
+        rel_path = raster_file.as_posix()
+
+    stats_resp = await get_raster_stats(path=rel_path, band=payload.band)
+    stats_data = json.loads(stats_resp.body)
+    try:
+        active_bundle, _ = await asyncio.to_thread(
+            collect_active_file_patch, raster_file, rel_path, stats_data, payload.band, run_dir
+        )
+        siblings = await asyncio.to_thread(_collect_sibling_rasters, run_dir, APP_DIR)
+        adapted = adapt_declarative_tool_for_file(payload.tool_spec, active_bundle, siblings)
+        return JSONResponse({"ok": True, "tool_spec": adapted})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
 @app.post("/api/tasks/{task_id}/explain_pixel")
 async def explain_task_pixel(task_id: str, payload: ExplainPixelPayload):
     """Explainable AI (XAI) pixel probe: returns exact physical value, class meaning,

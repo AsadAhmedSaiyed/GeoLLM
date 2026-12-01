@@ -68,7 +68,7 @@ export const RegionBentoComponent = createComponentImplementation(
         className={
           isBottom
             ? 'grid grid-cols-12 gap-2.5 w-full h-full items-stretch'
-            : 'flex flex-col gap-2.5 w-full h-full min-h-0'
+            : 'flex flex-col gap-2.5 w-full min-h-full'
         }
       >
         {childIds.map((cid) => (
