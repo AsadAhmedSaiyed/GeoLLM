@@ -1827,6 +1827,7 @@ async def stream_task_scientific_dashboard(
     )
 
     viewport_budgets: Optional[Dict[str, Any]] = None
+    u_geometry: Optional[Dict[str, Any]] = None
     if request.method == "POST":
         try:
             body = await request.json()
@@ -1836,6 +1837,8 @@ async def stream_task_scientific_dashboard(
                 viewport_tier = str(body.get("viewport_tier") or viewport_tier)
                 if isinstance(body.get("viewport_budgets"), dict):
                     viewport_budgets = body.get("viewport_budgets")
+                if isinstance(body.get("u_geometry"), dict):
+                    u_geometry = body.get("u_geometry")
                 force = bool(body.get("force") if "force" in body else force)
         except Exception:
             pass
@@ -1885,6 +1888,8 @@ async def stream_task_scientific_dashboard(
             )
             if viewport_budgets:
                 evidence["viewport_budgets"] = viewport_budgets
+            if u_geometry:
+                evidence["u_geometry"] = u_geometry
             plan, a2ui_messages, from_cache = await asyncio.to_thread(
                 generate_or_load_dashboard_plan,
                 str(task_id),
@@ -1902,7 +1907,7 @@ async def stream_task_scientific_dashboard(
                     "fromCache": from_cache,
                     "scientificDomain": plan.scientific_domain,
                     "domainTheme": plan.domain_theme,
-                    "plan": plan.model_dump(),
+                    "plan": plan.to_frontend_dict(),
                     "dataModel": evidence["data_model"],
                     "datasetManifest": evidence["dataset_manifest"],
                 },

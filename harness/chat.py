@@ -55,7 +55,7 @@ def _groq(messages, retry=True):
             ui_model = (
                 os.environ.get("GEOLLM_UI_MODEL")
                 or os.environ.get("GEOLLM_VISION_MODEL")
-                or "google/gemini-2.5-flash"
+                or "google/gemini-3.8-flash"
             )
             return llm._openrouter(messages, show=False, model=ui_model, stream=False)
         if r.status_code == 429:

@@ -158,7 +158,7 @@ def classify_temporal_intent(
             ui_model = (
                 os.environ.get("GEOLLM_UI_MODEL")
                 or os.environ.get("GEOLLM_VISION_MODEL")
-                or "google/gemini-2.5-flash"
+                or "google/gemini-3.8-flash"
             )
             raw = llm._openrouter(
                 [{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}],

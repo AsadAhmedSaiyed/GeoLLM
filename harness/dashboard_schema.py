@@ -1,24 +1,18 @@
 """
-Strict Pydantic Schema, Pre-Flight Validator, 3-Region Rebalancer, and Official
-A2UI v0.9 Wire Message Compiler for GeoLLM's Dynamic Scientific Dashboard.
+Unified Dynamic U-Shaped Dashboard Schema, Widget Requirements Catalog,
+Constraint Validator, and Official A2UI v0.9 Wire Message Compiler for GeoLLM.
 
-Key Guarantees:
-1. All 3 regions around the 3D globe (`left`, `right`, `bottom_middle`) are ALWAYS
-   populated (min 2 widgets in `left`, min 2 in `right`, min 2 in `bottom_middle`,
-   7–10 total across the analyst cockpit).
-2. Zero hardcoded category-to-region rules: any widget type (`DistributionPlot`,
-   `DonutBreakdown`, `RankedBarChart`, `SankeyFlow`, `HeatmapMatrix`,
-   `ScatterRegression`, `TimeSeriesPlot`, `TemporalAnimationPlayer`,
-   `BoxViolinPlot`, `PolarRose`, `ComboBarLine`, `KpiSparkStrip`,
-   `ToolWorkbench`) can be placed in any region by the LLM.
-3. All charts and tools in `left` and `right` occupy full column width (`col_span=2`)
-   so no visualization is ever crushed into a half-width box.
-4. Task-specific scientific tools (`threshold_mask`, `band_math`, `zonal_stats`,
-   `hotspot_gi`, `spatial_autocorr_lisa`, `layer_diff`, `transect_profile`,
-   `temporal_anomaly`, `pixel_probe`) are grounded in the workspace's actual
-   GeoTIFF layers and filtered by data capability (e.g. `temporal_anomaly` only
-   when temporal data exists; `layer_diff` only when >=2 rasters exist;
-   `zonal_stats` only when continuous + categorical rasters coexist).
+Architectural Principles:
+1. Fixed outer U-shaped physical space (left wing, right wing below Analysis Overlays,
+   bottom dock) treated as ONE unified logical dashboard layout (`widgets[]`).
+2. Zero predefined widget-to-side rules: any widget type can be placed on `left`,
+   `right`, or `bottom` according to its `WIDGET_REQUIREMENTS_CATALOG` dimensions
+   and the measured live U-shaped pixel geometry (`u_geometry`).
+3. Pure constraint validation + structured error feedback to the LLM instead of
+   silent `u_layout` downgrades, deterministic chart overrides, or forced placements.
+4. Full backward compatibility with cached legacy `{left, right, bottom_middle}`
+   `dashboard_spec.json` files and official A2UI v0.9 surfaces (`region-left`,
+   `region-right`, `region-bottom`).
 """
 
 from __future__ import annotations
@@ -27,7 +21,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from harness.analysis_engine import normalize_expression
 
@@ -36,6 +30,8 @@ GEOLLM_SCIENCE_CATALOG_ID = "https://geollm.stellaria.ai/catalogs/science-v1.jso
 SURFACE_LEFT = "region-left"
 SURFACE_RIGHT = "region-right"
 SURFACE_BOTTOM = "region-bottom"
+
+WidgetSide = Literal["left", "right", "bottom"]
 
 WidgetType = Literal[
     "DistributionPlot",
@@ -73,6 +69,158 @@ ToolMode = Literal[
     "temporal_anomaly",
     "pixel_probe",
 ]
+
+ULayoutMode = Literal["full_bottom", "left_bottom", "right_bottom", "pillars"]
+
+# ---------------------------------------------------------------------------
+# Declarative Widget Requirements Catalog (given to LLM & used by validator)
+# ---------------------------------------------------------------------------
+WIDGET_REQUIREMENTS_CATALOG: Dict[str, Dict[str, Any]] = {
+    "KpiSparkStrip": {
+        "description": "Compact key metrics summary strip (4 metric tiles).",
+        "min_w": 210,
+        "min_h": 110,
+        "max_h": 165,
+        "preferred_w": 300,
+        "preferred_h": 140,
+        "natural_size_mode": "auto",
+        "aspect_preference": "flexible",
+        "supports_compact": True,
+        "readability_notes": "Content-sized (~140px tall on left/right). Never stretches vertically; leaves remaining wing height for charts.",
+    },
+    "ToolWorkbench": {
+        "description": "Interactive 3D globe scientific tool with custom sliders/selectors, formula/pipeline execution, and live result chart.",
+        "min_w": 220,
+        "min_h": 160,
+        "preferred_w": 320,
+        "preferred_h": 215,
+        "natural_size_mode": "auto",
+        "aspect_preference": "flexible",
+        "supports_compact": True,
+        "readability_notes": "Content-sized (~215px tall on left/right, expanding smoothly when run). Never stretches with empty space.",
+    },
+    "TemporalAnimationPlayer": {
+        "description": "Multi-date trajectory chart synchronized with 3D globe frame playback and scrubber controls.",
+        "min_w": 240,
+        "min_h": 160,
+        "preferred_w": 520,
+        "preferred_h": 215,
+        "natural_size_mode": "flex",
+        "aspect_preference": "wide",
+        "supports_compact": False,
+        "readability_notes": "Benefits from wider horizontal space for multi-date x-axis labels and scrubber bar, but can sit on any side >= 240px wide.",
+    },
+    "TimeSeriesPlot": {
+        "description": "Continuous temporal line/area trend chart with date axis and anomaly markers.",
+        "min_w": 220,
+        "min_h": 155,
+        "preferred_w": 460,
+        "preferred_h": 230,
+        "natural_size_mode": "flex",
+        "aspect_preference": "wide",
+        "supports_compact": False,
+        "readability_notes": "Needs horizontal room for date ticks and trend inflection readability.",
+    },
+    "DistributionPlot": {
+        "description": "Histogram + KDE probability density plot with quantile markers.",
+        "min_w": 210,
+        "min_h": 155,
+        "preferred_w": 340,
+        "preferred_h": 265,
+        "natural_size_mode": "flex",
+        "aspect_preference": "flexible",
+        "supports_compact": False,
+        "readability_notes": "Needs vertical room for density peaks, x-axis bins, and quantile annotations.",
+    },
+    "DonutBreakdown": {
+        "description": "Proportional ring chart showing categorical area/share composition with legend.",
+        "min_w": 210,
+        "min_h": 155,
+        "preferred_w": 310,
+        "preferred_h": 235,
+        "natural_size_mode": "flex",
+        "aspect_preference": "square",
+        "supports_compact": True,
+        "readability_notes": "Balanced aspect ratio keeps the donut ring and category legend legible.",
+    },
+    "RankedBarChart": {
+        "description": "Horizontal or vertical ranked comparison bars across categories or metrics.",
+        "min_w": 210,
+        "min_h": 145,
+        "preferred_w": 320,
+        "preferred_h": 220,
+        "natural_size_mode": "flex",
+        "aspect_preference": "flexible",
+        "supports_compact": True,
+        "readability_notes": "Compact when itemCount <= 3 (min_h ~145px); taller when comparing 5+ categories.",
+    },
+    "SankeyFlow": {
+        "description": "Multi-stage transition flow diagram showing class/state gains and losses.",
+        "min_w": 230,
+        "min_h": 170,
+        "preferred_w": 440,
+        "preferred_h": 300,
+        "natural_size_mode": "flex",
+        "aspect_preference": "wide",
+        "supports_compact": False,
+        "readability_notes": "Needs generous height or width so flow ribbons and node labels do not collide.",
+    },
+    "HeatmapMatrix": {
+        "description": "2D transition or correlation matrix with color scale legend.",
+        "min_w": 220,
+        "min_h": 165,
+        "preferred_w": 360,
+        "preferred_h": 285,
+        "natural_size_mode": "flex",
+        "aspect_preference": "square",
+        "supports_compact": False,
+        "readability_notes": "Needs sufficient height and width for row/column labels and color bar.",
+    },
+    "ScatterRegression": {
+        "description": "2D cross-layer scatter plot with linear regression fit and R² annotation.",
+        "min_w": 220,
+        "min_h": 165,
+        "preferred_w": 360,
+        "preferred_h": 280,
+        "natural_size_mode": "flex",
+        "aspect_preference": "square",
+        "supports_compact": False,
+        "readability_notes": "Needs clear x/y axis ticks and point-cloud separation.",
+    },
+    "BoxViolinPlot": {
+        "description": "Quartile/outlier spread distribution across groups or classes.",
+        "min_w": 220,
+        "min_h": 160,
+        "preferred_w": 360,
+        "preferred_h": 265,
+        "natural_size_mode": "flex",
+        "aspect_preference": "flexible",
+        "supports_compact": False,
+        "readability_notes": "Needs vertical resolution to distinguish median, IQR box, and whiskers.",
+    },
+    "PolarRose": {
+        "description": "Directional or radial polar rose diagram (aspect/orientation/angular classes).",
+        "min_w": 210,
+        "min_h": 160,
+        "preferred_w": 310,
+        "preferred_h": 255,
+        "natural_size_mode": "flex",
+        "aspect_preference": "square",
+        "supports_compact": False,
+        "readability_notes": "Square or slightly tall container preserves circular radial ticks.",
+    },
+    "ComboBarLine": {
+        "description": "Dual-axis bar + cumulative/trend line overlay chart.",
+        "min_w": 230,
+        "min_h": 160,
+        "preferred_w": 420,
+        "preferred_h": 250,
+        "natural_size_mode": "flex",
+        "aspect_preference": "wide",
+        "supports_compact": False,
+        "readability_notes": "Needs room for dual y-axes and legend without overlapping bars.",
+    },
+}
 
 
 class DynamicControlOption(BaseModel):
@@ -167,25 +315,41 @@ class WidgetSpec(BaseModel):
         default="/active_file/primary_chart_data",
         description="Exact JSON pointer path from the DatasetManifest allowlist.",
     )
+    side: WidgetSide = Field(
+        default="left",
+        description="Which side of the unified U-shaped canvas this widget is placed on: 'left', 'right', or 'bottom'.",
+    )
+    order: int = Field(
+        default=0,
+        description="Display order along its side (top-to-bottom on left/right, left-to-right on bottom).",
+    )
+    span: int = Field(
+        default=6,
+        description="Proportional size weight along its side (2..12). Widgets on the same side share space proportionally to their spans (e.g. 3 vs 9 gives a compact card + tall hero chart).",
+    )
     col_span: int = Field(
         default=6,
-        description="For left/right: 2 (full column width). For bottom_middle: horizontal grid units 3..12 (must sum to 12 across bottom_middle).",
+        description="Horizontal grid span for bottom side (synced from `span`).",
     )
     row_span: int = Field(
         default=6,
-        description="For left/right vertical wings: vertical grid units 3..12 (must sum to 12 across the widgets in that vertical wing).",
+        description="Vertical grid span for left/right sides (synced from `span`).",
     )
     height_tier: Literal["sm", "md", "lg"] = Field(
         default="md",
-        description="Height tier: 'sm' (compact ~175px), 'md' (standard ~235px), 'lg' (tall/hero ~310px).",
+        description="Derived visual density tier ('sm', 'md', 'lg') from span.",
+    )
+    min_height_px: Optional[int] = Field(
+        default=None,
+        description="Minimum readable pixel height grounded from WIDGET_REQUIREMENTS_CATALOG.",
     )
     allocated_height_px: Optional[int] = Field(
         default=None,
-        description="Dynamically allocated pixel height for this widget based on the region's live DOM space budget.",
+        description="Computed pixel height for this widget from the live U-shape geometry.",
     )
     allocated_width_px: Optional[int] = Field(
         default=None,
-        description="Dynamically allocated pixel width for this widget based on the region's live DOM space budget.",
+        description="Computed pixel width for this widget from the live U-shape geometry.",
     )
     tool_config: Optional[ToolConfigSpec] = Field(
         default=None,
@@ -202,76 +366,172 @@ class DashboardPlan(BaseModel):
         default="hydrology_cyan",
         description="Color palette suited to the scientific domain.",
     )
-    u_layout: Literal["full_bottom", "left_bottom", "right_bottom", "pillars"] = Field(
+    u_layout: ULayoutMode = Field(
         default="full_bottom",
         description=(
-            "How the continuous U-shaped perimeter around the 3D globe flows across its bottom corners: "
-            "'full_bottom' (bottom base spans entire screen width across left + middle + right while left/right wings sit above it), "
-            "'left_bottom' (bottom base spans left + middle while right wing runs full height), "
-            "'right_bottom' (bottom base spans middle + right while left wing runs full height), "
-            "'pillars' (left and right wings run full height to the bottom while bottom base fills the center gap)."
+            "How the bottom corners of the single U-shaped space are owned: "
+            "'full_bottom' (bottom spans left+middle+right; left & right sit above it), "
+            "'left_bottom' (bottom spans left+middle; right runs full height), "
+            "'right_bottom' (bottom spans middle+right; left runs full height), "
+            "'pillars' (left & right run full height; bottom fills the center gap)."
         ),
     )
-    left: List[WidgetSpec] = Field(
-        min_length=1,
-        max_length=4,
-        description="Widgets in the Left vertical wing of the U-shape perimeter.",
-    )
-    right: List[WidgetSpec] = Field(
-        min_length=1,
-        max_length=4,
-        description="Widgets in the Right vertical wing of the U-shape perimeter (below Analysis Overlays).",
-    )
-    bottom_middle: List[WidgetSpec] = Field(
-        min_length=1,
-        max_length=3,
-        description="Widgets in the 12-column horizontal Bottom base of the U-shape perimeter.",
+    widgets: List[WidgetSpec] = Field(
+        default_factory=list,
+        description="Unified list of all dashboard widgets distributed across the single U-shaped space (left, right, bottom).",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_regions_to_unified(cls, data: Any) -> Any:
+        """
+        Transparently accept BOTH:
+        1. New unified schema: `{"widgets": [...]}`
+        2. Legacy cached schema: `{"left": [...], "right": [...], "bottom_middle": [...]}`
+        """
+        if not isinstance(data, dict):
+            return data
+        raw = dict(data)
+        if not raw.get("widgets") and any(k in raw for k in ("left", "right", "bottom_middle")):
+            unified: List[Dict[str, Any]] = []
+            for key, side_name in (("left", "left"), ("right", "right"), ("bottom_middle", "bottom")):
+                items = raw.get(key) or []
+                for idx, item in enumerate(items):
+                    if isinstance(item, WidgetSpec):
+                        d = item.model_dump()
+                    elif isinstance(item, dict):
+                        d = dict(item)
+                    else:
+                        continue
+                    d["side"] = side_name
+                    d.setdefault("order", idx)
+                    if "span" not in d or d["span"] is None:
+                        d["span"] = int(d.get("col_span" if side_name == "bottom" else "row_span") or 6)
+                    unified.append(d)
+            raw["widgets"] = unified
+        # Also normalize spans on unified widgets
+        if isinstance(raw.get("widgets"), list):
+            norm_widgets = []
+            for idx, item in enumerate(raw["widgets"]):
+                if isinstance(item, WidgetSpec):
+                    d = item.model_dump()
+                elif isinstance(item, dict):
+                    d = dict(item)
+                else:
+                    continue
+                side = str(d.get("side") or "left").lower()
+                if side == "bottom_middle":
+                    side = "bottom"
+                if side not in ("left", "right", "bottom"):
+                    side = "left"
+                d["side"] = side
+                if d.get("order") is None:
+                    d["order"] = idx
+                if d.get("span") is None:
+                    d["span"] = int(d.get("col_span" if side == "bottom" else "row_span") or 6)
+                norm_widgets.append(d)
+            raw["widgets"] = norm_widgets
+        return raw
 
-def _normalize_column_spans_2col(widgets: List[WidgetSpec]) -> None:
+    @property
+    def left(self) -> List[WidgetSpec]:
+        return sorted([w for w in self.widgets if w.side == "left"], key=lambda w: w.order)
+
+    @property
+    def right(self) -> List[WidgetSpec]:
+        return sorted([w for w in self.widgets if w.side == "right"], key=lambda w: w.order)
+
+    @property
+    def bottom_middle(self) -> List[WidgetSpec]:
+        return sorted([w for w in self.widgets if w.side == "bottom"], key=lambda w: w.order)
+
+    def to_frontend_dict(self) -> Dict[str, Any]:
+        """Serialize both unified `widgets` and derived `left`/`right`/`bottom_middle` for full UI compatibility."""
+        base = self.model_dump()
+        base["left"] = [w.model_dump() for w in self.left]
+        base["right"] = [w.model_dump() for w in self.right]
+        base["bottom_middle"] = [w.model_dump() for w in self.bottom_middle]
+        return base
+
+    @classmethod
+    def llm_output_json_schema(cls) -> Dict[str, Any]:
+        """
+        Clean JSON schema for the LLM prompt: removes backend-derived pixel/legacy
+        fields (`col_span`, `row_span`, `height_tier`, `min_height_px`,
+        `allocated_height_px`, `allocated_width_px`) and removes `default: 6` on
+        `span` so the LLM deliberately chooses varied sizes instead of defaulting
+        everything to 6/6.
+        """
+        schema = cls.model_json_schema()
+        defs = schema.get("$defs") or {}
+        w_def = defs.get("WidgetSpec")
+        if isinstance(w_def, dict) and isinstance(w_def.get("properties"), dict):
+            props = w_def["properties"]
+            for redundant in (
+                "col_span",
+                "row_span",
+                "height_tier",
+                "min_height_px",
+                "allocated_height_px",
+                "allocated_width_px",
+            ):
+                props.pop(redundant, None)
+            if "span" in props and isinstance(props["span"], dict):
+                props["span"].pop("default", None)
+            req = list(w_def.get("required") or [])
+            for f_name in ("side", "order", "span"):
+                if f_name not in req:
+                    req.append(f_name)
+            w_def["required"] = req
+        return schema
+
+
+def compute_u_arm_dimensions(
+    u_geometry: Optional[Dict[str, Any]],
+    u_layout: ULayoutMode,
+) -> Dict[str, Dict[str, int]]:
     """
-    In `left` and `right`, all charts and interactive scientific tools MUST occupy
-    full column width (`col_span = 2`) so they are never crushed into a 160px half-card.
+    Compute the exact available pixel width & height of each side of the fixed
+    U-shaped space (`left`, `right`, `bottom`) given live DOM measurements and
+    corner ownership (`u_layout`).
     """
-    for w in widgets:
-        w.col_span = 2
+    g = u_geometry or {}
+    gap = int(g.get("gap_px") or 10)
+    left_w = int(g.get("left_w") or 320)
+    left_full_h = int(g.get("left_full_h") or g.get("left_h") or 780)
+    right_w = int(g.get("right_w") or 320)
+    right_full_h = int(g.get("right_full_h") or g.get("right_h") or 430)
+    bottom_h = int(g.get("bottom_h") or 224)
+    bottom_center_w = int(g.get("bottom_center_w") or g.get("bottom_w") or 780)
 
+    extend_left = u_layout in ("full_bottom", "left_bottom")
+    extend_right = u_layout in ("full_bottom", "right_bottom")
 
-def _is_compact_widget(w: WidgetSpec, valid_paths: Optional[Dict[str, Dict[str, Any]]] = None) -> bool:
-    if w.widget_type in ("ToolWorkbench", "KpiSparkStrip"):
-        return True
-    if w.widget_type == "RankedBarChart" and valid_paths:
-        meta = valid_paths.get(w.data_path) or {}
-        if int(meta.get("itemCount") or 4) <= 3:
-            return True
-    return False
+    left_h = (
+        int(g["left_above_bottom_h"])
+        if extend_left and g.get("left_above_bottom_h") is not None
+        else (max(0, left_full_h - bottom_h - gap) if extend_left else left_full_h)
+    )
+    right_h = (
+        int(g["right_above_bottom_h"])
+        if extend_right and g.get("right_above_bottom_h") is not None
+        else (max(0, right_full_h - bottom_h - gap) if extend_right else right_full_h)
+    )
 
+    if u_layout == "full_bottom":
+        bottom_w = int(g.get("bottom_full_w") or (bottom_center_w + left_w + right_w + 2 * gap))
+    elif u_layout == "left_bottom":
+        bottom_w = int(g.get("bottom_with_left_w") or (bottom_center_w + left_w + gap))
+    elif u_layout == "right_bottom":
+        bottom_w = int(g.get("bottom_with_right_w") or (bottom_center_w + right_w + gap))
+    else:
+        bottom_w = bottom_center_w
 
-def _normalize_bottom_spans_12col(widgets: List[WidgetSpec]) -> None:
-    """
-    Preserve the LLM's chosen `col_span` proportions across `bottom_middle`, scaling
-    proportionally ONLY if the LLM's values do not already sum to 12.
-    """
-    if not widgets:
-        return
-    if len(widgets) == 1:
-        widgets[0].col_span = 12
-        return
-    raws = [max(1, int(w.col_span or 4)) for w in widgets]
-    if sum(raws) == 12:
-        for w, r in zip(widgets, raws):
-            w.col_span = r
-        return
-    total = sum(raws) or len(widgets)
-    assigned = 0
-    for idx, (w, r) in enumerate(zip(widgets, raws)):
-        if idx == len(widgets) - 1:
-            w.col_span = max(1, 12 - assigned)
-        else:
-            s = max(2, min(10, int(round(12 * (r / total)))))
-            w.col_span = s
-            assigned += s
+    return {
+        "left": {"width_px": left_w, "height_px": left_h, "gap_px": gap},
+        "right": {"width_px": right_w, "height_px": right_h, "gap_px": gap},
+        "bottom": {"width_px": bottom_w, "height_px": bottom_h, "gap_px": gap},
+    }
 
 
 def _available_tool_modes_for_workspace(
@@ -313,23 +573,19 @@ def _ground_tool_config(
     active_file: Dict[str, Any],
     used_tool_modes: set[str],
     has_temporal: bool = False,
-    variation_offset: int = 0,
 ) -> None:
     """
-    Ensure every `ToolWorkbench` widget has a task-relevant `tool_mode`, valid GeoTIFF
-    layer filenames, real p02..p98 threshold bounds, and descriptive labels.
+    Ground `ToolWorkbench` layer filenames and numeric slider bounds to real
+    workspace rasters without overwriting the LLM's declarative tool intent,
+    placement, or sizing.
     """
     cont_rasters = [s for s in sibling_rasters if not s.get("categorical")]
     cat_rasters = [s for s in sibling_rasters if s.get("categorical")]
     all_rasters = sibling_rasters or ([active_file] if active_file.get("file_name") else [])
 
     allowed_modes = _available_tool_modes_for_workspace(all_rasters, has_temporal)
-    if variation_offset and len(allowed_modes) > 1:
-        shift_m = variation_offset % len(allowed_modes)
-        allowed_modes = allowed_modes[shift_m:] + allowed_modes[:shift_m]
     tc = w.tool_config or ToolConfigSpec()
 
-    # If the chosen tool_mode is invalid for this workspace's data or already used, pick the best valid unused mode
     if tc.tool_mode not in allowed_modes or tc.tool_mode in used_tool_modes:
         picked = next((m for m in allowed_modes if m not in used_tool_modes), allowed_modes[0])
         tc.tool_mode = picked
@@ -342,12 +598,19 @@ def _ground_tool_config(
     primary_cont = cont_rasters[0] if cont_rasters else (all_rasters[0] if all_rasters else active_file)
     primary_cat = cat_rasters[0] if cat_rasters else (all_rasters[-1] if all_rasters else active_file)
 
-    # For continuous-only tools, force target_layer to a continuous raster if available
     if tc.tool_mode in ("threshold_mask", "spatial_autocorr_lisa", "hotspot_gi", "transect_profile", "zonal_stats") and cont_names:
         if tc.target_layer not in cont_names:
             tc.target_layer = str(primary_cont.get("file_name") or "")
     elif tc.target_layer not in valid_names:
         tc.target_layer = str((all_rasters[0] if all_rasters else active_file).get("file_name") or "layer.tif")
+
+    # Also ground declarative_tool target/secondary layers if hallucinated
+    if tc.declarative_tool is not None and valid_names:
+        if tc.declarative_tool.target_layer not in valid_names:
+            tc.declarative_tool.target_layer = tc.target_layer
+        if tc.declarative_tool.secondary_layer and tc.declarative_tool.secondary_layer not in valid_names:
+            other = next((s.get("file_name") for s in all_rasters if s.get("file_name") != tc.declarative_tool.target_layer), "")
+            tc.declarative_tool.secondary_layer = str(other or "")
 
     target_meta = next((s for s in all_rasters if s.get("file_name") == tc.target_layer), primary_cont)
     target_title = str(target_meta.get("title") or tc.target_layer)
@@ -366,111 +629,196 @@ def _ground_tool_config(
     if not (p02 <= tc.threshold_default <= p98):
         tc.threshold_default = round(med, 4)
     tc.threshold_step = step
-    tc.unit = str(target_meta.get("unit") or active_file.get("unit") or "")
+    tc.unit = str(tc.unit or target_meta.get("unit") or active_file.get("unit") or "")
 
     if tc.tool_mode == "layer_diff":
-        # Pick earliest vs latest or two distinct sibling rasters
-        non_transition = [
-            s for s in all_rasters
-            if not any(k in str(s.get("file_name", "")).lower() for k in ("transition", "change", "diff"))
-        ]
-        pool = non_transition if len(non_transition) >= 2 else all_rasters
-        if tc.target_layer not in {s.get("file_name") for s in pool}:
-            tc.target_layer = str(pool[0].get("file_name") or tc.target_layer)
         if tc.compare_layer not in valid_names or tc.compare_layer == tc.target_layer:
-            other = next((s for s in reversed(pool) if s.get("file_name") != tc.target_layer), pool[-1])
+            other = next((s for s in reversed(all_rasters) if s.get("file_name") != tc.target_layer), all_rasters[-1] if all_rasters else active_file)
             tc.compare_layer = str(other.get("file_name") or tc.target_layer)
-        tc.parameter_label = "Baseline vs. Comparison Layer"
-        tc.button_label = "Compute Layer Change Matrix"
-        if not w.subtitle:
-            w.subtitle = f"Quantify area gain, loss, and transitions between {tc.target_layer} and {tc.compare_layer}"
-
     elif tc.tool_mode == "zonal_stats":
         if cat_names and tc.compare_layer not in cat_names:
             tc.compare_layer = str(primary_cat.get("file_name") or "")
-        tc.parameter_label = "Continuous Layer × Categorical Zone Layer"
-        tc.button_label = "Compute Zonal Breakdown"
-        if not w.subtitle:
-            w.subtitle = f"Cross-tabulate {target_title} across zones in {tc.compare_layer}"
-
-    elif tc.tool_mode == "spatial_autocorr_lisa":
-        tc.parameter_label = "Local Moran's I Significance (α)"
-        tc.button_label = "Detect LISA Hotspot/Coldspot Clusters"
-        if not w.subtitle:
-            w.subtitle = f"199-permutation Local Moran's I spatial clustering on {target_title}"
-
-    elif tc.tool_mode == "hotspot_gi":
-        tc.percentile_default = max(80.0, min(99.0, float(tc.percentile_default or 95.0)))
-        tc.parameter_label = "Extreme Tail Percentile Cutoff (%)"
-        tc.button_label = "Extract Spatial Hotspot Clusters"
-        if not w.subtitle:
-            w.subtitle = f"Isolate contiguous extreme clusters above p{int(tc.percentile_default)} in {target_title}"
-
-    elif tc.tool_mode == "transect_profile":
-        tc.parameter_label = "Cross-Section Orientation"
-        tc.button_label = "Sample Cross-Section Profile"
-        if not w.subtitle:
-            w.subtitle = f"Sample physical values along a geodesic transect across {target_title}"
-
-    elif tc.tool_mode == "temporal_anomaly":
-        tc.parameter_label = "Multi-Date Z-Score Anomaly Detector"
-        tc.button_label = "Analyze Temporal Velocity & Shocks"
-        if not w.subtitle:
-            w.subtitle = "Identify statistically significant anomaly dates (|z| ≥ 1.4σ) and annual change velocity"
-
-    elif tc.tool_mode == "pixel_probe":
-        tc.parameter_label = "Geographic Coordinate Stack Probe"
-        tc.button_label = "Sample All Workspace Rasters"
-        if not w.subtitle:
-            w.subtitle = "Compare exact physical measurements across all workspace layers at target coordinates"
-
     elif tc.tool_mode == "band_math":
         alias = re.sub(r"[^a-zA-Z0-9_]", "_", Path(tc.target_layer).stem)
-        if not tc.expression or tc.expression.strip() == "":
+        if not tc.expression or not tc.expression.strip():
             tc.expression = f"{alias} > {tc.threshold_default}"
         else:
             tc.expression = normalize_expression(tc.expression, [alias])
-        tc.parameter_label = f"Raster Expression (alias: {alias})"
-        tc.button_label = "Evaluate Formula on 3D Globe"
-        if not w.subtitle:
-            w.subtitle = f"Evaluate custom raster algebra on {tc.target_layer} and project mask onto globe"
-
-    else:
-        # threshold_mask
+    elif tc.tool_mode == "threshold_mask":
         alias = re.sub(r"[^a-zA-Z0-9_]", "_", Path(tc.target_layer).stem)
-        tc.expression = f"{alias} >= {tc.threshold_default}"
-        u_str = f" ({tc.unit})" if tc.unit else ""
-        tc.parameter_label = f"Minimum {target_title} Cutoff{u_str}"
-        tc.button_label = "Apply Threshold Mask to Globe"
-        if not w.subtitle:
-            w.subtitle = f"Filter {target_title} above threshold to measure physical area, share, and volume"
+        if not tc.expression:
+            tc.expression = f"{alias} >= {tc.threshold_default}"
+        if not tc.parameter_label or tc.parameter_label == "Threshold Cutoff":
+            u_str = f" ({tc.unit})" if tc.unit else ""
+            tc.parameter_label = f"Minimum {target_title} Cutoff{u_str}"
 
     w.tool_config = tc
     w.data_path = "/active_file/primary_chart_data"
     w.scope = "active_file"
 
 
-def validate_and_balance_plan(
+def _plan_structural_signature(plan: DashboardPlan) -> Dict[str, Any]:
+    """Capture structural arrangement for regeneration novelty checks."""
+    return {
+        "u_layout": plan.u_layout,
+        "placements": [
+            (w.side, w.widget_type, w.data_path, int(w.span))
+            for w in sorted(plan.widgets, key=lambda x: (x.side, x.order))
+        ],
+    }
+
+
+def _plans_are_too_similar(new_plan: DashboardPlan, prev_plan: DashboardPlan, manifest_len: int) -> bool:
+    """
+    Check if a regenerated plan is too similar to the previous plan
+    when the workspace has enough datasets/options to allow genuine variation.
+    Requires a different U-shape corner ownership (`u_layout`) OR substantial
+    change in side placements and widget types.
+    """
+    if manifest_len < 3:
+        return False
+    sig_new = _plan_structural_signature(new_plan)
+    sig_prev = _plan_structural_signature(prev_plan)
+    if sig_new == sig_prev:
+        return True
+    # Require a different u_layout on regenerate so the U-shape geometry visibly changes!
+    if sig_new["u_layout"] == sig_prev["u_layout"]:
+        return True
+    # Also ensure side + widget_type + data_path placements changed meaningfully
+    set_new = {(w.side, w.widget_type, w.data_path) for w in new_plan.widgets}
+    set_prev = {(w.side, w.widget_type, w.data_path) for w in prev_plan.widgets}
+    if not set_new or not set_prev:
+        return False
+    overlap = len(set_new & set_prev) / max(len(set_new), len(set_prev))
+    return overlap >= 0.65
+
+
+def _allocate_arm_pixels(
+    plan: DashboardPlan,
+    u_geometry: Optional[Dict[str, Any]],
+) -> List[str]:
+    """
+    Compute exact allocated pixel boxes (`allocated_width_px`, `allocated_height_px`)
+    for every widget along each occupied side without mutating `u_layout` or
+    dropping/reordering widgets. Returns a list of geometry violation messages
+    if any widget falls below its `WIDGET_REQUIREMENTS_CATALOG` minimum dimensions.
+    """
+    arms = compute_u_arm_dimensions(u_geometry, plan.u_layout)
+    geom_errors: List[str] = []
+
+    for side_name, side_widgets in (("left", plan.left), ("right", plan.right), ("bottom", plan.bottom_middle)):
+        if not side_widgets:
+            continue
+        arm = arms[side_name]
+        arm_w = arm["width_px"]
+        arm_h = arm["height_px"]
+        gap = arm["gap_px"]
+        n = len(side_widgets)
+
+        # Normalize spans proportionally to sum to 12 while preserving exact LLM ratios
+        raw_spans = [max(1, int(w.span or 6)) for w in side_widgets]
+        tot_span = sum(raw_spans) or n
+        norm_spans: List[int] = []
+        if tot_span == 12:
+            norm_spans = raw_spans
+        elif n == 1:
+            norm_spans = [12]
+        else:
+            assigned = 0
+            for idx, r in enumerate(raw_spans):
+                if idx == n - 1:
+                    norm_spans.append(max(1, 12 - assigned))
+                else:
+                    v = max(2, min(10, int(round(12 * (r / tot_span)))))
+                    norm_spans.append(v)
+                    assigned += v
+
+        for idx, (w, sp) in enumerate(zip(side_widgets, norm_spans)):
+            w.order = idx
+            w.span = sp
+            cat = WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {})
+            min_w = int(cat.get("min_w") or 210)
+            min_h = int(cat.get("min_h") or 155)
+            w.min_height_px = min_h
+
+            if side_name == "bottom":
+                w.col_span = sp
+                w.row_span = 12
+                w.height_tier = "md"
+                usable_w = max(0, arm_w - gap * max(0, n - 1))
+                alloc_w = int(round(usable_w * (sp / 12.0)))
+                alloc_h = arm_h
+            else:
+                w.row_span = sp
+                w.col_span = 2
+                w.height_tier = "lg" if sp >= 7 else ("sm" if sp <= 4 else "md")
+                alloc_w = arm_w
+                # Auto-sized compact widgets (e.g. KpiSparkStrip) take their natural height (~140px)
+                # and leave the remaining vertical wing space for flex charts!
+                usable_h = max(0, arm_h - gap * max(0, n - 1))
+                auto_indices = [
+                    i for i, sw in enumerate(side_widgets)
+                    if WIDGET_REQUIREMENTS_CATALOG.get(sw.widget_type, {}).get("natural_size_mode") == "auto"
+                ]
+                auto_total_h = sum(
+                    int(WIDGET_REQUIREMENTS_CATALOG.get(side_widgets[i].widget_type, {}).get("preferred_h") or 140)
+                    for i in auto_indices
+                )
+                flex_span_sum = sum(
+                    norm_spans[i] for i in range(n) if i not in auto_indices
+                )
+                if idx in auto_indices:
+                    alloc_h = int(cat.get("preferred_h") or 140)
+                else:
+                    rem_h = max(0, usable_h - auto_total_h)
+                    prop_h = int(round(rem_h * (sp / max(1, flex_span_sum))))
+                    # Left and right wings scroll vertically when needed, so never crush a chart below its readable min_h
+                    alloc_h = max(min_h, prop_h) if arm_h >= min_h else prop_h
+
+            w.allocated_width_px = alloc_w
+            w.allocated_height_px = alloc_h
+
+            # Check hard readability minimums (allow a small 12px tolerance for rounding)
+            if alloc_w < (min_w - 12):
+                geom_errors.append(
+                    f"Widget '{w.id}' ({w.widget_type}) on '{side_name}' gets {alloc_w}px width, "
+                    f"which is below its minimum {min_w}px (side '{side_name}' has {arm_w}px total width across {n} widgets)."
+                )
+            if alloc_h < (min_h - 12):
+                geom_errors.append(
+                    f"Widget '{w.id}' ({w.widget_type}) on '{side_name}' gets {alloc_h}px height, "
+                    f"which is below its minimum {min_h}px (side '{side_name}' has {arm_h}px usable height across {n} widgets; "
+                    f"reduce widgets on '{side_name}', increase its span, or move it to another side)."
+                )
+
+    return geom_errors
+
+
+def validate_unified_plan(
     plan: DashboardPlan,
     evidence: Dict[str, Any],
-    variation_offset: int = 0,
-) -> DashboardPlan:
+    u_geometry: Optional[Dict[str, Any]] = None,
+    previous_plan: Optional[DashboardPlan] = None,
+    repair_minor_issues: bool = False,
+) -> Tuple[DashboardPlan, List[str]]:
     """
-    Pre-flight gate that:
-    1. Verifies every widget's `data_path` against `evidence['dataset_manifest']`
-       and guarantees strictly 1 chart widget per `data_path` (zero duplicate charts).
-    2. Caps `KpiSparkStrip` to at most 1 widget so scientific charts & tools dominate.
-    3. Grounds every `ToolWorkbench` in task-relevant tool modes and real raster stats.
-    4. Guarantees all 3 regions (`left`, `right`, `bottom_middle`) have at least 2
-       widgets each and that their column spans fill 100% of each region cleanly.
-    """
-    raw_manifest: List[Dict[str, Any]] = list(evidence.get("dataset_manifest") or [])
-    if variation_offset and len(raw_manifest) > 2:
-        shift = variation_offset % len(raw_manifest)
-        manifest = raw_manifest[shift:] + raw_manifest[:shift]
-    else:
-        manifest = raw_manifest
+    Pure constraint validator for the unified U-shaped dashboard plan.
 
+    Checks:
+    1. Non-empty widget list (at least 2 widgets total).
+    2. Valid `data_path` against `evidence['dataset_manifest']` and compatible `widget_type`.
+    3. No duplicate `data_path` across non-tool widgets.
+    4. Exact U-shape geometry feasibility against `WIDGET_REQUIREMENTS_CATALOG`.
+    5. On regeneration (`previous_plan` provided), checks that the new layout is genuinely
+       different when alternatives exist.
+
+    NEVER silently downgrades `u_layout`, NEVER overrides valid LLM widget types,
+    and NEVER forces widget types onto specific sides.
+
+    When `repair_minor_issues=True` (used only after corrective LLM retries are exhausted),
+    repairs invalid data paths and grounds tool configs so the UI can still render safely.
+    """
+    manifest: List[Dict[str, Any]] = list(evidence.get("dataset_manifest") or [])
     sibling_rasters: List[Dict[str, Any]] = evidence.get("sibling_rasters") or []
     active_file: Dict[str, Any] = (evidence.get("data_model") or {}).get("active_file") or {}
     timeline = evidence.get("enriched_timeline") or {}
@@ -479,51 +827,29 @@ def validate_and_balance_plan(
     )
 
     valid_paths: Dict[str, Dict[str, Any]] = {m["dataPath"]: m for m in manifest if m.get("dataPath")}
+    errors: List[str] = []
+
+    if len(plan.widgets) < 2:
+        errors.append("Plan must contain at least 2 widgets distributed across the U-shaped space.")
+
     used_paths: set[str] = set()
     used_tool_modes: set[str] = set()
-    kpi_count = 0
-    donut_count = 0
+    seen_ids: set[str] = set()
 
-    all_regions: List[List[WidgetSpec]] = [plan.left, plan.right, plan.bottom_middle]
+    for idx, w in enumerate(plan.widgets):
+        clean_id = re.sub(r"[^a-zA-Z0-9_]", "_", w.id or f"w_{idx}")
+        if clean_id in seen_ids:
+            clean_id = f"{clean_id}_{idx}"
+        w.id = clean_id
+        seen_ids.add(clean_id)
 
-    for region_list in all_regions:
-        for idx, w in enumerate(region_list):
-            w.id = re.sub(r"[^a-zA-Z0-9_]", "_", w.id or f"w_{idx}")
+        if w.widget_type == "ToolWorkbench":
+            _ground_tool_config(w, sibling_rasters, active_file, used_tool_modes, has_temporal)
+            continue
 
-            # Cap KpiSparkStrip at 1 across the entire dashboard
-            if w.widget_type == "KpiSparkStrip":
-                kpi_count += 1
-                if kpi_count > 1:
-                    w.widget_type = "RankedBarChart"
-
-            # Prevent multiple DonutBreakdown cards cluttering the dashboard (convert second category chart to RankedBarChart)
-            if w.widget_type == "DonutBreakdown" or (
-                w.widget_type == "DistributionPlot"
-                and w.data_path == "/active_file/primary_chart_data"
-                and active_file.get("is_categorical")
-            ):
-                donut_count += 1
-                if donut_count > 1 and w.widget_type == "DonutBreakdown":
-                    w.widget_type = "RankedBarChart"
-
-            if w.widget_type == "ToolWorkbench":
-                _ground_tool_config(w, sibling_rasters, active_file, used_tool_modes, has_temporal, variation_offset)
-                continue
-
-            m_entry = valid_paths.get(w.data_path)
-            if m_entry and variation_offset > 0 and len(m_entry.get("compatibleWidgets") or []) > 1:
-                compat_w = m_entry["compatibleWidgets"]
-                alt_w = compat_w[variation_offset % len(compat_w)]
-                if not (alt_w == "DonutBreakdown" and donut_count >= 1):
-                    w.widget_type = alt_w
-
-            is_compatible = (
-                m_entry is not None
-                and w.widget_type in (m_entry.get("compatibleWidgets") or [])
-                and w.data_path not in used_paths
-            )
-
-            if not is_compatible:
+        m_entry = valid_paths.get(w.data_path)
+        if m_entry is None:
+            if repair_minor_issues:
                 replacement = next(
                     (
                         m for m in manifest
@@ -531,221 +857,131 @@ def validate_and_balance_plan(
                         and m["dataPath"] not in used_paths
                     ),
                     None,
+                ) or next(
+                    (m for m in manifest if m.get("compatibleWidgets") and m["dataPath"] not in used_paths),
+                    None,
                 )
                 if replacement:
                     w.data_path = replacement["dataPath"]
-                    w.scope = "active_file" if replacement.get("scope") == "active_file" else "task"
-                    w.title = str(replacement.get("title") or w.title)
+                    if w.widget_type not in (replacement.get("compatibleWidgets") or []):
+                        w.widget_type = replacement["compatibleWidgets"][0]
+                    w.scope = "active_file" if w.data_path.startswith("/active_file") else "task"
+                    used_paths.add(w.data_path)
                 else:
-                    any_unused = next(
-                        (
-                            m for m in manifest
-                            if m.get("compatibleWidgets")
-                            and m["compatibleWidgets"][0] != "KpiSparkStrip"
-                            and m["dataPath"] not in used_paths
-                        ),
-                        None,
-                    )
-                    if any_unused:
-                        compat_list = any_unused["compatibleWidgets"]
-                        chosen_w = compat_list[variation_offset % len(compat_list)]
-                        if chosen_w == "DonutBreakdown" and donut_count >= 1 and "RankedBarChart" in compat_list:
-                            chosen_w = "RankedBarChart"
-                        w.widget_type = chosen_w
-                        w.data_path = any_unused["dataPath"]
-                        w.scope = "active_file" if any_unused.get("scope") == "active_file" else "task"
-                        w.title = str(any_unused.get("title") or w.title)
-                    else:
-                        w.widget_type = "ToolWorkbench"
-                        _ground_tool_config(w, sibling_rasters, active_file, used_tool_modes, has_temporal, variation_offset)
-                        w.title = f"{w.tool_config.parameter_label}"  # type: ignore[union-attr]
-                        continue
+                    w.widget_type = "ToolWorkbench"
+                    _ground_tool_config(w, sibling_rasters, active_file, used_tool_modes, has_temporal)
+                continue
+            errors.append(
+                f"Widget '{w.id}' references unknown data_path '{w.data_path}'. "
+                f"Must be one of: {list(valid_paths.keys())}."
+            )
+            continue
 
+        compat = m_entry.get("compatibleWidgets") or []
+        if w.widget_type not in compat:
+            if repair_minor_issues and compat:
+                w.widget_type = compat[0]
+            else:
+                errors.append(
+                    f"Widget '{w.id}' uses '{w.widget_type}' which is incompatible with '{w.data_path}'. "
+                    f"Compatible widget types: {compat}."
+                )
+
+        if w.data_path in used_paths:
+            if repair_minor_issues:
+                alt_entry = next(
+                    (
+                        m for m in manifest
+                        if m.get("compatibleWidgets")
+                        and m["dataPath"] not in used_paths
+                        and m["compatibleWidgets"][0] != "KpiSparkStrip"
+                    ),
+                    None,
+                )
+                if alt_entry:
+                    w.data_path = alt_entry["dataPath"]
+                    w.widget_type = alt_entry["compatibleWidgets"][0]
+                    w.scope = "active_file" if w.data_path.startswith("/active_file") else "task"
+                    used_paths.add(w.data_path)
+                else:
+                    w.widget_type = "ToolWorkbench"
+                    _ground_tool_config(w, sibling_rasters, active_file, used_tool_modes, has_temporal)
+                    continue
+            else:
+                errors.append(
+                    f"Duplicate data_path '{w.data_path}' used by widget '{w.id}'. Each dataset may be bound at most once."
+                )
+        else:
             used_paths.add(w.data_path)
-            w.scope = "active_file" if w.data_path.startswith("/active_file") else "task"
 
-    # Ensure at least one TemporalAnimationPlayer is present ONLY if the LLM omitted /task/timeline completely
-    if "/task/timeline" in valid_paths and not any(
-        w.widget_type == "TemporalAnimationPlayer"
-        for w in (plan.left + plan.right + plan.bottom_middle)
-    ):
-        tl_meta = valid_paths["/task/timeline"]
-        tl_widget = WidgetSpec(
-            id="w_temporal_player",
-            widget_type="TemporalAnimationPlayer",
-            title=str(tl_meta.get("title") or "Multi-Date Temporal Playback"),
-            subtitle="Interactive date animation synchronized with the 3D globe",
-            scope="task",
-            data_path="/task/timeline",
-            col_span=7,
-            row_span=6,
-            height_tier="md",
-        )
-        used_paths.add("/task/timeline")
-        plan.bottom_middle.insert(0, tl_widget)
+        w.scope = "active_file" if w.data_path.startswith("/active_file") else "task"
 
-    def _make_filler_widget(seq_n: int, preferred_tier: Literal["sm", "md", "lg"] = "md") -> WidgetSpec:
-        unused_candidates = [
-            m for m in manifest
-            if m.get("compatibleWidgets")
-            and m["compatibleWidgets"][0] != "KpiSparkStrip"
-            and m["dataPath"] not in used_paths
-        ]
-        unused_m = (
-            unused_candidates[(seq_n + variation_offset) % len(unused_candidates)]
-            if unused_candidates
-            else None
-        )
-        if unused_m:
-            compat = unused_m["compatibleWidgets"]
-            w_type = compat[(seq_n + variation_offset) % len(compat)]
-            d_path = unused_m["dataPath"]
-            used_paths.add(d_path)
-            return WidgetSpec(
-                id=f"w_auto_{seq_n}",
-                widget_type=w_type,
-                title=str(unused_m.get("title") or "Scientific Analysis"),
-                subtitle=str(unused_m.get("description") or unused_m.get("unit") or ""),
-                scope="active_file" if d_path.startswith("/active_file") else "task",
-                data_path=d_path,
-                col_span=2,
-                height_tier=preferred_tier,
+    # Quality checks (strictly during LLM validation so the LLM self-corrects via retry)
+    if not repair_minor_issues:
+        # 1. Require at least 1 interactive ToolWorkbench when workspace has rasters
+        if sibling_rasters and not any(w.widget_type == "ToolWorkbench" for w in plan.widgets):
+            errors.append(
+                "Plan must include at least 1 interactive 'ToolWorkbench' widget with a task-specific declarative_tool."
             )
-        w_tool = WidgetSpec(
-            id=f"w_tool_{seq_n}",
-            widget_type="ToolWorkbench",
-            title="Interactive Geospatial Analyzer",
-            subtitle="",
-            scope="active_file",
-            data_path="/active_file/primary_chart_data",
-            col_span=2,
-            height_tier="sm",
-        )
-        _ground_tool_config(w_tool, sibling_rasters, active_file, used_tool_modes, has_temporal, variation_offset)
-        w_tool.title = w_tool.tool_config.parameter_label  # type: ignore[union-attr]
-        return w_tool
+        # 2. Enforce global chart-type diversity across the ENTIRE dashboard (no duplicate DistributionPlot, DonutBreakdown, TimeSeriesPlot, etc.)
+        used_types: Dict[str, str] = {}
+        all_manifest_types = {
+            wt for m in manifest for wt in (m.get("compatibleWidgets") or [])
+        }
+        for w in plan.widgets:
+            if w.widget_type == "ToolWorkbench":
+                continue
+            if w.widget_type in used_types:
+                unused_types = sorted(
+                    t for t in all_manifest_types
+                    if t not in used_types and t != w.widget_type
+                )
+                if unused_types:
+                    errors.append(
+                        f"Duplicate chart widget_type '{w.widget_type}' used by '{used_types[w.widget_type]}' and '{w.id}'. "
+                        f"Each chart type may appear AT MOST ONCE across the dashboard. "
+                        f"Replace '{w.id}' using one of the unused chart types available in DatasetManifest: {unused_types}."
+                    )
+            else:
+                used_types[w.widget_type] = w.id
 
-    # Dynamically budget the continuous U-shape perimeter from its live DOM pixel dimensions (`viewport_budgets`)
-    budgets: Dict[str, Any] = evidence.get("viewport_budgets") or {}
-    left_avail_w = int(budgets.get("left_w") or 320)
-    left_full_h = int(budgets.get("left_h") or 780)
-    right_avail_w = int(budgets.get("right_w") or 320)
-    right_full_h = int(budgets.get("right_h") or 430)
-    center_bottom_w = int(budgets.get("bottom_w") or 780)
-    bottom_avail_h = int(budgets.get("bottom_h") or 224)
+    # Allocate pixel geometry & check readability minimums
+    geom = u_geometry or evidence.get("u_geometry") or evidence.get("viewport_budgets")
+    geom_errors = _allocate_arm_pixels(plan, geom)
+    if not repair_minor_issues:
+        errors.extend(geom_errors)
 
-    u_modes: List[Literal["left_bottom", "pillars", "full_bottom", "right_bottom"]] = [
-        "left_bottom",
-        "pillars",
-        "full_bottom",
-        "right_bottom",
-    ]
-    if plan.u_layout not in u_modes:
-        plan.u_layout = "left_bottom"
+    # On Regenerate, verify genuine structural variation when alternatives exist
+    if previous_plan is not None and not repair_minor_issues:
+        if _plans_are_too_similar(plan, previous_plan, len(manifest)):
+            errors.append(
+                "Regenerated layout is too similar to the previous dashboard. "
+                "Produce a meaningfully different internal arrangement: vary widget sides (left/right/bottom), "
+                "corner ownership (u_layout), widget spans/sizes, and compatible chart types."
+            )
 
-    # Preserve the LLM's chosen u_layout as long as the right wing has >= 220px above the bottom base
-    can_extend_right = (right_full_h - bottom_avail_h - 10) >= 220
-    if plan.u_layout in ("full_bottom", "right_bottom") and not can_extend_right:
-        plan.u_layout = "left_bottom" if plan.u_layout == "full_bottom" else "pillars"
+    return plan, errors
 
-    extend_left = plan.u_layout in ("full_bottom", "left_bottom")
-    extend_right = plan.u_layout in ("full_bottom", "right_bottom")
 
-    left_avail_h = (left_full_h - bottom_avail_h - 10) if extend_left else left_full_h
-    right_avail_h = (right_full_h - bottom_avail_h - 10) if extend_right else right_full_h
-    bottom_avail_w = (
-        center_bottom_w
-        + ((left_avail_w + 10) if extend_left else 0)
-        + ((right_avail_w + 10) if extend_right else 0)
+def validate_and_balance_plan(
+    plan: DashboardPlan,
+    evidence: Dict[str, Any],
+    variation_offset: int = 0,
+) -> DashboardPlan:
+    """
+    Backward-compatible entry point that validates and allocates pixels on the
+    unified plan with safe minor-issue repair enabled (no forced downgrades or
+    forced widget-to-side rules).
+    """
+    del variation_offset  # No longer used for deterministic overrides
+    validated, _ = validate_unified_plan(
+        plan,
+        evidence,
+        u_geometry=evidence.get("u_geometry") or evidence.get("viewport_budgets"),
+        previous_plan=None,
+        repair_minor_issues=True,
     )
-
-    def _normalize_vertical_row_spans_12(
-        region_widgets: List[WidgetSpec],
-        avail_h: int,
-        avail_w: int,
-    ) -> None:
-        if not region_widgets:
-            return
-        gap = 10
-        n = len(region_widgets)
-        raws = [max(1, int(w.row_span or 6)) for w in region_widgets]
-        if sum(raws) != 12:
-            if n == 1:
-                raws = [12]
-            else:
-                tot = sum(raws) or n
-                assigned_r = 0
-                norm_r: List[int] = []
-                for idx, r in enumerate(raws):
-                    if idx == n - 1:
-                        norm_r.append(max(2, 12 - assigned_r))
-                    else:
-                        v = max(2, min(10, int(round(12 * (r / tot)))))
-                        norm_r.append(v)
-                        assigned_r += v
-                raws = norm_r
-
-        usable_h = max(180 * n, avail_h - gap * max(0, n - 1))
-        assigned_sum = 0
-        for idx, (w, r_span) in enumerate(zip(region_widgets, raws)):
-            w.row_span = r_span
-            w.allocated_width_px = avail_w
-            w.height_tier = "lg" if r_span >= 7 else ("sm" if r_span <= 4 else "md")
-            if idx == n - 1:
-                w.allocated_height_px = max(160, usable_h - assigned_sum)
-            else:
-                h_px = max(160, int(round(usable_h * (r_span / 12.0))))
-                w.allocated_height_px = h_px
-                assigned_sum += h_px
-
-    # Only fill a region if the LLM left it completely empty (0 widgets)
-    seq = 100
-    for target_region in (plan.left, plan.right, plan.bottom_middle):
-        if len(target_region) == 0:
-            seq += 1
-            target_region.append(_make_filler_widget(seq, preferred_tier="md"))
-
-    # Compute exact allocated pixel heights directly from the LLM's row_span choices
-    _normalize_vertical_row_spans_12(plan.left, left_avail_h, left_avail_w)
-    _normalize_vertical_row_spans_12(plan.right, right_avail_h, right_avail_w)
-
-    # Ensure at least 1 interactive 3D Globe Tool is present across the dashboard
-    all_widgets = plan.left + plan.right + plan.bottom_middle
-    if not any(w.widget_type == "ToolWorkbench" for w in all_widgets):
-        target_reg = plan.right if plan.right else plan.bottom_middle
-        if target_reg:
-            seq += 1
-            w_t = WidgetSpec(
-                id=f"w_tool_req_{seq}",
-                widget_type="ToolWorkbench",
-                title="Interactive Geospatial Analyzer",
-                subtitle="",
-                scope="active_file",
-                data_path="/active_file/primary_chart_data",
-                col_span=target_reg[-1].col_span,
-                row_span=target_reg[-1].row_span,
-                height_tier="sm",
-                allocated_height_px=target_reg[-1].allocated_height_px,
-                allocated_width_px=target_reg[-1].allocated_width_px,
-            )
-            _ground_tool_config(w_t, sibling_rasters, active_file, used_tool_modes, has_temporal, variation_offset)
-            w_t.title = w_t.tool_config.parameter_label  # type: ignore[union-attr]
-            target_reg[-1] = w_t
-
-    for w in (plan.left + plan.right + plan.bottom_middle):
-        if w.height_tier not in ("sm", "md", "lg"):
-            w.height_tier = "md"
-
-    _normalize_column_spans_2col(plan.left)
-    _normalize_column_spans_2col(plan.right)
-    _normalize_bottom_spans_12col(plan.bottom_middle)
-
-    usable_bottom_w = max(300, bottom_avail_w - 10 * max(0, len(plan.bottom_middle) - 1))
-    for w in plan.bottom_middle:
-        w.allocated_height_px = bottom_avail_h
-        w.allocated_width_px = max(240, int(round(usable_bottom_w * (w.col_span / 12.0))))
-
-    return plan
+    return validated
 
 
 def compile_plan_to_a2ui_messages(
@@ -753,9 +989,10 @@ def compile_plan_to_a2ui_messages(
     data_model: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     """
-    Compile the validated `DashboardPlan` and `data_model` into official A2UI v0.9
-    protocol messages (`createSurface`, `updateDataModel`, `updateComponents`) for
-    the 3 regions around the 3D globe: `region-left`, `region-right`, `region-bottom`.
+    Compile the validated unified `DashboardPlan` and `data_model` into official
+    A2UI v0.9 protocol messages (`createSurface`, `updateDataModel`, `updateComponents`)
+    for the 3 physical sides of the U-shaped canvas (`region-left`, `region-right`,
+    `region-bottom`).
     """
     messages: List[Dict[str, Any]] = []
     meta_block = {
@@ -794,6 +1031,20 @@ def compile_plan_to_a2ui_messages(
         })
 
         child_ids = [f"{surface_id}_{w.id}" for w in widgets]
+        track_weights = [max(1, int(w.span or 6)) for w in widgets]
+        min_heights = [
+            int(w.min_height_px or WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {}).get("min_h") or 155)
+            for w in widgets
+        ]
+        track_modes = [
+            "auto"
+            if (
+                region_key != "bottom_middle"
+                and WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {}).get("natural_size_mode") == "auto"
+            )
+            else "fr"
+            for w in widgets
+        ]
         comp_nodes: List[Dict[str, Any]] = [
             {
                 "id": "root",
@@ -801,9 +1052,13 @@ def compile_plan_to_a2ui_messages(
                 "children": child_ids,
                 "region": region_key,
                 "domainTheme": plan.domain_theme,
+                "trackWeights": track_weights,
+                "minHeights": min_heights,
+                "trackModes": track_modes,
             }
         ]
         for w, cid in zip(widgets, child_ids):
+            cat = WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {})
             node: Dict[str, Any] = {
                 "id": cid,
                 "component": w.widget_type,
@@ -812,9 +1067,13 @@ def compile_plan_to_a2ui_messages(
                 "subtitle": w.subtitle,
                 "scope": w.scope,
                 "dataPath": w.data_path,
+                "side": w.side,
+                "span": w.span,
                 "colSpan": w.col_span,
                 "rowSpan": w.row_span,
                 "heightTier": w.height_tier,
+                "minHeightPx": int(w.min_height_px or cat.get("min_h") or 160),
+                "aspectPreference": str(cat.get("aspect_preference") or "flexible"),
                 "allocatedHeightPx": w.allocated_height_px,
                 "allocatedWidthPx": w.allocated_width_px,
                 "domainTheme": plan.domain_theme,

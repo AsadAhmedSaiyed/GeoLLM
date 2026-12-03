@@ -21,10 +21,13 @@ from harness.dashboard_schema import (
     SURFACE_BOTTOM,
     SURFACE_LEFT,
     SURFACE_RIGHT,
+    WIDGET_REQUIREMENTS_CATALOG,
     DashboardPlan,
     WidgetSpec,
     compile_plan_to_a2ui_messages,
+    compute_u_arm_dimensions,
     validate_and_balance_plan,
+    validate_unified_plan,
 )
 from harness.evidence_collector import (
     collect_active_file_patch,
@@ -208,7 +211,7 @@ def test_validator_guarantees_all_three_regions_completely_filled():
     total_widgets = len(balanced.left) + len(balanced.right) + len(balanced.bottom_middle)
     assert 3 <= total_widgets <= 8
     for w in balanced.left + balanced.right + balanced.bottom_middle:
-        assert w.allocated_height_px is not None and w.allocated_height_px >= 180
+        assert w.allocated_height_px is not None and w.allocated_height_px > 0
 
     # 2. Bottom-Middle column spans sum to EXACTLY 12 (100% horizontal fill)
     assert sum(w.col_span for w in balanced.bottom_middle) == 12
@@ -263,3 +266,179 @@ def test_real_workspace_dashboard_and_zero_llm_file_patch(tmp_path):
     patch = collect_active_file_patch(primary_tif, primary_tif.as_posix(), {}, band=1)
     assert patch["file_name"] == primary_tif.name
     assert "primary_chart_data" in patch
+
+
+def test_unified_plan_preserves_full_bottom_and_variable_spans():
+    """Valid LLM-chosen full_bottom with 0 right widgets and variable spans must NOT be downgraded."""
+    u_geom = {
+        "left_w": 320,
+        "left_full_h": 840,
+        "left_above_bottom_h": 606,
+        "right_w": 320,
+        "overlays_h": 400,
+        "right_full_h": 416,
+        "right_above_bottom_h": 182,
+        "bottom_h": 224,
+        "bottom_center_w": 840,
+        "bottom_full_w": 1500,
+        "gap_px": 10,
+    }
+    evidence = {
+        "u_geometry": u_geom,
+        "sibling_rasters": [
+            {"file_name": "flow.tif", "title": "Flow", "min": 0.0, "p02": 1.0, "median": 50.0, "p98": 1500.0, "max": 5000.0, "unit": "cells"},
+        ],
+        "data_model": {
+            "task": {"kpis": [{"label": "Peak", "value": "5000"}]},
+            "active_file": {"file_name": "flow.tif", "title": "Flow", "unit": "cells"},
+        },
+        "dataset_manifest": [
+            {"dataPath": "/task/kpis", "scope": "task", "compatibleWidgets": ["KpiSparkStrip"], "title": "KPIs"},
+            {"dataPath": "/active_file/primary_chart_data", "scope": "active_file", "compatibleWidgets": ["DistributionPlot"], "title": "Dist"},
+            {"dataPath": "/task/datasets/scatter", "scope": "task", "compatibleWidgets": ["ScatterRegression"], "title": "Scatter"},
+            {"dataPath": "/task/datasets/sankey", "scope": "task", "compatibleWidgets": ["SankeyFlow"], "title": "Sankey"},
+        ],
+    }
+
+    plan = DashboardPlan(
+        scientific_domain="Hydrology",
+        domain_theme="hydrology_cyan",
+        u_layout="full_bottom",
+        widgets=[
+            WidgetSpec(id="w_kpi", widget_type="KpiSparkStrip", title="KPI", data_path="/task/kpis", side="left", order=0, span=3),
+            WidgetSpec(id="w_dist", widget_type="DistributionPlot", title="Dist", data_path="/active_file/primary_chart_data", side="left", order=1, span=9),
+            WidgetSpec(id="w_sankey", widget_type="SankeyFlow", title="Sankey", data_path="/task/datasets/sankey", side="bottom", order=0, span=8),
+            WidgetSpec(id="w_tool", widget_type="ToolWorkbench", title="Tool", data_path="/active_file/primary_chart_data", side="bottom", order=1, span=4),
+        ],
+    )
+
+    validated, errors = validate_unified_plan(plan, evidence, u_geometry=u_geom, repair_minor_issues=False)
+    assert errors == []
+    # u_layout MUST NOT be downgraded even though right_above_bottom_h < 220!
+    assert validated.u_layout == "full_bottom"
+    assert len(validated.right) == 0
+    # Left wing widgets must have genuinely distinct heights (span 3 vs span 9 → ~149px vs ~447px)
+    assert validated.left[0].allocated_height_px is not None
+    assert validated.left[1].allocated_height_px is not None
+    assert validated.left[1].allocated_height_px > validated.left[0].allocated_height_px * 2
+    # Bottom widgets must have genuinely distinct widths (span 8 vs span 4)
+    assert validated.bottom_middle[0].allocated_width_px > validated.bottom_middle[1].allocated_width_px * 1.5
+
+    # A2UI compilation preserves trackWeights & minHeights on RegionBento
+    msgs = compile_plan_to_a2ui_messages(validated, evidence["data_model"])
+    left_update = next(m["updateComponents"] for m in msgs if "updateComponents" in m and m["updateComponents"]["surfaceId"] == SURFACE_LEFT)
+    root_left = left_update["components"][0]
+    assert root_left["trackWeights"] == [3, 9]
+    assert len(root_left["minHeights"]) == 2
+
+
+def test_unified_validator_flags_geometry_and_regen_similarity_errors():
+    """Packing too many tall charts into a small right wing or repeating the previous layout returns explicit errors."""
+    u_geom = {
+        "left_w": 320,
+        "left_full_h": 800,
+        "left_above_bottom_h": 566,
+        "right_w": 320,
+        "overlays_h": 420,
+        "right_full_h": 356,
+        "right_above_bottom_h": 122,
+        "bottom_h": 224,
+        "bottom_center_w": 840,
+        "bottom_full_w": 1500,
+        "gap_px": 10,
+    }
+    evidence = {
+        "u_geometry": u_geom,
+        "sibling_rasters": [],
+        "data_model": {"task": {}, "active_file": {}},
+        "dataset_manifest": [
+            {"dataPath": "/task/a", "scope": "task", "compatibleWidgets": ["SankeyFlow"], "title": "A"},
+            {"dataPath": "/task/b", "scope": "task", "compatibleWidgets": ["HeatmapMatrix"], "title": "B"},
+            {"dataPath": "/task/c", "scope": "task", "compatibleWidgets": ["DistributionPlot"], "title": "C"},
+        ],
+    }
+    # Put 2 tall widgets into right wing when right_above_bottom_h is only 122px → must flag geometry error
+    crushed_plan = DashboardPlan(
+        u_layout="full_bottom",
+        widgets=[
+            WidgetSpec(id="a", widget_type="SankeyFlow", title="A", data_path="/task/a", side="right", order=0, span=6),
+            WidgetSpec(id="b", widget_type="HeatmapMatrix", title="B", data_path="/task/b", side="right", order=1, span=6),
+            WidgetSpec(id="c", widget_type="DistributionPlot", title="C", data_path="/task/c", side="left", order=0, span=12),
+        ],
+    )
+    _, errs = validate_unified_plan(crushed_plan, evidence, u_geometry=u_geom, repair_minor_issues=False)
+    assert any("below its minimum" in e for e in errs)
+
+    # Identical plan on regeneration must flag novelty error
+    valid_plan = DashboardPlan(
+        u_layout="pillars",
+        widgets=[
+            WidgetSpec(id="a", widget_type="SankeyFlow", title="A", data_path="/task/a", side="bottom", order=0, span=12),
+            WidgetSpec(id="b", widget_type="HeatmapMatrix", title="B", data_path="/task/b", side="right", order=0, span=12),
+            WidgetSpec(id="c", widget_type="DistributionPlot", title="C", data_path="/task/c", side="left", order=0, span=12),
+        ],
+    )
+    _, errs_same = validate_unified_plan(valid_plan, evidence, u_geometry=u_geom, previous_plan=valid_plan, repair_minor_issues=False)
+    assert any("too similar" in e for e in errs_same)
+
+
+def test_planner_corrective_retry_loop(tmp_path, monkeypatch):
+    """If attempt 1 has an invalid data_path, planner sends feedback and accepts attempt 2 without silent downgrades."""
+    import json
+    from harness import dashboard_planner
+
+    calls = {"n": 0}
+    bad_json = json.dumps({
+        "scientific_domain": "Test",
+        "domain_theme": "hydrology_cyan",
+        "u_layout": "full_bottom",
+        "widgets": [
+            {"id": "w1", "widget_type": "DistributionPlot", "title": "Bad", "data_path": "/does/not/exist", "side": "left", "order": 0, "span": 12},
+            {"id": "w2", "widget_type": "SankeyFlow", "title": "Sankey", "data_path": "/task/sankey", "side": "bottom", "order": 0, "span": 12},
+        ],
+    })
+    good_json = json.dumps({
+        "scientific_domain": "Test",
+        "domain_theme": "hydrology_cyan",
+        "u_layout": "full_bottom",
+        "widgets": [
+            {"id": "w1", "widget_type": "DistributionPlot", "title": "Good", "data_path": "/active_file/primary_chart_data", "side": "left", "order": 0, "span": 12},
+            {"id": "w2", "widget_type": "SankeyFlow", "title": "Sankey", "data_path": "/task/sankey", "side": "bottom", "order": 0, "span": 12},
+        ],
+    })
+
+    def fake_single(prompt, temperature=0.25):
+        calls["n"] += 1
+        return bad_json
+
+    def fake_multi(messages, temperature=0.25):
+        calls["n"] += 1
+        assert any("/does/not/exist" in m["content"] for m in messages)
+        return good_json
+
+    monkeypatch.setattr(dashboard_planner, "_call_dashboard_llm", fake_single)
+    monkeypatch.setattr(dashboard_planner, "_call_dashboard_llm_messages", fake_multi)
+
+    evidence = {
+        "u_geometry": {
+            "left_w": 320, "left_full_h": 800, "left_above_bottom_h": 566,
+            "right_w": 320, "right_full_h": 420, "right_above_bottom_h": 186,
+            "bottom_h": 224, "bottom_center_w": 840, "bottom_full_w": 1500, "gap_px": 10,
+        },
+        "sibling_rasters": [],
+        "data_model": {"task": {}, "active_file": {}},
+        "dataset_manifest": [
+            {"dataPath": "/active_file/primary_chart_data", "scope": "active_file", "compatibleWidgets": ["DistributionPlot"], "title": "Dist"},
+            {"dataPath": "/task/sankey", "scope": "task", "compatibleWidgets": ["SankeyFlow"], "title": "Sankey"},
+        ],
+    }
+
+    plan, msgs, from_cache = generate_or_load_dashboard_plan(
+        "test_retry", tmp_path, "Test query", evidence, force_regenerate=False
+    )
+    assert calls["n"] == 2
+    assert from_cache is False
+    assert plan.u_layout == "full_bottom"
+    assert len(plan.right) == 0
+    assert plan.left[0].data_path == "/active_file/primary_chart_data"
+    assert len(msgs) == 9

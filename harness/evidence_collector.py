@@ -1562,8 +1562,13 @@ def collect_active_file_patch(
                 for idx_s, s in enumerate(ordered_siblings[:8])
             ]
 
-        # Also update any secondary dist_* slot so it shows a complementary sibling rather than duplicating the clicked file
-        comp_cont = next((s for s in cont_siblings if s.get("file_name") != raster_file.name), None)
+        # If a task-level dist_* slot matches the newly clicked file (already shown in /active_file/primary_chart_data),
+        # swap ONLY that colliding slot to an unshown complementary sibling — never overwrite all dist_* slots with one file!
+        clicked_dist_slug = f"dist_{re.sub(r'[^a-z0-9_]', '_', raster_file.stem.lower())[:22]}"
+        clicked_cdf_slug = f"cdf_{re.sub(r'[^a-z0-9_]', '_', raster_file.stem.lower())[:20]}"
+        other_cont = [s for s in cont_siblings if s.get("file_name") != raster_file.name]
+        # Prefer a sibling not already likely to be shown first, falling back to the first other continuous layer
+        comp_cont = other_cont[-1] if len(other_cont) > 1 else (other_cont[0] if other_cont else None)
         if comp_cont:
             comp_p = outputs_dir / str(comp_cont["file_name"])
             comp_d, comp_cdf = compute_raster_distribution_and_cdf(
@@ -1574,13 +1579,11 @@ def collect_active_file_patch(
             if comp_d and comp_d.get("bins"):
                 comp_d["subtitle"] = f"Complementary distribution across {comp_cont.get('file_name')} (paired with {raster_file.name})."
                 comp_d["interpretation"] = _synthesize_interpretation(comp_d)
-                for s_all in cont_siblings:
-                    slug = f"dist_{re.sub(r'[^a-z0-9_]', '_', Path(str(s_all['file_name'])).stem.lower())[:22]}"
-                    patched_datasets[slug] = comp_d
-                    if comp_cdf and comp_cdf.get("labels"):
-                        comp_cdf["subtitle"] = f"Cumulative exceedance across {comp_cont.get('file_name')}."
-                        comp_cdf["interpretation"] = _synthesize_interpretation(comp_cdf)
-                        patched_datasets[f"cdf_{re.sub(r'[^a-z0-9_]', '_', Path(str(s_all['file_name'])).stem.lower())[:20]}"] = comp_cdf
+                patched_datasets[clicked_dist_slug] = comp_d
+                if comp_cdf and comp_cdf.get("labels"):
+                    comp_cdf["subtitle"] = f"Cumulative exceedance across {comp_cont.get('file_name')}."
+                    comp_cdf["interpretation"] = _synthesize_interpretation(comp_cdf)
+                    patched_datasets[clicked_cdf_slug] = comp_cdf
 
     print(
         f"[A2UI Dashboard] Active-File Switch Complete: {raster_file.name} -> is_categorical={bundle['is_categorical']}, patched_datasets={list(patched_datasets.keys())}",

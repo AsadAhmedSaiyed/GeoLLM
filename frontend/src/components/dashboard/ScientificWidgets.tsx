@@ -135,9 +135,9 @@ function resolveChartHeight(
   allocatedHeightPx?: number | null
 ): number {
   if (isModal) return 430;
-  if (typeof allocatedHeightPx === 'number' && allocatedHeightPx >= 175) {
-    // Subtract header (~54px) + footer (~36px) + padding (20px) = 110px
-    return Math.max(95, Math.min(260, allocatedHeightPx - 110));
+  if (typeof allocatedHeightPx === 'number' && allocatedHeightPx >= 150) {
+    // Subtract header + subtitle + footer + padding (~96px) without an artificial 260px cap
+    return Math.max(95, allocatedHeightPx - 96);
   }
   if (tier === 'sm') return Math.max(96, minHeight - 15);
   if (tier === 'lg') return Math.max(138, minHeight + 18);
@@ -178,9 +178,6 @@ export const ScientificCardShell: React.FC<{
   subtitle,
   scope,
   region = 'sidebar',
-  colSpan = 2,
-  rowSpan,
-  heightTier = 'md',
   allocatedHeightPx,
   domainTheme = 'hydrology_cyan',
   widgetType,
@@ -253,15 +250,6 @@ export const ScientificCardShell: React.FC<{
     return subtitle;
   }, [data, subtitle, widgetType]);
 
-  const spanStyle: React.CSSProperties = isModal
-    ? {}
-    : {
-        gridColumn: `span ${Math.max(1, Number(colSpan || 2))} / span ${Math.max(
-          1,
-          Number(colSpan || 2)
-        )}`,
-      };
-
   const takeaway =
     interpretation ||
     data?.interpretation ||
@@ -269,40 +257,17 @@ export const ScientificCardShell: React.FC<{
     '';
 
   const isTool = widgetType === 'ToolWorkbench';
-  const isCompactType = isTool || widgetType === 'KpiSparkStrip';
   const cardH = isModal ? 560 : measuredH || initialBudgetH;
   const extraControlsH = widgetType === 'TemporalAnimationPlayer' ? 32 : 0;
   const effectiveH = cardH - extraControlsH;
 
   // Keep consistent internal structure across all cards on the screen (1-line header + 1-line subtitle + body + 1-line footer)
-  const showSubtitleRow = Boolean(dynamicSubtitle) && (isModal || isTool || effectiveH >= 170);
-  const showBottomFooter = Boolean(takeaway) && !isTool && (isModal || effectiveH >= 175);
+  const showSubtitleRow = Boolean(dynamicSubtitle) && (isModal || isTool || effectiveH >= 155);
+  const showBottomFooter = Boolean(takeaway) && !isTool && (isModal || effectiveH >= 165);
   const singleLineFooter = !isModal;
 
-  const flexWeight =
-    typeof rowSpan === 'number' && rowSpan > 0
-      ? rowSpan
-      : heightTier === 'lg'
-      ? 8
-      : heightTier === 'sm'
-      ? 4
-      : 6;
-  const sidebarChartH =
-    typeof allocatedHeightPx === 'number' && allocatedHeightPx >= 210
-      ? Math.min(340, Math.round(allocatedHeightPx))
-      : flexWeight >= 7
-      ? 295
-      : flexWeight <= 4
-      ? 220
-      : 255;
-  const cardStyle: React.CSSProperties = isModal
-    ? {}
-    : {
-        ...spanStyle,
-        ...(region !== 'bottom_middle' && !isCompactType
-          ? { height: `${sidebarChartH}px` }
-          : {}),
-      };
+  // Dynamic sizing: let the parent CSS Grid track (`minmax(minH, span fr)`) control exact card dimensions
+  const cardStyle: React.CSSProperties = isModal ? {} : {};
 
   const primaryBadge = badgeText
     ? {
@@ -328,13 +293,7 @@ export const ScientificCardShell: React.FC<{
         style={cardStyle}
         className={`group relative pointer-events-auto flex flex-col ${
           isModal ? 'gap-3' : region === 'bottom_middle' && isTool ? 'gap-1' : 'gap-1.5'
-        } ${
-          !isModal && region !== 'bottom_middle'
-            ? isCompactType
-              ? 'flex-none shrink-0 h-auto'
-              : 'flex-none shrink-0'
-            : 'flex-1 min-h-0 h-full'
-        } bg-card border ${
+        } min-h-0 h-full w-full bg-card border ${
           isTool ? 'border-teal-500/45' : 'border-border'
         } rounded-lg shadow-2xl transition-colors overflow-hidden ${
           isModal ? 'p-6 w-full h-full' : region === 'bottom_middle' && isTool ? 'p-2' : 'p-2.5'
@@ -406,7 +365,7 @@ export const ScientificCardShell: React.FC<{
                 <Info className="w-3.5 h-3.5" />
               </span>
             )}
-            {!isModal && !isTool && (
+            {!isModal && !isTool && widgetType !== 'KpiSparkStrip' && (
               <button
                 type="button"
                 onClick={() =>
@@ -428,11 +387,7 @@ export const ScientificCardShell: React.FC<{
         </div>
 
         {/* Body — flex-1 min-h-0 overflow-hidden so content is constructed at exact remaining height */}
-        <div
-          className={`flex flex-col flex-1 min-h-0 overflow-hidden ${
-            isTool ? 'justify-between' : 'justify-start'
-          }`}
-        >
+        <div className="flex flex-col flex-1 min-h-0 overflow-hidden justify-start">
           {children}
         </div>
 
@@ -2023,7 +1978,7 @@ const DeclarativeScientificToolView: React.FC<
         )}
 
         {/* Highlight Color Legend — Explains Exactly What Highlighted Pixels Mean on the 3D Globe */}
-        {overlayLegend && props.region !== 'bottom_middle' && (
+        {overlayLegend && (
           <div className="px-2 py-1 rounded bg-muted/60 border border-border/70 flex flex-col gap-0.5">
             <div className="flex items-center justify-between gap-1.5 text-[8.5px] font-mono text-muted-foreground">
               <span className="truncate">{overlayLegend.low_label}</span>
@@ -2035,9 +1990,11 @@ const DeclarativeScientificToolView: React.FC<
               />
               <span className="truncate">{overlayLegend.high_label}</span>
             </div>
-            <div className="text-[8.5px] text-muted-foreground leading-tight truncate" title={overlayLegend.meaning}>
-              {overlayLegend.meaning}
-            </div>
+            {props.region !== 'bottom_middle' && (
+              <div className="text-[8.5px] text-muted-foreground leading-tight truncate" title={overlayLegend.meaning}>
+                {overlayLegend.meaning}
+              </div>
+            )}
           </div>
         )}
 

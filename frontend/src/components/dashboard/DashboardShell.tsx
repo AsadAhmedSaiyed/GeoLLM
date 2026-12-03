@@ -143,11 +143,22 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
   ]);
 
   const isLoading = taskDash?.status === 'loading';
+  const isRegenerating = Boolean(taskDash?.isRegenerating);
+  const regenError = taskDash?.regenError || null;
+  const clearRegenError = useDashboardStore((s) => s.clearRegenError);
   const isError = taskDash?.status === 'error';
-  const uLayout = (taskDash?.dataModel as any)?.meta?.u_layout || 'left_bottom';
+  const uLayout =
+    (taskDash?.dataModel as any)?.meta?.u_layout ||
+    taskDash?.plan?.u_layout ||
+    'full_bottom';
   const extendLeft = uLayout === 'full_bottom' || uLayout === 'left_bottom';
   const extendRight = uLayout === 'full_bottom' || uLayout === 'right_bottom';
-  const isReady = taskDash?.status === 'ready' && Boolean(surfaces.left);
+  const hasAnySurface = Boolean(surfaces.left || surfaces.right || surfaces.bottom);
+  const isReady = taskDash?.status === 'ready' && hasAnySurface;
+
+  const leftCount = taskDash?.plan?.left?.length ?? 1;
+  const rightCount = taskDash?.plan?.right?.length ?? 1;
+  const bottomCount = taskDash?.plan?.bottom_middle?.length ?? 1;
 
   // Auto-collapse dashboard when the left Chat drawer expands
   const showRegions = !isConsoleOpen && isVisible && hasOutputs && (isReady || isLoading || isError);
@@ -181,7 +192,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
 
           <button
             type="button"
-            disabled={isLoading}
+            disabled={isLoading || isRegenerating}
             onClick={() =>
               void streamTaskDashboard(taskId, {
                 path: primaryLayerPath || undefined,
@@ -192,9 +203,38 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-card border border-border text-muted-foreground hover:text-foreground text-[11.5px] font-medium shadow-lg transition-colors disabled:opacity-50"
             title="Regenerate task dashboard via LLM"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-teal-400' : ''}`} />
-            <span>{isLoading ? 'Synthesizing…' : 'Regenerate'}</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${(isLoading || isRegenerating) ? 'animate-spin text-teal-400' : ''}`} />
+            <span>{(isLoading || isRegenerating) ? 'Synthesizing…' : 'Regenerate'}</span>
           </button>
+
+          {regenError && !isRegenerating && (
+            <div className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-card border border-red-500/40 text-red-400 text-[10.5px] shadow-lg max-w-[44vw]">
+              <span className="truncate" title={regenError}>
+                Regenerate failed: {regenError}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  void streamTaskDashboard(taskId, {
+                    path: primaryLayerPath || undefined,
+                    band: activeBand,
+                    force: true,
+                  })
+                }
+                className="px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/40 text-teal-400 hover:border-sky-400/50 text-[10px] font-medium shrink-0"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => clearRegenError(taskId)}
+                className="p-0.5 rounded text-muted-foreground hover:text-red-300 transition-colors shrink-0"
+                title="Dismiss regeneration error"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
 
           {tempGlobeOverlay && tempGlobeOverlay.taskId === taskId && (
             <div className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-card border border-teal-500/40 text-teal-400 text-[10.5px] font-mono shadow-lg max-w-[46vw]">
@@ -227,8 +267,8 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* U-SHAPE LEFT WING (Vertically scrollable when cards exceed viewport height) */}
-      {showRegions && (
+      {/* U-SHAPE LEFT WING (Fixed width; scrollable vertically when widgets exceed wing height) */}
+      {showRegions && (isError || isLoading || leftCount > 0) && (
         <div
           data-dashboard-region="left"
           data-u-extend-left={extendLeft ? 'true' : 'false'}
@@ -236,7 +276,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
             extendLeft
               ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
               : 'bottom-2.5'
-          } w-[min(320px,23vw)] z-20 pointer-events-auto overflow-y-auto no-scrollbar flex flex-col gap-2.5 [&>div]:min-h-full [&>div]:flex [&>div]:flex-col`}
+          } w-[min(320px,23vw)] z-20 pointer-events-auto overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full`}
         >
           {isError ? (
             <div className="rounded-lg bg-card border border-red-500/30 p-3 text-xs text-red-400 shadow-2xl space-y-2">
@@ -259,7 +299,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               </button>
             </div>
           ) : isLoading && !surfaces.left ? (
-            <div className="flex-1 flex flex-col gap-2.5 min-h-0">
+            <div className="h-full flex flex-col gap-2.5 min-h-0">
               {[1, 2].map((i) => (
                 <div
                   key={i}
@@ -279,8 +319,8 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* U-SHAPE HORIZONTAL BOTTOM BASE (Can span full bottom line across Left + Middle + Right, Left + Middle, Middle + Right, or Center) */}
-      {showRegions && (
+      {/* U-SHAPE HORIZONTAL BOTTOM BASE (Fixed height; proportional CSS Grid columns) */}
+      {showRegions && (isLoading || bottomCount > 0) && (
         <div
           data-dashboard-region="bottom_middle"
           data-u-extend-left={extendLeft ? 'true' : 'false'}
@@ -302,10 +342,10 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* U-SHAPE RIGHT WING (Aligned With Top Edge Since AOI/Inspector Toolbar Is Centered) */}
+      {/* U-SHAPE RIGHT WING (Fixed width; Analysis Overlays preserved at top and excluded from widget space) */}
       <div
         className={`absolute top-3.5 right-3.5 ${
-          showRegions && extendRight
+          showRegions && extendRight && (isLoading || bottomCount > 0)
             ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
             : 'bottom-2.5'
         } w-[min(320px,23vw)] z-20 pointer-events-none flex flex-col gap-2.5 overflow-hidden`}
@@ -313,14 +353,14 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         <div data-analysis-overlays-slot="true" className="w-full flex flex-col gap-2.5 shrink-0">
           {rightColumnTopSlot}
         </div>
-        {showRegions && (
+        {showRegions && (isLoading || rightCount > 0) && (
           <div
             data-dashboard-region="right"
             data-u-extend-right={extendRight ? 'true' : 'false'}
-            className="pointer-events-auto flex-1 min-h-0 flex flex-col overflow-y-auto no-scrollbar [&>div]:min-h-full [&>div]:flex [&>div]:flex-col"
+            className="pointer-events-auto flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full"
           >
             {isLoading && !surfaces.right ? (
-              <div className="flex-1 flex flex-col gap-2.5 min-h-0">
+              <div className="h-full flex flex-col gap-2.5 min-h-0">
                 {[1, 2].map((i) => (
                   <div
                     key={i}

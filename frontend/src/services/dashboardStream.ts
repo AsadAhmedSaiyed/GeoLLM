@@ -2,79 +2,118 @@ import { useDashboardStore } from '@/stores/useDashboardStore';
 
 const inflightByTask = new Map<string, AbortController>();
 
-function computeViewportBudgets(): Record<string, number> {
+class DashboardStreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DashboardStreamError';
+  }
+}
+
+/**
+ * Measure the exact fixed outer U-shaped pixel geometry from the live DOM,
+ * strictly excluding Analysis Overlays at the top-right and independent of
+ * whichever `u_layout` is currently active.
+ */
+function computeUGeometry(): Record<string, number> {
+  const gap = 10;
   if (typeof window === 'undefined') {
+    const leftW = 320;
+    const rightW = 320;
+    const bottomH = 224;
+    const leftFullH = 825;
+    const rightFullH = 510;
+    const bottomCenterW = 840;
     return {
       screen_w: 1600,
       screen_h: 900,
-      left_w: 320,
-      left_h: 825,
-      right_w: 320,
-      right_h: 510,
-      bottom_w: 840,
-      bottom_h: 224,
+      gap_px: gap,
+      overlays_h: 280,
+      left_w: leftW,
+      left_h: leftFullH,
+      left_full_h: leftFullH,
+      left_above_bottom_h: Math.max(0, leftFullH - bottomH - gap),
+      right_w: rightW,
+      right_h: rightFullH,
+      right_full_h: rightFullH,
+      right_above_bottom_h: Math.max(0, rightFullH - bottomH - gap),
+      bottom_w: bottomCenterW,
+      bottom_center_w: bottomCenterW,
+      bottom_with_left_w: bottomCenterW + leftW + gap,
+      bottom_with_right_w: bottomCenterW + rightW + gap,
+      bottom_full_w: bottomCenterW + leftW + rightW + 2 * gap,
+      bottom_h: bottomH,
     };
   }
+
   const sw = window.innerWidth;
   const sh = window.innerHeight;
-  const fallbackColW = Math.min(320, Math.round(sw * 0.23));
-  const fallbackColH = Math.max(420, sh - 60);
+  // Exact fixed outer U-shape CSS formulas from DashboardShell.tsx:
+  // Left wing:  top: 50px, left: 58px, width: min(320px, 23vw), bottom-edge: 10px
+  // Right wing: top: 14px, right: 14px, width: min(320px, 23vw), bottom-edge: 10px
+  // Bottom dock: height: clamp(190px, 26vh, 236px), bottom: 10px
+  const leftW = Math.min(320, Math.round(sw * 0.23));
+  const rightW = Math.min(320, Math.round(sw * 0.23));
+  const bottomH = Math.min(236, Math.max(190, Math.round(sh * 0.26)));
 
-  const leftEl = document.querySelector('[data-dashboard-region="left"]') as HTMLElement | null;
-  const rightEl = document.querySelector('[data-dashboard-region="right"]') as HTMLElement | null;
-  const bottomEl = document.querySelector('[data-dashboard-region="bottom_middle"]') as HTMLElement | null;
   const overlaysEl = document.querySelector('[data-analysis-overlays-slot="true"]') as HTMLElement | null;
+  const measuredOverlaysH = overlaysEl
+    ? Math.round(overlaysEl.getBoundingClientRect().height) + gap
+    : 280;
+  // Reserve at least the standard expanded Analysis Overlays height so collapsing it
+  // does not distort right-wing geometry planning when Regenerate is clicked.
+  const overlaysH = Math.max(measuredOverlaysH, 280);
 
-  const leftRect = leftEl?.getBoundingClientRect();
-  const rightRect = rightEl?.getBoundingClientRect();
-  const bottomRect = bottomEl?.getBoundingClientRect();
-  const overlaysH = overlaysEl ? Math.round(overlaysEl.getBoundingClientRect().height) + 10 : 280;
+  const leftFullH = Math.max(300, sh - 50 - 10);
+  const leftAboveBottomH = Math.max(0, leftFullH - bottomH - gap);
 
-  const leftW = leftRect && leftRect.width > 100 ? Math.round(leftRect.width) : fallbackColW;
-  const rightW = rightRect && rightRect.width > 100 ? Math.round(rightRect.width) : fallbackColW;
-  const bottomH =
-    bottomRect && bottomRect.height > 120
-      ? Math.round(bottomRect.height)
-      : Math.min(236, Math.max(190, Math.round(sh * 0.26)));
+  const rightTotalColH = Math.max(200, sh - 14 - 10);
+  const rightFullH = Math.max(0, rightTotalColH - overlaysH);
+  const rightAboveBottomH = Math.max(0, rightFullH - bottomH - gap);
 
-  const leftExtended = leftEl?.dataset.uExtendLeft === 'true';
-  const rightExtended = rightEl?.dataset.uExtendRight === 'true';
-  const bottomExtLeft = bottomEl?.dataset.uExtendLeft === 'true';
-  const bottomExtRight = bottomEl?.dataset.uExtendRight === 'true';
-
-  const rawLeftH = leftRect && leftRect.height > 120 ? Math.round(leftRect.height) : fallbackColH;
-  const leftH = leftExtended ? rawLeftH + bottomH + 10 : rawLeftH;
-
-  const rawRightH =
-    rightRect && rightRect.height > 80
-      ? Math.round(rightRect.height)
-      : Math.max(195, leftH - overlaysH);
-  const rightH = rightExtended ? rawRightH + bottomH + 10 : rawRightH;
-
-  const rawBottomW =
-    bottomRect && bottomRect.width > 200
-      ? Math.round(bottomRect.width)
-      : Math.max(480, sw - leftW - rightW - 92);
-  const bottomW = Math.max(
-    420,
-    rawBottomW - (bottomExtLeft ? leftW + 10 : 0) - (bottomExtRight ? rightW + 10 : 0)
-  );
+  // Full bottom width runs from left=58px to right=14px
+  const bottomFullW = Math.max(480, sw - 58 - 14);
+  const bottomWithLeftW = Math.max(400, bottomFullW - rightW - gap);
+  const bottomWithRightW = Math.max(400, bottomFullW - leftW - gap);
+  const bottomCenterW = Math.max(320, bottomFullW - leftW - rightW - 2 * gap);
 
   return {
     screen_w: sw,
     screen_h: sh,
+    gap_px: gap,
+    overlays_h: overlaysH,
     left_w: leftW,
-    left_h: leftH,
+    left_h: leftFullH,
+    left_full_h: leftFullH,
+    left_above_bottom_h: leftAboveBottomH,
     right_w: rightW,
-    right_h: rightH,
-    bottom_w: bottomW,
+    right_h: rightFullH,
+    right_full_h: rightFullH,
+    right_above_bottom_h: rightAboveBottomH,
+    bottom_w: bottomCenterW,
+    bottom_center_w: bottomCenterW,
+    bottom_with_left_w: bottomWithLeftW,
+    bottom_with_right_w: bottomWithRightW,
+    bottom_full_w: bottomFullW,
     bottom_h: bottomH,
   };
 }
 
+function hasAtLeastOneWidget(a2uiMessages: any[]): boolean {
+  if (!Array.isArray(a2uiMessages) || a2uiMessages.length === 0) return false;
+  return a2uiMessages.some((m) => {
+    const comps = m?.updateComponents?.components;
+    return Array.isArray(comps) && comps.length > 1;
+  });
+}
+
 /**
  * Stream the task's LLM-planned scientific dashboard over AG-UI SSE (`POST /api/ag-ui/dashboard/{taskId}`).
- * Generated once per task and cached on disk (`runs/<taskId>/dashboard_spec.json`).
+ *
+ * Implements atomic replacement:
+ * - On Regenerate (`force: true`) when a dashboard is already visible, keeps the existing
+ *   dashboard rendered while buffering the replacement stream locally.
+ * - Commits the new dashboard atomically ONLY after `RUN_FINISHED` arrives with >= 1 widget.
+ * - On any error or incomplete stream, preserves the existing dashboard and exposes an error + retry state.
  */
 export async function streamTaskDashboard(
   taskId: string,
@@ -86,12 +125,15 @@ export async function streamTaskDashboard(
 
   // Do not re-fetch if already ready and not forced
   if (!options.force && existing && existing.status === 'ready' && existing.a2uiMessages.length > 0) {
-    // If only the file path changed, patch active_file data with 0 LLM calls instead!
     if (options.path && options.path !== existing.activeFilePath) {
       await patchActiveFileData(taskId, options.path, options.band ?? 1);
     }
     return;
   }
+
+  const isAtomicRegen = Boolean(
+    options.force && existing && existing.status === 'ready' && existing.a2uiMessages.length > 0
+  );
 
   const prevCtrl = inflightByTask.get(taskId);
   if (prevCtrl) {
@@ -100,13 +142,25 @@ export async function streamTaskDashboard(
   const controller = new AbortController();
   inflightByTask.set(taskId, controller);
 
-  store.setTaskLoading(taskId, options.path ?? null);
+  store.setTaskLoading(taskId, options.path ?? null, isAtomicRegen);
+  const uGeometry = computeUGeometry();
+
   console.log(
     `%c[A2UI Dashboard] Connecting AG-UI SSE stream for task=${taskId} (force=${Boolean(
       options.force
-    )}, path=${options.path || 'auto-primary'})...`,
+    )}, atomicRegen=${isAtomicRegen}, path=${options.path || 'auto-primary'})...`,
     'color: #38bdf8; font-weight: bold;'
   );
+
+  let stagedSnapshot: {
+    fromCache: boolean;
+    scientificDomain: string;
+    domainTheme: any;
+    plan: any;
+    dataModel: Record<string, any>;
+  } | null = null;
+  const stagedMessages: any[] = [];
+  let sawRunFinished = false;
 
   try {
     const resp = await fetch(`/api/ag-ui/dashboard/${encodeURIComponent(taskId)}`, {
@@ -124,19 +178,66 @@ export async function streamTaskDashboard(
             : typeof window !== 'undefined' && window.innerWidth >= 2100
             ? 'ultrawide'
             : 'desktop',
-        viewport_budgets: computeViewportBudgets(),
+        viewport_budgets: uGeometry,
+        u_geometry: uGeometry,
         force: Boolean(options.force),
       }),
       signal: controller.signal,
     });
 
     if (!resp.ok || !resp.body) {
-      throw new Error(`Dashboard stream HTTP ${resp.status}`);
+      throw new DashboardStreamError(`Dashboard stream HTTP ${resp.status}`);
     }
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+
+    const processChunk = (chunk: string) => {
+      const line = chunk
+        .split('\n')
+        .find((l) => l.startsWith('data: '));
+      if (!line) return;
+      const jsonStr = line.slice(6).trim();
+      if (!jsonStr) return;
+
+      let ev: any;
+      try {
+        ev = JSON.parse(jsonStr);
+      } catch (parseErr: any) {
+        console.warn(`[A2UI Dashboard] Malformed SSE JSON chunk ignored:`, parseErr?.message);
+        return;
+      }
+
+      if (ev.type === 'STATE_SNAPSHOT' && ev.snapshot) {
+        const p = ev.snapshot.plan;
+        console.log(
+          `%c[A2UI Dashboard] Received AG-UI STATE_SNAPSHOT for task=${taskId}: domain="${
+            ev.snapshot.scientificDomain
+          }", theme=${ev.snapshot.domainTheme}, u_layout=${p?.u_layout || 'full_bottom'}, fromCache=${Boolean(
+            ev.snapshot.fromCache
+          )}, widgets=[Left:${p?.left?.length || 0}, Right:${
+            p?.right?.length || 0
+          }, Bottom:${p?.bottom_middle?.length || 0}]`,
+          'color: #34d399; font-weight: bold;'
+        );
+        stagedSnapshot = {
+          fromCache: Boolean(ev.snapshot.fromCache),
+          scientificDomain: ev.snapshot.scientificDomain || 'Geospatial Scientific Analysis',
+          domainTheme: ev.snapshot.domainTheme || 'hydrology_cyan',
+          plan: ev.snapshot.plan,
+          dataModel: ev.snapshot.dataModel || {},
+        };
+      } else if (ev.type === 'CUSTOM' && ev.name === 'a2ui.v0_9' && ev.value) {
+        stagedMessages.push(ev.value);
+      } else if (ev.type === 'RUN_FINISHED') {
+        sawRunFinished = true;
+      } else if (ev.type === 'RUN_ERROR') {
+        const msg = ev.message || 'Dashboard planner encountered an error';
+        console.error(`[A2UI Dashboard] AG-UI RUN_ERROR for task=${taskId}:`, msg);
+        throw new DashboardStreamError(msg);
+      }
+    };
 
     while (true) {
       const { value, done } = await reader.read();
@@ -145,101 +246,35 @@ export async function streamTaskDashboard(
 
       const parts = buffer.split('\n\n');
       buffer = parts.pop() || '';
-
       for (const chunk of parts) {
-        const line = chunk
-          .split('\n')
-          .find((l) => l.startsWith('data: '));
-        if (!line) continue;
-        const jsonStr = line.slice(6).trim();
-        if (!jsonStr) continue;
-
-        try {
-          const ev = JSON.parse(jsonStr);
-          if (ev.type === 'STATE_SNAPSHOT' && ev.snapshot) {
-            const p = ev.snapshot.plan;
-            console.log(
-              `%c[A2UI Dashboard] Received AG-UI STATE_SNAPSHOT for task=${taskId}: domain="${
-                ev.snapshot.scientificDomain
-              }", theme=${ev.snapshot.domainTheme}, u_layout=${p?.u_layout || 'left_bottom'}, fromCache=${Boolean(
-                ev.snapshot.fromCache
-              )}, widgets=[Left:${p?.left?.length || 0}, Right:${
-                p?.right?.length || 0
-              }, Bottom-Middle:${p?.bottom_middle?.length || 0}]`,
-              'color: #34d399; font-weight: bold;'
-            );
-            console.log('[A2UI Dashboard] Full LLM Dashboard Plan JSON:', p);
-            if (p) {
-              const rows = [
-                ...(p.left || []).map((w: any) => ({
-                  wing: 'left',
-                  id: w.id,
-                  widget_type: w.widget_type,
-                  title: w.title,
-                  data_path: w.data_path,
-                  row_span: w.row_span,
-                  col_span: w.col_span,
-                  size_px: `${w.allocated_width_px || 320}x${w.allocated_height_px || 0}`,
-                })),
-                ...(p.bottom_middle || []).map((w: any) => ({
-                  wing: 'bottom_middle',
-                  id: w.id,
-                  widget_type: w.widget_type,
-                  title: w.title,
-                  data_path: w.data_path,
-                  row_span: w.row_span,
-                  col_span: w.col_span,
-                  size_px: `${w.allocated_width_px || 0}x${w.allocated_height_px || 224}`,
-                })),
-                ...(p.right || []).map((w: any) => ({
-                  wing: 'right',
-                  id: w.id,
-                  widget_type: w.widget_type,
-                  title: w.title,
-                  data_path: w.data_path,
-                  row_span: w.row_span,
-                  col_span: w.col_span,
-                  size_px: `${w.allocated_width_px || 320}x${w.allocated_height_px || 0}`,
-                })),
-              ];
-              console.table(rows);
-            }
-            useDashboardStore.getState().setTaskSnapshot(taskId, {
-              fromCache: Boolean(ev.snapshot.fromCache),
-              scientificDomain: ev.snapshot.scientificDomain || 'Geospatial Scientific Analysis',
-              domainTheme: ev.snapshot.domainTheme || 'hydrology_cyan',
-              plan: ev.snapshot.plan,
-              dataModel: ev.snapshot.dataModel || {},
-            });
-          } else if (ev.type === 'CUSTOM' && ev.name === 'a2ui.v0_9' && ev.value) {
-            useDashboardStore.getState().appendA2uiMessage(taskId, ev.value);
-          } else if (ev.type === 'RUN_FINISHED') {
-            console.log(
-              `%c[A2UI Dashboard] AG-UI stream RUN_FINISHED for task=${taskId}`,
-              'color: #2dd4bf; font-weight: bold;'
-            );
-            useDashboardStore.getState().setTaskReady(taskId);
-          } else if (ev.type === 'RUN_ERROR') {
-            console.error(`[A2UI Dashboard] AG-UI RUN_ERROR for task=${taskId}:`, ev.message);
-            throw new Error(ev.message || 'AG-UI dashboard run error');
-          }
-        } catch (parseErr: any) {
-          if (parseErr?.message?.includes('AG-UI')) {
-            throw parseErr;
-          }
-        }
+        processChunk(chunk);
       }
     }
-
-    const finalState = useDashboardStore.getState().byTaskId[taskId];
-    if (finalState && finalState.status === 'loading') {
-      useDashboardStore.getState().setTaskReady(taskId);
+    if (buffer.trim()) {
+      processChunk(buffer);
     }
-  } catch (err: any) {
-    if (err?.name === 'AbortError') return;
+
+    if (!sawRunFinished || !stagedSnapshot || !hasAtLeastOneWidget(stagedMessages)) {
+      throw new DashboardStreamError(
+        'Dashboard generation ended without a valid layout. Previous dashboard preserved.'
+      );
+    }
+
+    console.log(
+      `%c[A2UI Dashboard] Atomic commit for task=${taskId} (${stagedMessages.length} A2UI messages)`,
+      'color: #2dd4bf; font-weight: bold;'
+    );
     useDashboardStore
       .getState()
-      .setTaskError(taskId, err?.message || 'Failed to stream scientific dashboard');
+      .commitDashboardAtomic(taskId, stagedSnapshot, stagedMessages, options.path ?? null);
+  } catch (err: any) {
+    if (err?.name === 'AbortError') return;
+    const message = err?.message || 'Failed to stream scientific dashboard';
+    if (isAtomicRegen) {
+      useDashboardStore.getState().setRegenError(taskId, message);
+    } else {
+      useDashboardStore.getState().setTaskError(taskId, message);
+    }
   } finally {
     if (inflightByTask.get(taskId) === controller) {
       inflightByTask.delete(taskId);
@@ -260,7 +295,6 @@ export async function patchActiveFileData(
   const store = useDashboardStore.getState();
   const cur = store.byTaskId[taskId];
 
-  // If the task dashboard hasn't been loaded at all yet, load the full dashboard with this file
   if (!cur || cur.status === 'idle' || cur.a2uiMessages.length === 0) {
     await streamTaskDashboard(taskId, { path: filePath, band });
     return;

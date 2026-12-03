@@ -18,6 +18,7 @@ import base64
 import csv
 import io
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -250,6 +251,30 @@ def run_declarative_scientific_tool(
       - interpretation: str
     """
     op = str(tool_spec.get("pipeline_op") or "range_filter").strip().lower()
+
+    # Dynamically honor any GeoTIFF layer-selector controls in `param_values`
+    # (e.g. LLM-authored Baseline Year / Comparison Year or Layer A / Layer B dropdowns).
+    outputs_dir = run_dir / "outputs"
+    selected_tifs: List[Tuple[str, Path]] = []
+    controls_order = [str(c.get("id") or "") for c in (tool_spec.get("controls") or []) if isinstance(c, dict)]
+    ordered_param_keys = controls_order + [k for k in (param_values or {}).keys() if k not in controls_order]
+    for pk in ordered_param_keys:
+        val = (param_values or {}).get(pk)
+        if isinstance(val, str) and val.lower().endswith((".tif", ".tiff")):
+            cand = outputs_dir / Path(val).name
+            if cand.is_file():
+                selected_tifs.append((pk.lower(), cand))
+    if len(selected_tifs) >= 2:
+        active_file_path = selected_tifs[0][1]
+        secondary_file_path = selected_tifs[1][1]
+    elif len(selected_tifs) == 1:
+        pk_low, cand_path = selected_tifs[0]
+        is_compare_ctrl = any(tok in pk_low for tok in ("compare", "base", "ref", "sec", "target", "against", "year_2"))
+        if is_compare_ctrl or (op in ("class_transition", "buffer_exclusion") and secondary_file_path is not None and cand_path != active_file_path):
+            secondary_file_path = cand_path
+        else:
+            active_file_path = cand_path
+
     primary = _read_raster_downsampled(active_file_path, band=band, max_dim=360)
     arr = primary["arr"]
     valid = primary["valid"]
@@ -270,8 +295,9 @@ def run_declarative_scientific_tool(
     # ── 1. FORMULA SIMULATION (e.g. Flood Stage Simulator, Urban Floor Volume, Canopy Index) ──
     if op == "formula_sim":
         formula = str(tool_spec.get("formula") or "x").strip()
-        env: Dict[str, Any] = {"x": np.where(valid, arr, 0.0)}
-        if sec_arr is not None:
+        x_clean = np.where(valid, arr, 0.0)
+        env: Dict[str, Any] = {"x": x_clean}
+        if sec_arr is not None and sec_valid is not None:
             env["y"] = np.where(sec_valid, sec_arr, 0.0)
         first_num_param: Optional[float] = None
         for k, v in (param_values or {}).items():
@@ -282,25 +308,95 @@ def run_declarative_scientific_tool(
                     first_num_param = fv
             except (TypeError, ValueError):
                 pass
-        # Bind any unknown scalar variable in an LLM formula to the primary slider value so sliders always drive the result
-        if first_num_param is not None:
-            try:
-                parsed = ast.parse(formula, mode="eval")
-                for nd in ast.walk(parsed):
-                    if isinstance(nd, ast.Name) and nd.id not in env and nd.id not in _SAFE_FUNCS:
-                        env[nd.id] = first_num_param
-            except Exception:
-                pass
+
+        # Semantically bind unknown statistical/reference variables in LLM formulas
+        # (e.g. mean_*, std_*, median_*, min_*, max_*, baseline_*) to real raster stats
+        # or a pixel-wise multi-date stack mean/std when sibling temporal rasters exist.
         try:
-            sim_out = safe_eval_numpy_formula(formula, env).astype(np.float64)
+            parsed = ast.parse(formula, mode="eval")
+            unknown_names = [
+                nd.id for nd in ast.walk(parsed)
+                if isinstance(nd, ast.Name) and nd.id not in env and nd.id not in _SAFE_FUNCS
+            ]
         except Exception:
-            sim_out = np.where(valid, arr, 0.0)
+            unknown_names = []
+
+        if unknown_names:
+            stack_mean: Optional[np.ndarray] = None
+            stack_std: Optional[np.ndarray] = None
+            needs_stack = any(
+                any(tok in nm.lower() for tok in ("mean", "avg", "std", "sigma"))
+                for nm in unknown_names
+            )
+            if needs_stack:
+                # Check if active_file_path belongs to a multi-date raster stack (e.g. water_mask_2019.tif .. 2024.tif)
+                prefix = re.sub(r"[_-]?\d{4}.*$", "", active_file_path.stem)
+                if prefix and len(prefix) >= 3 and outputs_dir.is_dir():
+                    stack_files = sorted(
+                        p for p in outputs_dir.glob(f"{prefix}*.tif*")
+                        if p.is_file()
+                    )
+                    if len(stack_files) >= 2:
+                        aligned_layers: List[np.ndarray] = []
+                        for sf in stack_files[:12]:
+                            try:
+                                if sf.resolve() == active_file_path.resolve():
+                                    aligned_layers.append(np.where(valid, arr, np.nan))
+                                else:
+                                    sa, sv = _align_secondary_to_primary(
+                                        active_file_path, sf, primary["out_w"], primary["out_h"], band=band
+                                    )
+                                    aligned_layers.append(np.where(sv, sa, np.nan))
+                            except Exception:
+                                continue
+                        if len(aligned_layers) >= 2:
+                            cube = np.stack(aligned_layers, axis=0)
+                            with np.errstate(all="ignore"):
+                                stack_mean = np.nan_to_num(np.nanmean(cube, axis=0), nan=0.0)
+                                stack_std = np.nan_to_num(np.nanstd(cube, axis=0), nan=0.0)
+
+            x_vals_valid = arr[valid]
+            scalar_mean = float(np.nanmean(x_vals_valid)) if x_vals_valid.size else 0.0
+            scalar_std = max(1e-6, float(np.nanstd(x_vals_valid))) if x_vals_valid.size else 1.0
+            scalar_med = float(np.nanmedian(x_vals_valid)) if x_vals_valid.size else 0.0
+            scalar_min = float(np.nanmin(x_vals_valid)) if x_vals_valid.size else 0.0
+            scalar_max = float(np.nanmax(x_vals_valid)) if x_vals_valid.size else 1.0
+
+            for nm in unknown_names:
+                nl = nm.lower()
+                if "mean" in nl or "avg" in nl:
+                    env[nm] = stack_mean if stack_mean is not None else scalar_mean
+                elif "std" in nl or "sigma" in nl:
+                    env[nm] = np.maximum(stack_std, 1e-6) if stack_std is not None else scalar_std
+                elif "median" in nl or "med" in nl:
+                    env[nm] = scalar_med
+                elif "min" in nl:
+                    env[nm] = scalar_min
+                elif "max" in nl:
+                    env[nm] = scalar_max
+                elif ("base" in nl or "ref" in nl or "comp" in nl) and "y" in env:
+                    env[nm] = env["y"]
+                elif first_num_param is not None:
+                    env[nm] = first_num_param
+                else:
+                    env[nm] = 0.0
+
+        try:
+            raw_out = safe_eval_numpy_formula(formula, env)
+        except Exception:
+            raw_out = x_clean
+
+        is_bool_out = raw_out.dtype == np.bool_
+        sim_out = raw_out.astype(np.float64)
 
         # Determine active/positive mask
         threshold = float(param_values.get("threshold", param_values.get("min_val", 0.0)))
-        if sim_out.dtype == np.bool_:
-            mask = valid & sim_out
-            intensity = np.where(mask, arr, 0.0)
+        if is_bool_out:
+            mask = valid & raw_out
+            if sec_arr is not None and sec_valid is not None:
+                intensity = np.where(mask, np.abs(x_clean - np.where(sec_valid, sec_arr, 0.0)), 0.0)
+            else:
+                intensity = np.where(mask, np.where(np.abs(x_clean) > 0, x_clean, 1.0), 0.0)
         else:
             mask = valid & (sim_out > threshold)
             intensity = np.where(mask, sim_out, 0.0)
@@ -374,8 +470,8 @@ def run_declarative_scientific_tool(
         both_cnt = max(1, int(np.sum(both)))
         src_cls = param_values.get("source_class", "any")
         dst_cls = param_values.get("target_class", "any")
-        a_int = np.rint(arr).astype(np.int64)
-        b_int = np.rint(sec_arr).astype(np.int64)
+        a_int = np.where(valid, np.rint(np.nan_to_num(arr, nan=0.0)), 0).astype(np.int64)
+        b_int = np.where(sec_valid, np.rint(np.nan_to_num(sec_arr, nan=0.0)), 0).astype(np.int64)
 
         mask = both & (a_int != b_int)
         if str(src_cls).lower() not in ("", "any", "all"):
@@ -397,9 +493,9 @@ def run_declarative_scientific_tool(
 
         # Top class-to-class transitions for live bar chart
         pairs: Dict[str, int] = {}
-        if np.any(both & (a_int != b_int)):
-            sub_a = a_int[both & (a_int != b_int)]
-            sub_b = b_int[both & (a_int != b_int)]
+        if np.any(mask):
+            sub_a = a_int[mask]
+            sub_b = b_int[mask]
             uniq, cnts = np.unique(np.stack([sub_a, sub_b], axis=1), axis=0, return_counts=True)
             order = np.argsort(-cnts)[:6]
             for idx_o in order:
@@ -407,11 +503,16 @@ def run_declarative_scientific_tool(
 
         chart_labels = list(pairs.keys()) or ["Unchanged"]
         chart_vals = [round(c * px_area_m2 / 1e4, 2) for c in pairs.values()] or [round(both_cnt * px_area_m2 / 1e4, 2)]
-        png_url = _encode_mask_or_intensity_png(np.abs(b_int - a_int).astype(np.float64), mask, (244, 63, 94), (245, 158, 11))
+        diff_signed = (b_int - a_int).astype(np.float64)
+        png_url = _encode_mask_or_intensity_png(diff_signed, mask, (244, 63, 94), (20, 184, 166))
         csv_text = _build_csv_string(
             ["transition", "area_ha"],
             [[lbl, val] for lbl, val in zip(chart_labels, chart_vals)],
         )
+        is_any_pair = str(src_cls).lower() in ("", "any", "all") and str(dst_cls).lower() in ("", "any", "all")
+        low_lbl = "Loss / Decrease" if is_any_pair else f"Class {src_cls}"
+        high_lbl = "Gain / Increase" if is_any_pair else f"Class {dst_cls}"
+        sec_name = secondary_file_path.name if secondary_file_path else "comparison layer"
         return {
             "ok": True,
             "pipeline_op": op,
@@ -422,7 +523,7 @@ def run_declarative_scientific_tool(
             ],
             "result_chart": {
                 "type": "bar",
-                "title": "Top Class Transitions (ha)",
+                "title": f"Transitions: {active_file_path.stem} → {Path(sec_name).stem} (ha)",
                 "x_label": "Transition",
                 "y_label": "Area (ha)",
                 "labels": chart_labels,
@@ -434,17 +535,17 @@ def run_declarative_scientific_tool(
                 "coordinates": primary["coordinates"],
                 "legend": {
                     "low_color": "#f43f5e",
-                    "high_color": "#f59e0b",
-                    "low_label": f"Class {src_cls}",
-                    "high_label": f"Class {dst_cls}",
-                    "meaning": f"Highlighted pixels converted ({changed_str}, {changed_pct:.2f}% of scene).",
+                    "high_color": "#14b8a6",
+                    "low_label": low_lbl,
+                    "high_label": high_lbl,
+                    "meaning": f"Comparing {active_file_path.name} vs {sec_name}: {changed_str} changed ({changed_pct:.2f}% of scene).",
                 },
             },
             "export_csv": csv_text,
-            "export_filename": f"{active_file_path.stem}_transitions.csv",
+            "export_filename": f"{active_file_path.stem}_vs_{Path(sec_name).stem}_transitions.csv",
             "interpretation": (
-                f"Detected {changed_str} ({changed_pct:.2f}%) of targeted class conversion; "
-                f"overall scene persistence is {persist_pct:.1f}%."
+                f"Compared {active_file_path.name} → {sec_name}: {changed_str} ({changed_pct:.2f}% of scene) changed; "
+                f"{persist_pct:.1f}% remained stable."
             ),
         }
 

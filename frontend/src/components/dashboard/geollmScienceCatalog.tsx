@@ -34,6 +34,9 @@ const RegionBentoSchema = z
     children: ChildListSchema,
     region: z.string().optional(),
     domainTheme: z.string().optional(),
+    trackWeights: z.array(z.number()).optional(),
+    minHeights: z.array(z.number()).optional(),
+    trackModes: z.array(z.string()).optional(),
   })
   .passthrough();
 
@@ -44,9 +47,13 @@ const BaseWidgetSchema = z
     subtitle: z.string().optional(),
     scope: z.string().optional(),
     dataPath: z.string().optional(),
+    side: z.string().optional(),
+    span: z.number().optional(),
     colSpan: z.number().optional(),
     rowSpan: z.number().optional(),
     heightTier: z.string().optional(),
+    minHeightPx: z.number().nullable().optional(),
+    aspectPreference: z.string().optional(),
     allocatedHeightPx: z.number().nullable().optional(),
     allocatedWidthPx: z.number().nullable().optional(),
     domainTheme: z.string().optional(),
@@ -62,13 +69,56 @@ export const RegionBentoComponent = createComponentImplementation(
   },
   ({ props, buildChild }) => {
     const childIds = Array.isArray(props.children) ? props.children : [];
+    if (childIds.length === 0) return null;
+
     const isBottom = props.region === 'bottom_middle';
+    const rawWeights: number[] = Array.isArray(props.trackWeights)
+      ? props.trackWeights
+      : childIds.map(() => 6);
+    const rawMinH: number[] = Array.isArray(props.minHeights)
+      ? props.minHeights
+      : childIds.map(() => 155);
+    const rawModes: string[] = Array.isArray(props.trackModes)
+      ? props.trackModes
+      : childIds.map(() => 'fr');
+
+    const gridStyle: React.CSSProperties = isBottom
+      ? {
+          gridTemplateColumns: childIds
+            .map((_, i) => `minmax(0, ${Math.max(1, Number(rawWeights[i] || 4))}fr)`)
+            .join(' '),
+        }
+      : {
+          gridTemplateRows: childIds
+            .map((_, i) => {
+              if (rawModes[i] === 'auto') {
+                return 'auto';
+              }
+              const weight = Math.max(1, Number(rawWeights[i] || 6));
+              const minH = Math.max(100, Math.round(Number(rawMinH[i] || 150)));
+              return `minmax(${minH}px, ${weight}fr)`;
+            })
+            .join(' '),
+        };
+
+    const allAutoVertical =
+      !isBottom && childIds.every((_, i) => rawModes[i] === 'auto');
+    const isSingleRightFlex =
+      props.region === 'right' && childIds.length === 1 && !allAutoVertical;
+
     return (
       <div
+        style={
+          isSingleRightFlex
+            ? { gridTemplateRows: 'minmax(180px, 340px)' }
+            : gridStyle
+        }
         className={
           isBottom
-            ? 'grid grid-cols-12 gap-2.5 w-full h-full items-stretch'
-            : 'flex flex-col gap-2.5 w-full min-h-full'
+            ? 'grid gap-2.5 w-full h-full items-stretch'
+            : allAutoVertical || isSingleRightFlex
+            ? 'grid gap-2.5 w-full content-start items-start'
+            : 'grid gap-2.5 w-full min-h-full items-stretch'
         }
       >
         {childIds.map((cid) => (

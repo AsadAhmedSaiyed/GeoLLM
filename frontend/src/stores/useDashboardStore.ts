@@ -70,7 +70,14 @@ export interface WidgetSpecDTO {
   subtitle: string;
   scope: 'task' | 'active_file';
   data_path: string;
+  side?: 'left' | 'right' | 'bottom';
+  order?: number;
+  span?: number;
   col_span: number;
+  row_span?: number;
+  min_height_px?: number | null;
+  allocated_height_px?: number | null;
+  allocated_width_px?: number | null;
   height_tier: 'sm' | 'md' | 'lg';
   tool_config?: ToolConfigDTO | null;
 }
@@ -78,6 +85,8 @@ export interface WidgetSpecDTO {
 export interface DashboardPlanDTO {
   scientific_domain: string;
   domain_theme: DomainTheme;
+  u_layout?: 'full_bottom' | 'left_bottom' | 'right_bottom' | 'pillars';
+  widgets?: WidgetSpecDTO[];
   left: WidgetSpecDTO[];
   right: WidgetSpecDTO[];
   bottom_middle: WidgetSpecDTO[];
@@ -122,6 +131,8 @@ export interface ExpandedWidgetModal {
 export interface TaskDashboardState {
   status: 'idle' | 'loading' | 'ready' | 'error';
   error: string | null;
+  isRegenerating: boolean;
+  regenError: string | null;
   fromCache: boolean;
   scientificDomain: string;
   domainTheme: DomainTheme;
@@ -146,7 +157,21 @@ interface DashboardStoreState {
   setExpandedWidget: (modal: ExpandedWidgetModal | null) => void;
   setTempGlobeOverlay: (overlay: TempGlobeToolOverlay | null) => void;
 
-  setTaskLoading: (taskId: string, activeFilePath?: string | null) => void;
+  setTaskLoading: (taskId: string, activeFilePath?: string | null, isRegen?: boolean) => void;
+  commitDashboardAtomic: (
+    taskId: string,
+    snapshot: {
+      fromCache: boolean;
+      scientificDomain: string;
+      domainTheme: DomainTheme;
+      plan: DashboardPlanDTO;
+      dataModel: Record<string, any>;
+    },
+    a2uiMessages: any[],
+    activeFilePath?: string | null
+  ) => void;
+  setRegenError: (taskId: string, error: string) => void;
+  clearRegenError: (taskId: string) => void;
   setTaskSnapshot: (
     taskId: string,
     payload: {
@@ -173,6 +198,8 @@ interface DashboardStoreState {
 const DEFAULT_TASK_DASH: TaskDashboardState = {
   status: 'idle',
   error: null,
+  isRegenerating: false,
+  regenError: null,
   fromCache: false,
   scientificDomain: 'Geospatial Scientific Analysis',
   domainTheme: 'hydrology_cyan',
@@ -197,9 +224,22 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
   setExpandedWidget: (modal) => set({ expandedWidget: modal }),
   setTempGlobeOverlay: (overlay) => set({ tempGlobeOverlay: overlay }),
 
-  setTaskLoading: (taskId, activeFilePath) =>
+  setTaskLoading: (taskId, activeFilePath, isRegen = false) =>
     set((state) => {
       const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      if (isRegen && prev.status === 'ready' && prev.a2uiMessages.length > 0) {
+        // Atomic regeneration: preserve existing visible dashboard while replacement generates
+        return {
+          byTaskId: {
+            ...state.byTaskId,
+            [taskId]: {
+              ...prev,
+              isRegenerating: true,
+              regenError: null,
+            },
+          },
+        };
+      }
       return {
         byTaskId: {
           ...state.byTaskId,
@@ -207,9 +247,68 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
             ...prev,
             status: 'loading',
             error: null,
+            isRegenerating: false,
+            regenError: null,
             a2uiMessages: [],
             pendingPatches: [],
             activeFilePath: activeFilePath ?? prev.activeFilePath,
+          },
+        },
+      };
+    }),
+
+  commitDashboardAtomic: (taskId, snapshot, a2uiMessages, activeFilePath) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            status: 'ready',
+            error: null,
+            isRegenerating: false,
+            regenError: null,
+            fromCache: snapshot.fromCache,
+            scientificDomain: snapshot.scientificDomain,
+            domainTheme: snapshot.domainTheme || 'hydrology_cyan',
+            plan: snapshot.plan,
+            dataModel: snapshot.dataModel,
+            a2uiMessages,
+            pendingPatches: [],
+            activeFilePath:
+              snapshot.dataModel?.active_file?.path || activeFilePath || prev.activeFilePath,
+            versionNonce: prev.versionNonce + 1,
+          },
+        },
+      };
+    }),
+
+  setRegenError: (taskId, error) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            isRegenerating: false,
+            regenError: error,
+          },
+        },
+      };
+    }),
+
+  clearRegenError: (taskId) =>
+    set((state) => {
+      const prev = state.byTaskId[taskId];
+      if (!prev) return state;
+      return {
+        byTaskId: {
+          ...state.byTaskId,
+          [taskId]: {
+            ...prev,
+            regenError: null,
           },
         },
       };
