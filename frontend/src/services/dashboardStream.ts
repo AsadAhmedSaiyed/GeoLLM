@@ -17,9 +17,9 @@ class DashboardStreamError extends Error {
 function computeUGeometry(): Record<string, number> {
   const gap = 10;
   if (typeof window === 'undefined') {
-    const leftW = 360;
-    const rightW = 360;
-    const bottomH = 244;
+    const leftW = 320;
+    const rightW = 320;
+    const bottomH = 224;
     const leftFullH = 825;
     const rightFullH = 510;
     const bottomCenterW = 840;
@@ -48,12 +48,12 @@ function computeUGeometry(): Record<string, number> {
   const sw = window.innerWidth;
   const sh = window.innerHeight;
   // Exact fixed outer U-shape CSS formulas from DashboardShell.tsx:
-  // Left wing:  top: 50px, left: 58px, width: min(360px, 25vw), bottom-edge: 10px
-  // Right wing: top: 14px, right: 14px, width: min(360px, 25vw), bottom-edge: 10px
-  // Bottom dock: height: clamp(220px, 28vh, 268px), bottom: 10px
-  const leftW = Math.min(360, Math.round(sw * 0.25));
-  const rightW = Math.min(360, Math.round(sw * 0.25));
-  const bottomH = Math.min(268, Math.max(220, Math.round(sh * 0.28)));
+  // Left wing:  top: 50px, left: 58px, width: min(320px, 23vw), bottom-edge: 10px
+  // Right wing: top: 14px, right: 14px, width: min(320px, 23vw), bottom-edge: 10px
+  // Bottom dock: height: clamp(190px, 26vh, 236px), bottom: 10px
+  const leftW = Math.min(320, Math.round(sw * 0.23));
+  const rightW = Math.min(320, Math.round(sw * 0.23));
+  const bottomH = Math.min(236, Math.max(190, Math.round(sh * 0.26)));
 
   const overlaysEl = document.querySelector('[data-analysis-overlays-slot="true"]') as HTMLElement | null;
   const measuredOverlaysH = overlaysEl

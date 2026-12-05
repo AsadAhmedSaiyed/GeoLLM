@@ -68,11 +68,6 @@ export interface WidgetSpecDTO {
   data_path: string;
   side?: 'left' | 'right' | 'bottom';
   order?: number;
-  size?: string;
-  cell_w?: number;
-  cell_h?: number;
-  grid_col?: number | null;
-  grid_row?: number | null;
   span?: number;
   col_span: number;
   row_span?: number;

@@ -9,11 +9,6 @@ import {
   HeatmapChart,
   SankeyChart,
   RadarChart,
-  GaugeChart,
-  TreemapChart,
-  SunburstChart,
-  PictorialBarChart,
-  EffectScatterChart,
 } from 'echarts/charts';
 import {
   GridComponent,
@@ -25,7 +20,6 @@ import {
   MarkLineComponent,
   MarkPointComponent,
   DatasetComponent,
-  PolarComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 
@@ -38,11 +32,6 @@ echarts.use([
   HeatmapChart,
   SankeyChart,
   RadarChart,
-  GaugeChart,
-  TreemapChart,
-  SunburstChart,
-  PictorialBarChart,
-  EffectScatterChart,
   GridComponent,
   TooltipComponent,
   LegendComponent,
@@ -52,7 +41,6 @@ echarts.use([
   MarkLineComponent,
   MarkPointComponent,
   DatasetComponent,
-  PolarComponent,
   CanvasRenderer,
 ]);
 
@@ -318,7 +306,7 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
     if (onPointLeave) chart.on('mouseout', onPointLeave);
   }, [onPointClick, onPointHover, onPointLeave]);
 
-  const clampedH = Math.max(54, Math.min(440, height));
+  const clampedH = Math.max(85, Math.min(340, height));
   return (
     <div
       ref={containerRef}

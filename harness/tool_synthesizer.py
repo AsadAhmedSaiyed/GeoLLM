@@ -235,17 +235,11 @@ def _build_prompt(
     file_names: List[str],
     packages: List[str],
     avoid_titles: List[str],
-    existing_widgets: Optional[List[str]] = None,
 ) -> str:
     avoid_block = (
         "- Do NOT reuse these tool ideas (already used in this task or previous generation): "
         + json.dumps(avoid_titles) + "\n"
         if avoid_titles else ""
-    )
-    comp_block = (
-        "- Static charts ALREADY visible on this dashboard (compute interactive what-if physics/masks/thresholds that COMPLEMENT them rather than repeating the same static plot): "
-        + json.dumps(existing_widgets) + "\n"
-        if existing_widgets else ""
     )
     return f"""Design ONE interactive scientific analysis tool for a geospatial dashboard.
 
@@ -279,7 +273,7 @@ installed - you may import ANY of them: {json.dumps(packages)}.
 - The default control values MUST produce a non-empty, non-zero result.
 - Must run in a few seconds on downsampled arrays (load_layer defaults to <=360 px).
 - Prefer returning metrics + (result_chart or table); add an overlay only when a map is meaningful.
-{avoid_block}{comp_block}
+{avoid_block}
 ## Output - return ONLY this JSON object
 {{
   "tool_title": "short specific title",
@@ -369,7 +363,6 @@ def synthesize_or_load_file_tool(
     result_science: Optional[Dict[str, Any]] = None,
     force_regenerate: bool = False,
     avoid_titles: Optional[List[str]] = None,
-    existing_widgets: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Return the verified tool spec (INCLUDING kernel_code) for `active_file`; cached per file."""
     file_name = str(active_file.get("file_name") or "")
@@ -392,14 +385,7 @@ def synthesize_or_load_file_tool(
         file_names = sorted(list_workspace_rasters(run_dir, active_path).keys())
         avoid = list(avoid_titles or []) + cached_tool_titles(run_dir, exclude_file=file_name)
         prompt = _build_prompt(
-            question,
-            result_science or {},
-            active_file,
-            siblings,
-            file_names,
-            installed_packages(),
-            avoid,
-            existing_widgets=existing_widgets,
+            question, result_science or {}, active_file, siblings, file_names, installed_packages(), avoid
         )
         messages: List[Dict[str, str]] = [
             {

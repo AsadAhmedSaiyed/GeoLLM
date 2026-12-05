@@ -23,7 +23,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from harness.dem_discovery import has_3d_capability
-from harness.widget_catalog import get_compatible_widgets_for_kinds
 from harness.science_stats import (
     compute_bivariate_scatter,
     compute_categorical_sankey,
@@ -1320,15 +1319,14 @@ def build_dashboard_data_model_and_manifest(
 
     primary_data = active_file_bundle["primary_chart_data"]
     primary_count = len(primary_data.get("classes") or primary_data.get("bins") or [])
-    is_primary_cat = bool(active_file_bundle.get("is_categorical"))
     manifest: List[Dict[str, Any]] = [
         {
             "dataPath": "/active_file/primary_chart_data",
             "scope": "active_file",
             "compatibleWidgets": (
-                get_compatible_widgets_for_kinds(["classes"])
-                if is_primary_cat
-                else get_compatible_widgets_for_kinds(["distribution"])
+                ["DonutBreakdown", "RankedBarChart"]
+                if active_file_bundle.get("is_categorical")
+                else ["DistributionPlot"]
             ),
             "itemCount": primary_count,
             "title": f"{active_file_bundle['title']} Distribution & Class Share",
@@ -1338,7 +1336,7 @@ def build_dashboard_data_model_and_manifest(
         {
             "dataPath": "/active_file/kpis",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["kpis", "active_stats"]),
+            "compatibleWidgets": ["KpiSparkStrip"],
             "itemCount": min(4, len(active_file_bundle.get("kpis") or [])),
             "title": f"{active_file_bundle['title']} Key Measurements",
             "unit": active_file_bundle["unit"],
@@ -1349,7 +1347,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/combo_dist_cdf",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["combo"]),
+            "compatibleWidgets": ["ComboBarLine"],
             "itemCount": len(active_file_bundle["combo_dist_cdf"].get("labels") or []),
             "title": active_file_bundle["combo_dist_cdf"].get("title", "Distribution & Cumulative %"),
             "unit": "%",
@@ -1359,7 +1357,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/ranked_breakdown",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["ranked", "classes"]),
+            "compatibleWidgets": ["RankedBarChart", "DonutBreakdown"],
             "itemCount": len(active_file_bundle["ranked_breakdown"]),
             "title": f"{active_file_bundle['title']} Ranked Share Breakdown",
             "unit": "%",
@@ -1369,7 +1367,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/polar_rose",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["polar"]),
+            "compatibleWidgets": ["PolarRose"],
             "itemCount": len(active_file_bundle["polar_rose"].get("sectors") or []),
             "title": active_file_bundle["polar_rose"].get("title", "Directional Gradient Rose"),
             "unit": "%",
@@ -1380,7 +1378,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/spatial_profile",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["series"]),
+            "compatibleWidgets": ["TimeSeriesPlot"],
             "itemCount": len(sp_ds.get("values") or []),
             "title": str(sp_ds.get("title") or f"{active_file_bundle['title']} West–East Transect"),
             "unit": str(sp_ds.get("unit") or active_file_bundle["unit"]),
@@ -1391,7 +1389,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/quadrant_breakdown",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["quadrant", "boxplot"]),
+            "compatibleWidgets": ["BoxViolinPlot"],
             "itemCount": len(qb_ds.get("categories") or []),
             "title": str(qb_ds.get("title") or f"{active_file_bundle['title']} Quadrant Spread"),
             "unit": str(qb_ds.get("unit") or active_file_bundle["unit"]),
@@ -1402,7 +1400,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/matrix_view",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["matrix"]),
+            "compatibleWidgets": ["HeatmapMatrix"],
             "itemCount": len(mv_ds.get("row_labels") or []),
             "title": str(mv_ds.get("title") or "Layer Interaction Matrix"),
             "unit": str(mv_ds.get("unit") or ""),
@@ -1413,7 +1411,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/bivariate_scatter",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["scatter"]),
+            "compatibleWidgets": ["ScatterRegression"],
             "itemCount": len(sc_ds.get("points") or []),
             "title": str(sc_ds.get("title") or "Active Layer Cross-Layer Regression"),
             "unit": str(sc_ds.get("unit") or ""),
@@ -1424,7 +1422,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/zonal_boxplot",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["boxplot"]),
+            "compatibleWidgets": ["BoxViolinPlot"],
             "itemCount": len(zb_ds.get("categories") or []),
             "title": str(zb_ds.get("title") or "Active Layer Zonal Quartile Spread"),
             "unit": str(zb_ds.get("unit") or ""),
@@ -1435,7 +1433,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/active_file/sankey_transitions",
             "scope": "active_file",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["sankey"]),
+            "compatibleWidgets": ["SankeyFlow"],
             "itemCount": len(sk_ds.get("nodes") or []),
             "title": str(sk_ds.get("title") or "Active Layer Transition Flow"),
             "unit": str(sk_ds.get("unit") or "km²"),
@@ -1448,7 +1446,7 @@ def build_dashboard_data_model_and_manifest(
         manifest.append({
             "dataPath": "/task/timeline",
             "scope": "task",
-            "compatibleWidgets": get_compatible_widgets_for_kinds(["timeline", "series"]),
+            "compatibleWidgets": ["TemporalAnimationPlayer", "TimeSeriesPlot"],
             "itemCount": len(timeline.get("frames") or []),
             "title": str(timeline.get("metric_name") or timeline.get("title") or "Multi-Date Temporal Progression"),
             "unit": str(timeline.get("unit") or ""),
@@ -1457,13 +1455,13 @@ def build_dashboard_data_model_and_manifest(
         })
 
     kind_to_widgets: Dict[str, List[str]] = {
-        "distribution": get_compatible_widgets_for_kinds(["distribution"]),
-        "matrix_2d": get_compatible_widgets_for_kinds(["matrix"]),
-        "scatter": get_compatible_widgets_for_kinds(["scatter"]),
-        "boxplot": get_compatible_widgets_for_kinds(["boxplot"]),
-        "sankey": get_compatible_widgets_for_kinds(["sankey"]),
-        "polar_rose": get_compatible_widgets_for_kinds(["polar"]),
-        "combo_bar_line": get_compatible_widgets_for_kinds(["combo", "series"]),
+        "distribution": ["DistributionPlot"],
+        "matrix_2d": ["HeatmapMatrix"],
+        "scatter": ["ScatterRegression"],
+        "boxplot": ["BoxViolinPlot"],
+        "sankey": ["SankeyFlow"],
+        "polar_rose": ["PolarRose"],
+        "combo_bar_line": ["ComboBarLine", "TimeSeriesPlot"],
     }
 
     _mirrored_to_active_file = {
@@ -1482,8 +1480,7 @@ def build_dashboard_data_model_and_manifest(
         path_str = f"/task/datasets/{k}"
         if isinstance(ds, list):
             interp = _synthesize_interpretation(ds)
-            compat_kinds = ["layers", "ranked", "classes"] if "layer" in k else ["ranked", "classes"]
-            compat_list = get_compatible_widgets_for_kinds(compat_kinds)
+            compat_list = ["DonutBreakdown", "RankedBarChart"] if len(ds) <= 3 else ["RankedBarChart", "DonutBreakdown"]
             manifest.append({
                 "dataPath": path_str,
                 "scope": "task",
@@ -1519,7 +1516,7 @@ def build_dashboard_data_model_and_manifest(
                 manifest.append({
                     "dataPath": path_str,
                     "scope": "task",
-                    "compatibleWidgets": get_compatible_widgets_for_kinds(["series", "combo"]),
+                    "compatibleWidgets": ["TimeSeriesPlot", "ComboBarLine"],
                     "itemCount": len(ds.get("labels") or []),
                     "title": ds.get("title", humanize_key(k)),
                     "unit": ds.get("unit", ""),
