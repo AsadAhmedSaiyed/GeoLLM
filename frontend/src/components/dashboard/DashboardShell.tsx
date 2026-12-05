@@ -6,9 +6,7 @@ import {
   SurfaceModel,
 } from '@a2ui/web_core/v0_9';
 import { geollmScienceCatalog } from './geollmScienceCatalog';
-import {
-  ExpandedWidgetModalView,
-} from './ScientificWidgets';
+import { ExpandedWidgetModalView } from './widgetLibrary/ExpandedWidgetModal';
 import { useDashboardStore } from '@/stores/useDashboardStore';
 import {
   streamTaskDashboard,
@@ -267,19 +265,19 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* U-SHAPE LEFT WING (Fixed width; scrollable vertically when widgets exceed wing height) */}
+      {/* U-SHAPE LEFT WING (2-col Bento Grid; empty cells transparent & click-through) */}
       {showRegions && (isError || isLoading || leftCount > 0) && (
         <div
           data-dashboard-region="left"
           data-u-extend-left={extendLeft ? 'true' : 'false'}
           className={`absolute top-[50px] left-[58px] ${
             extendLeft
-              ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
+              ? 'bottom-[calc(10px+clamp(220px,28vh,268px)+10px)]'
               : 'bottom-2.5'
-          } w-[min(320px,23vw)] z-20 pointer-events-auto overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full`}
+          } w-[min(360px,25vw)] z-20 pointer-events-none overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full`}
         >
           {isError ? (
-            <div className="rounded-lg bg-card border border-red-500/30 p-3 text-xs text-red-400 shadow-2xl space-y-2">
+            <div className="pointer-events-auto rounded-lg bg-card border border-red-500/30 p-3 text-xs text-red-400 shadow-2xl space-y-2">
               <div className="font-semibold text-[11.5px]">Dashboard Planner Error</div>
               <div className="font-mono text-[10px] bg-red-500/10 border border-red-500/30 rounded px-2 py-1.5 break-words">
                 {taskDash?.error || 'LLM planner failed'}
@@ -299,7 +297,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               </button>
             </div>
           ) : isLoading && !surfaces.left ? (
-            <div className="h-full flex flex-col gap-2.5 min-h-0">
+            <div className="pointer-events-auto h-full flex flex-col gap-2.5 min-h-0">
               {[1, 2].map((i) => (
                 <div
                   key={i}
@@ -319,20 +317,20 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* U-SHAPE HORIZONTAL BOTTOM BASE (Fixed height; proportional CSS Grid columns) */}
+      {/* U-SHAPE HORIZONTAL BOTTOM BASE (K-col × 2-row Bento Grid; empty cells click-through) */}
       {showRegions && (isLoading || bottomCount > 0) && (
         <div
           data-dashboard-region="bottom_middle"
           data-u-extend-left={extendLeft ? 'true' : 'false'}
           data-u-extend-right={extendRight ? 'true' : 'false'}
           className={`absolute bottom-2.5 ${
-            extendLeft ? 'left-[58px]' : 'left-[calc(58px+min(320px,23vw)+10px)]'
+            extendLeft ? 'left-[58px]' : 'left-[calc(58px+min(360px,25vw)+10px)]'
           } ${
-            extendRight ? 'right-3.5' : 'right-[calc(14px+min(320px,23vw)+10px)]'
-          } h-[clamp(190px,26vh,236px)] z-20 pointer-events-auto overflow-hidden [&>div]:h-full`}
+            extendRight ? 'right-3.5' : 'right-[calc(14px+min(360px,25vw)+10px)]'
+          } h-[clamp(220px,28vh,268px)] z-20 pointer-events-none overflow-hidden [&>div]:h-full`}
         >
           {isLoading && !surfaces.bottom ? (
-            <div className="grid grid-cols-12 gap-2.5 h-full">
+            <div className="pointer-events-auto grid grid-cols-12 gap-2.5 h-full">
               <div className="col-span-7 h-full rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
               <div className="col-span-5 h-full rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
             </div>
@@ -342,13 +340,13 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* U-SHAPE RIGHT WING (Fixed width; Analysis Overlays preserved at top and excluded from widget space) */}
+      {/* U-SHAPE RIGHT WING (2-col Bento Grid below Analysis Overlays) */}
       <div
         className={`absolute top-3.5 right-3.5 ${
           showRegions && extendRight && (isLoading || bottomCount > 0)
-            ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
+            ? 'bottom-[calc(10px+clamp(220px,28vh,268px)+10px)]'
             : 'bottom-2.5'
-        } w-[min(320px,23vw)] z-20 pointer-events-none flex flex-col gap-2.5 overflow-hidden`}
+        } w-[min(360px,25vw)] z-20 pointer-events-none flex flex-col gap-2.5 overflow-hidden`}
       >
         <div data-analysis-overlays-slot="true" className="w-full flex flex-col gap-2.5 shrink-0">
           {rightColumnTopSlot}
@@ -357,10 +355,10 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
           <div
             data-dashboard-region="right"
             data-u-extend-right={extendRight ? 'true' : 'false'}
-            className="pointer-events-auto flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full"
+            className="pointer-events-none flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full"
           >
             {isLoading && !surfaces.right ? (
-              <div className="h-full flex flex-col gap-2.5 min-h-0">
+              <div className="pointer-events-auto h-full flex flex-col gap-2.5 min-h-0">
                 {[1, 2].map((i) => (
                   <div
                     key={i}

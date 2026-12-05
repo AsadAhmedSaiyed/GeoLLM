@@ -33,9 +33,11 @@ from harness.dashboard_schema import (
     DashboardPlan,
     _available_tool_modes_for_workspace,
     compile_plan_to_a2ui_messages,
+    compute_bento_grid,
     compute_u_arm_dimensions,
     validate_unified_plan,
 )
+from harness.widget_catalog import WIDGET_CATALOG, select_planner_shortlist
 
 DASHBOARD_CACHE_FILENAME = "dashboard_spec.json"
 MAX_REPAIR_RETRIES = 2
@@ -56,10 +58,9 @@ def _call_dashboard_llm_messages(
     dash_model = (
         os.environ.get("GEOLLM_DASHBOARD_MODEL", "").strip()
         or os.environ.get("GEOLLM_UI_MODEL", "").strip()
-        or os.environ.get("GEOLLM_VISION_MODEL", "").strip()
-        or "google/gemini-3.8-flash"
+        or "anthropic/claude-haiku-5.5"
     )
-    fallback_model = os.environ.get("GEOLLM_MODEL", "").strip() or "google/gemini-3.8-flash"
+    fallback_model = os.environ.get("GEOLLM_MODEL", "").strip() or "anthropic/claude-haiku-5.5"
 
     if key or llm.PROVIDER == "openrouter":
         if not key:
@@ -73,13 +74,15 @@ def _call_dashboard_llm_messages(
             candidate_models.append(fallback_model)
         last_err: Optional[str] = None
         for target_model in candidate_models:
-            payload = {
+            payload: Dict[str, Any] = {
                 "model": target_model,
                 "messages": messages,
                 "temperature": temperature,
-                "max_tokens": 4096,
+                "max_tokens": 8192,
                 "response_format": {"type": "json_object"},
             }
+            if "gemini" in target_model.lower():
+                payload["reasoning"] = {"effort": "none"}
             print(
                 f"[A2UI Dashboard] Calling OpenRouter LLM planner → model={target_model}, "
                 f"turns={len(messages)}, temperature={temperature}...",
@@ -138,23 +141,29 @@ def _extract_json_dict(raw_text: str) -> Dict[str, Any]:
     end = text.rfind("}")
     if start != -1 and end != -1 and end > start:
         text = text[start : end + 1]
-    return json.loads(text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        # Clean common LLM trailing commas before closing } or ]
+        cleaned = re.sub(r",\s*([}\]])", r"\1", text)
+        return json.loads(cleaned)
 
 
 def _build_u_geometry_summary(u_geometry: Dict[str, Any]) -> Dict[str, Any]:
-    """Summarize exact available pixel boxes for each U-layout corner-ownership choice."""
+    """Summarize exact available pixel boxes and 2D Bento cell grids for each `u_layout`."""
+    bento_by_mode = {
+        mode: compute_bento_grid(u_geometry, mode)  # type: ignore[arg-type]
+        for mode in ("full_bottom", "left_bottom", "right_bottom", "pillars")
+    }
     return {
         "fixed_outer_frame": {
-            "left_wing_width_px": int(u_geometry.get("left_w") or 320),
-            "right_wing_width_px": int(u_geometry.get("right_w") or 320),
-            "bottom_dock_height_px": int(u_geometry.get("bottom_h") or 224),
+            "left_wing_width_px": int(u_geometry.get("left_w") or 360),
+            "right_wing_width_px": int(u_geometry.get("right_w") or 360),
+            "bottom_dock_height_px": int(u_geometry.get("bottom_h") or 244),
             "analysis_overlays_excluded_top_right_px": int(u_geometry.get("overlays_h") or 280),
             "gap_px": int(u_geometry.get("gap_px") or 10),
         },
-        "available_arm_dimensions_by_u_layout": {
-            mode: compute_u_arm_dimensions(u_geometry, mode)  # type: ignore[arg-type]
-            for mode in ("full_bottom", "left_bottom", "right_bottom", "pillars")
-        },
+        "bento_cell_grids_by_u_layout": bento_by_mode,
     }
 
 
@@ -213,7 +222,26 @@ def generate_or_load_dashboard_plan(
                     previous_plan=None,
                     repair_minor_issues=True,
                 )
-                messages = compile_plan_to_a2ui_messages(validated, evidence["data_model"])
+                # Keep cached ToolWorkbench title/controls 100% synced with disk task_tool.json
+                if any(w.widget_type == "ToolWorkbench" for w in validated.widgets):
+                    from harness.dashboard_schema import DeclarativeToolSpec, ToolConfigSpec
+                    from harness.tool_synthesizer import load_cached_tool, public_tool_spec
+
+                    disk_tool = load_cached_tool(run_dir)
+                    if disk_tool and disk_tool.get("kernel_code"):
+                        pub = public_tool_spec(disk_tool)
+                        for w in validated.widgets:
+                            if w.widget_type != "ToolWorkbench":
+                                continue
+                            if w.tool_config is None:
+                                w.tool_config = ToolConfigSpec()
+                            w.tool_config.declarative_tool = DeclarativeToolSpec.model_validate(pub)
+                            if pub.get("target_layer"):
+                                w.tool_config.target_layer = str(pub["target_layer"])
+                            w.title = pub["tool_title"]
+                            if pub.get("scientific_goal"):
+                                w.subtitle = pub["scientific_goal"]
+                messages = compile_plan_to_a2ui_messages(validated, evidence["data_model"], u_geometry=u_geometry)
                 print(
                     f"[A2UI Dashboard] Loaded cached unified plan from {cache_path.as_posix()} (0 LLM calls) → "
                     f"u_layout={validated.u_layout}, widgets={len(validated.widgets)} "
@@ -234,24 +262,32 @@ def generate_or_load_dashboard_plan(
     allowed_tool_modes = _available_tool_modes_for_workspace(siblings, has_temporal)
 
     geom_summary = _build_u_geometry_summary(u_geometry)
+    seed = int(time.time()) if force_regenerate else 0
+    widget_shortlist = select_planner_shortlist(manifest, seed=seed, limit=36)
 
     regen_block = ""
     if force_regenerate and previous_plan is not None:
-        seed = int(time.time())
         remaining_u = [
             m for m in ("full_bottom", "left_bottom", "right_bottom", "pillars")
             if m != previous_plan.u_layout
         ]
         lens = _derive_data_driven_lens(manifest, allowed_tool_modes, seed)
+        prev_chart_paths = [
+            w.data_path
+            for w in previous_plan.widgets
+            if WIDGET_CATALOG.get(w.widget_type, {}).get("family") != "glance"
+            and w.widget_type != "ToolWorkbench"
+        ]
         regen_block = f"""
 ### 0. FRESH REGENERATION DIRECTIVE (Seed {seed})
-Design a **brand-new, unanchored dashboard composition** from scratch within the fixed U-shaped space:
+Design a **brand-new, unanchored iOS/Android Bento composition** from scratch within the U-shaped grid:
 - **Required `u_layout` change:** Do NOT use `u_layout="{previous_plan.u_layout}"`. Choose from `{json.dumps(remaining_u)}`.
+- **Chart Variety Requirement:** Swap at least 2 charts to different `(widget_type, data_path)` pairs from `DatasetManifest` than the previous charts: `{json.dumps(prev_chart_paths)}`. Explore new visual widget types from the 100-widget shortlist!
 - **Analytical Lens for This Generation:** {lens}
-- **Size Hierarchy:** Avoid uniform `6+6` splits; pair compact cards (`KpiSparkStrip`, `ToolWorkbench`) with dominant hero or panoramic visualizations (`span: 8..12`).
+- **Bento Size Hierarchy:** Mix compact `1x1` / `2x1` / `1x2` glance tiles & gauges with `2x2` analytical cards and `2x3` / `3x2` / `4x2` hero visualizations.
 """
 
-    prompt = f"""Design ONE unified, task-specific Scientific Geospatial Dashboard within the fixed U-shaped space around the central 3D globe for task `{task_id}`.
+    prompt = f"""Design ONE unified, task-specific Scientific Geospatial Bento Dashboard within the fixed U-shaped 2D cell grid around the central 3D globe for task `{task_id}`.
 {regen_block}
 ### 1. Task Context
 - **User Query:** {question or "Geospatial scientific analysis"}
@@ -260,17 +296,18 @@ Design a **brand-new, unanchored dashboard composition** from scratch within the
 - **Viewport Tier:** {viewport_tier}
 - **Has Multi-Date Georeferenced Timeline:** {has_temporal}
 
-### 2. Exact Available U-Shaped Geometry (Fixed Outer Structure — Analysis Overlays Excluded)
-Left, Right (strictly below Analysis Overlays), and Bottom are **three connected sides of ONE U-shaped available space**, NOT three separate layouts.
-Choose `u_layout` (`"full_bottom"`, `"left_bottom"`, `"right_bottom"`, or `"pillars"`) and place widgets across `"left"`, `"right"`, and `"bottom"` so EVERY widget's allocated width and height strictly satisfies its `min_w` and `min_h` below:
+### 2. Exact Available U-Shaped 2D Bento Grid (Fixed Outer Frame — Analysis Overlays Excluded)
+Left (2 cols × N rows), Right (2 cols × M rows strictly below Analysis Overlays), and Bottom (K cols × 2 rows) form ONE continuous 2D Bento cell canvas around the globe.
+Unoccupied cells remain transparent so the 3D globe breathes through cleanly — do NOT cram widgets everywhere just to fill space!
+Choose `u_layout` (`"full_bottom"`, `"left_bottom"`, `"right_bottom"`, or `"pillars"`) and assign each widget `side` + `size` (`"1x1"`, `"2x1"`, `"1x2"`, `"2x2"`, `"2x3"`, `"2x4"`, `"3x1"`, `"3x2"`, `"4x2"`) fitting inside the chosen grid below:
 ```json
 {json.dumps(geom_summary, indent=2)}
 ```
-*(Note: If a chosen `u_layout` leaves `"right"` with small height below Analysis Overlays, you may place 0 widgets on `"right"` or place only a compact widget whose `min_h` fits.)*
 
-### 3. Widget Requirements Catalog (Minimum & Preferred Pixel Dimensions)
+### 3. Curated Pre-Built Widget Library (Selected from 100 Verified Bento Widgets)
+Pick `widget_type` and one of its `supported_sizes` directly from this list (do NOT invent unrendered widget types):
 ```json
-{json.dumps(WIDGET_REQUIREMENTS_CATALOG, indent=2)}
+{json.dumps(widget_shortlist, indent=2)}
 ```
 
 ### 4. Verified DatasetManifest Allowlist (Bind `data_path` ONLY to these exact paths; use each at most ONCE)
@@ -285,17 +322,14 @@ Choose `u_layout` (`"full_bottom"`, `"left_bottom"`, `"right_bottom"`, or `"pill
 {json.dumps(siblings[:10], indent=2)}
 ```
 
-### 6. Unified Layout & Dynamic Sizing Rules
-1. **Zero Predefined Widget-to-Side Rules:** Place ANY widget (`TemporalAnimationPlayer`, `ToolWorkbench`, `KpiSparkStrip`, `DistributionPlot`, `SankeyFlow`, `ScatterRegression`, etc.) on whichever side (`"left"`, `"right"`, or `"bottom"`) best fits its data, aspect ratio, and minimum dimensions.
-2. **True Dynamic Sizing & Asymmetric Composition (Avoid `2+2+2` and `6/6` Symmetry!):**
-   - Widgets on the same side share that side's length proportionally to their `span` (values on an occupied side should sum to `12`).
-   - **`KpiSparkStrip` is content-sized (`auto`, ~140px tall on `left`/`right`):** placing `KpiSparkStrip` (`span: 3`) in a wing leaves `~420px+` for a tall hero chart (`span: 9`) OR two medium charts (`span: 5` + `span: 4`) in that same wing!
-   - **Vary widget counts and sizes across the U-shape:** Do NOT default to `pillars` with 2 equal widgets per side (`2/2/2` with `6/6`). Actively consider asymmetric arrangements that fit the pixel budget — e.g., a single full-height hero chart (`span: 12`) on `left` or `right`, a single panoramic chart (`span: 12`) or 3 asymmetric cards (`5+4+3` or `6+3+3`) across `full_bottom` / `left_bottom` / `right_bottom`, or a 3-widget wing (`KpiSparkStrip` + 2 charts) paired with a 1-widget hero wing.
-   - Check the math: on side `S` with usable height/width `L` and `N` flex widgets, verify every widget gets `>= min_h` (on `left`/`right`) and `>= min_w` (on `bottom`)!
-3. **Scientific Quality, Chart Diversity & Interactivity:**
-   - **Strictly 1 widget per chart `widget_type` across the entire dashboard:** NEVER include two `DistributionPlot`s, two `DonutBreakdown`s, or two `TimeSeriesPlot`s when other chart types (`HeatmapMatrix`, `ScatterRegression`, `ComboBarLine`, `PolarRose`, `BoxViolinPlot`, `RankedBarChart`, `SankeyFlow`, `TemporalAnimationPlayer`) are available in `DatasetManifest`.
-   - Include 4–7 high-value widgets total (zero duplicate datasets).
-   - Include at least 1 interactive `ToolWorkbench` with a real task-specific `declarative_tool` (`tool_title`, `scientific_goal`, `pipeline_op`, `formula` when `formula_sim`, `controls`, `target_layer`).
+### 6. iOS/Android Bento Sizing & Visual Clarity Rules
+1. **Cell Grid Fit:**
+   - `"left"` and `"right"` have **2 columns**: valid widths are `1` or `2` (`1x1`, `1x2`, `2x1`, `2x2`, `2x3`, `2x4`). Place two `1x1` or `1x2` widgets consecutively to sit side-by-side!
+   - `"bottom"` has **2 rows**: valid heights are `1` or `2` (`1x1`, `2x1`, `3x1`, `1x2`, `2x2`, `3x2`, `4x2`). Panoramic plots (`3x2`, `4x2`) shine along `"bottom"`.
+2. **Purposeful Composition (No Clutter!):** Include **5–8 high-value widgets** total — every widget must earn its slot with a distinct scientific graphic. Pair 1–2 compact glance/gauge tiles (`1x1`, `2x1`, `1x2`) with 3–5 medium/hero visual charts (`2x2`, `2x3`, `3x2`, `4x2`) + 1 interactive `ToolWorkbench` (`2x3` or `3x2`).
+3. **File-First Dashboard & Diversity:**
+   - At most **1–2 widgets** may bind to static `/task/*` paths (`TemporalAnimationPlayer`, `/task/datasets/*`). Bind ALL other widgets (charts, gauges, glance tiles, `ToolWorkbench`) to `/active_file/*` paths so clicking any GeoTIFF in Analysis Overlays refreshes the dashboard in `<100ms`!
+   - **Strictly 1 widget per `widget_type` across the entire dashboard** — zero duplicates.
    - Give every widget a clear, layman-friendly `title` and concise 1-sentence `subtitle`.
 
 ### 7. Required Output JSON Schema
@@ -318,7 +352,7 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
         {"role": "user", "content": prompt},
     ]
 
-    temp = 0.85 if force_regenerate else 0.35
+    temp = 0.65 if force_regenerate else 0.30
     validated_plan: Optional[DashboardPlan] = None
     last_errors: List[str] = []
 
@@ -391,6 +425,47 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
             )
 
     assert validated_plan is not None
+
+    # Synthesize & Docker dry-run-verify a real file-specific tool micro-kernel for ToolWorkbench widgets
+    active_file_bundle = (evidence.get("data_model") or {}).get("active_file") or {}
+    if active_file_bundle.get("file_name") and any(w.widget_type == "ToolWorkbench" for w in validated_plan.widgets):
+        from harness.dashboard_schema import DeclarativeToolSpec, ToolConfigSpec
+        from harness.tool_synthesizer import (
+            clear_task_tools,
+            public_tool_spec,
+            synthesize_or_load_file_tool,
+        )
+
+        avoid_tool_titles = clear_task_tools(run_dir) if force_regenerate else []
+        existing_widget_summaries = [
+            f"{w.widget_type}: {w.title} ({w.data_path})"
+            for w in validated_plan.widgets
+            if w.widget_type != "ToolWorkbench"
+        ]
+        for w in validated_plan.widgets:
+            if w.widget_type != "ToolWorkbench":
+                continue
+            spec = synthesize_or_load_file_tool(
+                task_id=task_id,
+                run_dir=run_dir,
+                question=question,
+                active_file=active_file_bundle,
+                siblings=siblings,
+                result_science=result_science,
+                force_regenerate=force_regenerate,
+                avoid_titles=avoid_tool_titles,
+                existing_widgets=existing_widget_summaries,
+            )
+            pub = public_tool_spec(spec)
+            avoid_tool_titles.append(pub["tool_title"])
+            if w.tool_config is None:
+                w.tool_config = ToolConfigSpec()
+            w.tool_config.declarative_tool = DeclarativeToolSpec.model_validate(pub)
+            w.tool_config.target_layer = pub.get("target_layer") or str(active_file_bundle.get("file_name") or "")
+            w.title = pub["tool_title"]
+            if pub.get("scientific_goal"):
+                w.subtitle = pub["scientific_goal"]
+
     print(
         f"[A2UI Dashboard] Validated unified plan (u_layout={validated_plan.u_layout}, "
         f"repair_notes={len(last_errors)}) → domain=\"{validated_plan.scientific_domain}\", "
@@ -409,5 +484,5 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
     except Exception as exc:
         print(f"[A2UI Dashboard] Could not write cache {cache_path}: {exc}", flush=True)
 
-    messages = compile_plan_to_a2ui_messages(validated_plan, evidence["data_model"])
+    messages = compile_plan_to_a2ui_messages(validated_plan, evidence["data_model"], u_geometry=u_geometry)
     return validated_plan, messages, False

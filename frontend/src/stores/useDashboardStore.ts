@@ -23,12 +23,8 @@ export interface DynamicControlDTO {
 export interface DeclarativeToolDTO {
   tool_title: string;
   scientific_goal?: string;
-  pipeline_op:
-    | 'formula_sim'
-    | 'range_filter'
-    | 'class_transition'
-    | 'buffer_exclusion'
-    | 'line_transect';
+  pipeline_op?: string;
+  kernel_code?: string;
   formula?: string;
   target_layer?: string;
   secondary_layer?: string;
@@ -72,6 +68,11 @@ export interface WidgetSpecDTO {
   data_path: string;
   side?: 'left' | 'right' | 'bottom';
   order?: number;
+  size?: string;
+  cell_w?: number;
+  cell_h?: number;
+  grid_col?: number | null;
+  grid_row?: number | null;
   span?: number;
   col_span: number;
   row_span?: number;

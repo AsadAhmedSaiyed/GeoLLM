@@ -2031,9 +2031,14 @@ class AdaptToolForFilePayload(BaseModel):
 def _find_workspace_raster(run_dir: Path, name_or_path: Optional[str]) -> Optional[Path]:
     if not name_or_path:
         return None
+    run_root = run_dir.resolve()
     direct = resolve_raster_path(name_or_path)
     if direct and direct.is_file():
-        return direct
+        try:
+            direct.resolve().relative_to(run_root)
+            return direct
+        except ValueError:
+            pass  # Reject stale cross-task file paths (e.g. from previous workspace tab)
     for candidate in run_dir.rglob("*.tif"):
         if candidate.name.lower() == Path(name_or_path).name.lower():
             return candidate
@@ -2042,42 +2047,90 @@ def _find_workspace_raster(run_dir: Path, name_or_path: Optional[str]) -> Option
 
 @app.post("/api/tasks/{task_id}/run_scientific_tool")
 async def run_task_scientific_tool(task_id: str, payload: RunScientificToolPayload):
-    """Execute any LLM-authored DeclarativeToolSpec against the active GeoTIFF file."""
-    from harness.scientific_tool_engine import run_declarative_scientific_tool
+    """Execute the Docker-isolated, file-specific scientific tool kernel against the active GeoTIFF."""
+    from harness.evidence_collector import (
+        collect_active_file_patch,
+        _collect_sibling_rasters,
+        find_outputs_dir,
+        _extract_result_science,
+    )
+    from harness.scientific_tool_engine import (
+        ToolRunnerUnavailable,
+        run_declarative_scientific_tool,
+    )
+    from harness.tool_synthesizer import load_cached_tool, synthesize_or_load_file_tool
 
-    run_dir, _, _ = await _resolve_task_run_dir_and_question(task_id)
+    run_dir, question, _ = await _resolve_task_run_dir_and_question(task_id)
     target_name = payload.target_layer or payload.tool_spec.get("target_layer")
-    sec_name = payload.secondary_layer or payload.tool_spec.get("secondary_layer")
     primary_file = _find_workspace_raster(run_dir, target_name)
     if not primary_file:
         tifs = sorted(run_dir.rglob("*.tif"))
         primary_file = tifs[0] if tifs else None
     if not primary_file or not primary_file.is_file():
         return JSONResponse({"ok": False, "error": f"Primary raster not found: {target_name}"}, status_code=404)
-    sec_file = _find_workspace_raster(run_dir, sec_name)
 
     try:
+        # Ensure a verified Docker kernel exists for this file (e.g. legacy cached dashboards)
+        if load_cached_tool(run_dir, primary_file.name) is None:
+            try:
+                rel_path = primary_file.resolve().relative_to(APP_DIR.resolve()).as_posix()
+            except Exception:
+                rel_path = primary_file.as_posix()
+            stats_resp = await get_raster_stats(path=rel_path, band=payload.band)
+            stats_data = json.loads(stats_resp.body)
+            active_bundle, _ = await asyncio.to_thread(
+                collect_active_file_patch, primary_file, rel_path, stats_data, payload.band, run_dir
+            )
+            outputs_dir = find_outputs_dir(run_dir, primary_file)
+            result_science, _ = await asyncio.to_thread(_extract_result_science, outputs_dir)
+            siblings = await asyncio.to_thread(
+                _collect_sibling_rasters,
+                outputs_dir,
+                primary_file,
+                result_science.get("artifact_descriptions"),
+            )
+            await asyncio.to_thread(
+                synthesize_or_load_file_tool,
+                task_id,
+                run_dir,
+                question,
+                active_bundle,
+                siblings,
+                result_science,
+                False,
+            )
+
         res = await asyncio.to_thread(
             run_declarative_scientific_tool,
             run_dir,
             payload.tool_spec,
             payload.params,
             primary_file,
-            sec_file,
+            None,
             payload.band,
         )
         return JSONResponse(res)
+    except ToolRunnerUnavailable as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.post("/api/tasks/{task_id}/adapt_tool_for_file")
 async def adapt_task_tool_for_file(task_id: str, payload: AdaptToolForFilePayload):
-    """0-LLM-call instant adaptation of a DeclarativeToolSpec when the user clicks another `.tif` file."""
-    from harness.evidence_collector import collect_active_file_patch, _collect_sibling_rasters
-    from harness.scientific_tool_engine import adapt_declarative_tool_for_file
+    """Load the per-file cached Docker tool (<20ms, 0 LLM calls) or synthesize & verify a new one."""
+    from harness.evidence_collector import (
+        collect_active_file_patch,
+        _collect_sibling_rasters,
+        find_outputs_dir,
+        _extract_result_science,
+    )
+    from harness.scientific_tool_engine import (
+        ToolRunnerUnavailable,
+        adapt_declarative_tool_for_file,
+    )
 
-    run_dir, _, _ = await _resolve_task_run_dir_and_question(task_id)
+    run_dir, question, _ = await _resolve_task_run_dir_and_question(task_id)
     raster_file = _find_workspace_raster(run_dir, payload.path)
     if not raster_file or not raster_file.is_file():
         return JSONResponse({"ok": False, "error": f"Raster not found: {payload.path}"}, status_code=404)
@@ -2093,9 +2146,27 @@ async def adapt_task_tool_for_file(task_id: str, payload: AdaptToolForFilePayloa
         active_bundle, _ = await asyncio.to_thread(
             collect_active_file_patch, raster_file, rel_path, stats_data, payload.band, run_dir
         )
-        siblings = await asyncio.to_thread(_collect_sibling_rasters, run_dir, APP_DIR)
-        adapted = adapt_declarative_tool_for_file(payload.tool_spec, active_bundle, siblings)
+        outputs_dir = find_outputs_dir(run_dir, raster_file)
+        result_science, _ = await asyncio.to_thread(_extract_result_science, outputs_dir)
+        siblings = await asyncio.to_thread(
+            _collect_sibling_rasters,
+            outputs_dir,
+            raster_file,
+            result_science.get("artifact_descriptions"),
+        )
+        adapted = await asyncio.to_thread(
+            adapt_declarative_tool_for_file,
+            task_id,
+            run_dir,
+            question,
+            active_bundle,
+            siblings,
+            result_science,
+            False,
+        )
         return JSONResponse({"ok": True, "tool_spec": adapted})
+    except ToolRunnerUnavailable as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 

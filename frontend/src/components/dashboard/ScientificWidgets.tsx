@@ -261,9 +261,10 @@ export const ScientificCardShell: React.FC<{
   const extraControlsH = widgetType === 'TemporalAnimationPlayer' ? 32 : 0;
   const effectiveH = cardH - extraControlsH;
 
-  // Keep consistent internal structure across all cards on the screen (1-line header + 1-line subtitle + body + 1-line footer)
-  const showSubtitleRow = Boolean(dynamicSubtitle) && (isModal || isTool || effectiveH >= 155);
-  const showBottomFooter = Boolean(takeaway) && !isTool && (isModal || effectiveH >= 165);
+  const isBottom = region === 'bottom_middle';
+  // Keep consistent internal structure across cards, reclaiming ~45px in compact bottom-dock cards (<210px) so nothing is clipped
+  const showSubtitleRow = Boolean(dynamicSubtitle) && (isModal || (!isBottom && (isTool || effectiveH >= 155)) || (isBottom && effectiveH >= 218));
+  const showBottomFooter = Boolean(takeaway) && !isTool && (isModal || (!isBottom && effectiveH >= 165) || (isBottom && effectiveH >= 220));
   const singleLineFooter = !isModal;
 
   // Dynamic sizing: let the parent CSS Grid track (`minmax(minH, span fr)`) control exact card dimensions
@@ -292,11 +293,11 @@ export const ScientificCardShell: React.FC<{
         ref={cardRef}
         style={cardStyle}
         className={`group relative pointer-events-auto flex flex-col ${
-          isModal ? 'gap-3' : region === 'bottom_middle' && isTool ? 'gap-1' : 'gap-1.5'
+          isModal ? 'gap-3' : isBottom ? 'gap-1' : 'gap-1.5'
         } min-h-0 h-full w-full bg-card border ${
           isTool ? 'border-teal-500/45' : 'border-border'
         } rounded-lg shadow-2xl transition-colors overflow-hidden ${
-          isModal ? 'p-6 w-full h-full' : region === 'bottom_middle' && isTool ? 'p-2' : 'p-2.5'
+          isModal ? 'p-6 w-full h-full' : isBottom ? 'p-2' : 'p-2.5'
         }`}
       >
         {/* Header — strictly single-line on dashboard cards; scaled up cleanly in expanded modal */}
@@ -386,8 +387,14 @@ export const ScientificCardShell: React.FC<{
           </div>
         </div>
 
-        {/* Body — flex-1 min-h-0 overflow-hidden so content is constructed at exact remaining height */}
-        <div className="flex flex-col flex-1 min-h-0 overflow-hidden justify-start">
+        {/* Body — flex-1 min-h-0; allow clean wheel scroll on tool/KPI cards inside compact bottom dock so controls are never clipped */}
+        <div
+          className={`flex flex-col flex-1 min-h-0 justify-start ${
+            isBottom && (isTool || widgetType === 'KpiSparkStrip')
+              ? 'overflow-y-auto no-scrollbar'
+              : 'overflow-hidden'
+          }`}
+        >
           {children}
         </div>
 
@@ -611,10 +618,12 @@ export const DonutBreakdownView: React.FC<ScientificWidgetProps> = (props) => {
     );
   }
 
-  const chartH = isModal ? 320 : 125;
-  const maxCats = isModal
-    ? 10
-    : Math.max(3, Math.min(6, Math.floor(((props.allocatedHeightPx ?? 224) - 52) / 30)));
+  const isTallSidebar =
+    !isModal &&
+    props.region !== 'bottom_middle' &&
+    (props.allocatedHeightPx ?? 250) >= 245;
+  const chartH = isModal ? 320 : isTallSidebar ? 185 : 125;
+  const maxCats = isModal ? 10 : isTallSidebar ? 6 : 5;
 
   return (
     <ScientificCardShell
@@ -623,12 +632,30 @@ export const DonutBreakdownView: React.FC<ScientificWidgetProps> = (props) => {
       badgeText={items.length ? `${items.length} categories` : undefined}
     >
       {items.length > 0 ? (
-        <div className="flex items-stretch gap-2.5 w-full flex-1 h-full min-h-0">
-          <div className={`${isModal ? 'w-[44%]' : 'w-[42%] max-w-[145px] min-w-[104px]'} h-full shrink-0 flex items-center justify-center`}>
+        <div
+          className={`flex ${
+            isTallSidebar ? 'flex-col gap-2' : 'flex-row gap-2.5'
+          } items-stretch w-full flex-1 h-full min-h-0`}
+        >
+          <div
+            className={`${
+              isModal
+                ? 'w-[44%] h-full shrink-0'
+                : isTallSidebar
+                ? 'w-full flex-1 min-h-[130px]'
+                : 'w-[42%] max-w-[145px] min-w-[104px] h-full shrink-0'
+            } flex items-center justify-center`}
+          >
             <EChartBox option={option} fill height={chartH} className="w-full h-full" />
           </div>
-          <div className="flex-1 min-w-0 h-full flex flex-col justify-center gap-1.5 overflow-hidden">
-            {items.slice(0, isModal ? 10 : 5).map((it, idx) => {
+          <div
+            className={`${
+              isTallSidebar
+                ? 'w-full shrink-0 grid grid-cols-2 gap-1.5'
+                : 'flex-1 min-w-0 h-full flex flex-col justify-center gap-1.5'
+            } overflow-hidden`}
+          >
+            {items.slice(0, isModal ? 10 : isTallSidebar ? 6 : 5).map((it, idx) => {
               const color =
                 it.color || palette.seriesColors[idx % palette.seriesColors.length];
               const val = Number(it.value ?? it.pct ?? 0);
@@ -674,10 +701,10 @@ export const DonutBreakdownView: React.FC<ScientificWidgetProps> = (props) => {
 };
 
 /**
- * 2B. RankedBarChartView (Horizontal Ranked Progress Bars — Distinct Alternative to DonutBreakdown)
+ * 2B. RankedBarChartView (Real ECharts Horizontal Ranked Bar Chart with Axes, Gridlines & Tooltips)
  */
 export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
-  const { data, domainTheme } = props;
+  const { data, domainTheme, heightTier, isModal, allocatedHeightPx } = props;
   const palette = getPalette(domainTheme);
 
   const items: any[] = useMemo(() => {
@@ -687,10 +714,94 @@ export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
     return [];
   }, [data]);
 
-  const maxVal = useMemo(() => {
-    const vals = items.map((it) => Math.abs(Number(it.value ?? it.pct ?? 0)));
-    return Math.max(...vals, 1);
-  }, [items]);
+  const option = useMemo(() => {
+    const topItems = items.slice(0, isModal ? 12 : 7);
+    if (!topItems.length) return null;
+    // Reverse so highest-ranked item appears at the top of the horizontal bar chart
+    const ordered = [...topItems].reverse();
+    const unit = compactUnitStr(ordered[0]?.unit || '%');
+    const labels = ordered.map((it) => {
+      const raw = String(it.label || it.name || '');
+      const maxLen = isModal ? 36 : 20;
+      return raw.length > maxLen ? `${raw.slice(0, maxLen - 1)}…` : raw;
+    });
+    const seriesData = ordered.map((it, idx) => {
+      const origIdx = ordered.length - 1 - idx;
+      const val = Number(it.value ?? it.pct ?? 0);
+      const color =
+        it.color || palette.seriesColors[origIdx % palette.seriesColors.length];
+      return {
+        value: Number(val.toFixed(2)),
+        fullLabel: String(it.label || it.name || ''),
+        unit: compactUnitStr(it.unit || unit),
+        itemStyle: {
+          color,
+          borderRadius: [0, 4, 4, 0],
+        },
+      };
+    });
+
+    return {
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        backgroundColor: '#0f172a',
+        borderColor: '#334155',
+        textStyle: { color: '#f1f5f9', fontSize: isModal ? 12 : 10 },
+        formatter: (params: any) => {
+          const p = Array.isArray(params) ? params[0] : params;
+          const d = p?.data || {};
+          return `<b>${d.fullLabel || p?.name}</b><br/>${p?.value}${d.unit ? ` ${d.unit}` : ''}`;
+        },
+      },
+      grid: {
+        left: isModal ? 14 : 8,
+        right: isModal ? 54 : 38,
+        top: isModal ? 18 : 8,
+        bottom: isModal ? 32 : 22,
+        containLabel: true,
+      },
+      xAxis: {
+        type: 'value',
+        name: unit || undefined,
+        nameLocation: 'middle',
+        nameGap: isModal ? 22 : 16,
+        nameTextStyle: { color: '#94a3b8', fontSize: isModal ? 11 : 9 },
+        axisLabel: { color: '#94a3b8', fontSize: isModal ? 11 : 8.5 },
+        splitLine: { lineStyle: { color: 'rgba(148,163,184,0.14)', type: 'dashed' } },
+      },
+      yAxis: {
+        type: 'category',
+        data: labels,
+        axisLine: { lineStyle: { color: 'rgba(148,163,184,0.25)' } },
+        axisTick: { show: false },
+        axisLabel: {
+          color: '#cbd5e1',
+          fontSize: isModal ? 11.5 : 9,
+          width: isModal ? 220 : 110,
+          overflow: 'truncate',
+        },
+      },
+      series: [
+        {
+          type: 'bar',
+          data: seriesData,
+          barMaxWidth: isModal ? 30 : 16,
+          label: {
+            show: true,
+            position: 'right',
+            color: '#e2e8f0',
+            fontSize: isModal ? 11 : 8.5,
+            fontFamily: 'monospace',
+            formatter: (p: any) => {
+              const u = p?.data?.unit || unit;
+              return `${Number(p?.value ?? 0).toFixed(1)}${u ? ` ${u}` : ''}`;
+            },
+          },
+        },
+      ],
+    };
+  }, [items, palette, isModal]);
 
   return (
     <ScientificCardShell
@@ -698,39 +809,13 @@ export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
       widgetType="RankedBarChart"
       badgeText={items.length ? `${items.length} ranked items` : undefined}
     >
-      {items.length > 0 ? (
-        <div className="flex-1 min-h-0 flex flex-col justify-center gap-1.5 py-0.5 overflow-hidden">
-          {items.slice(0, 8).map((it, idx) => {
-            const val = Number(it.value ?? it.pct ?? 0);
-            const unit = it.unit || '%';
-            const widthPct = Math.min(100, Math.max(4, (Math.abs(val) / maxVal) * 100));
-            const color =
-              it.color || palette.seriesColors[idx % palette.seriesColors.length];
-            return (
-              <div
-                key={it.id || idx}
-                className="shrink-0 px-2.5 py-1.5 rounded-md bg-muted/80 border border-border flex flex-col gap-1"
-              >
-                <div className="flex items-start justify-between gap-2 text-[10px]">
-                  <span
-                    title={String(it.label || it.name || '')}
-                    className="font-mono text-foreground leading-snug break-words"
-                  >
-                    {it.label || it.name}
-                  </span>
-                  <span className="font-mono text-sky-400 shrink-0">
-                    {val.toFixed(1)} {unit}
-                  </span>
-                </div>
-                <div className="w-full h-1.5 bg-card rounded-full overflow-hidden">
-                  <div
-                    className="h-full rounded-full transition-all"
-                    style={{ width: `${widthPct}%`, backgroundColor: color }}
-                  />
-                </div>
-              </div>
-            );
-          })}
+      {option ? (
+        <div className="flex-1 min-h-0 w-full">
+          <EChartBox
+            option={option}
+            fill
+            height={resolveChartHeight(heightTier, isModal, 125, allocatedHeightPx)}
+          />
         </div>
       ) : (
         <div className="text-[11px] text-muted-foreground py-6 text-center font-mono">
@@ -1038,7 +1123,7 @@ export const TimeSeriesPlotView: React.FC<ScientificWidgetProps> = (props) => {
       },
       xAxis: {
         type: 'category',
-        name: 'Observation Date',
+        name: data?.x_label || 'Observation Date',
         nameLocation: 'middle',
         nameGap: 18,
         nameTextStyle: { color: '#94a3b8', fontSize: 9 },
@@ -1667,10 +1752,16 @@ const DeclarativeScientificToolView: React.FC<
     return init;
   });
   const [running, setRunning] = useState(false);
+  const [adapting, setAdapting] = useState(false);
   const [metrics, setMetrics] = useState<
     Array<{ label: string; value: string; accent?: string }>
   >([]);
   const [resultChart, setResultChart] = useState<any>(null);
+  const [resultTable, setResultTable] = useState<{
+    headers: string[];
+    rows: string[][];
+    title?: string;
+  } | null>(null);
   const [overlayLegend, setOverlayLegend] = useState<{
     low_color: string;
     high_color: string;
@@ -1681,12 +1772,14 @@ const DeclarativeScientificToolView: React.FC<
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const lastAdaptedFileRef = useRef<string>(spec.target_layer || '');
 
-  // Automatically adapt controls, ranges, and class options when user selects another GeoTIFF in Analysis Overlays
+  // Automatically load or synthesize a file-specific Docker tool kernel when user clicks another GeoTIFF
   useEffect(() => {
     const nextFile = activeFile?.file_name;
     if (!nextFile || nextFile === lastAdaptedFileRef.current) return;
     lastAdaptedFileRef.current = nextFile;
     let cancelled = false;
+    setAdapting(true);
+    setErrorMsg(null);
     (async () => {
       try {
         const resp = await fetch(
@@ -1702,17 +1795,25 @@ const DeclarativeScientificToolView: React.FC<
           }
         );
         const res = await resp.json();
-        if (!cancelled && res?.ok && res.tool_spec) {
-          const nextSpec: DeclarativeToolDTO = res.tool_spec;
-          setLiveSpec(nextSpec);
-          const nextParams: Record<string, any> = {};
-          for (const c of nextSpec.controls || []) {
-            nextParams[c.id] = c.default ?? (c.control_type === 'toggle' ? true : c.min ?? 0);
+        if (!cancelled) {
+          if (!resp.ok || !res?.ok) {
+            setErrorMsg(res?.error || `Tool adaptation failed (HTTP ${resp.status})`);
+          } else if (res.tool_spec) {
+            const nextSpec: DeclarativeToolDTO = res.tool_spec;
+            setLiveSpec(nextSpec);
+            const nextParams: Record<string, any> = {};
+            for (const c of nextSpec.controls || []) {
+              nextParams[c.id] = c.default ?? (c.control_type === 'toggle' ? true : c.min ?? 0);
+            }
+            setParams(nextParams);
           }
-          setParams(nextParams);
         }
-      } catch {
-        // non-fatal
+      } catch (err: any) {
+        if (!cancelled) {
+          setErrorMsg(err?.message || 'Failed to adapt tool for selected file');
+        }
+      } finally {
+        if (!cancelled) setAdapting(false);
       }
     })();
     return () => {
@@ -1745,6 +1846,11 @@ const DeclarativeScientificToolView: React.FC<
         }
         setMetrics(Array.isArray(res.metrics) ? res.metrics : []);
         setResultChart(res.result_chart || null);
+        setResultTable(
+          res.table && Array.isArray(res.table.headers) && Array.isArray(res.table.rows)
+            ? res.table
+            : null
+        );
         setOverlayLegend(res.overlay?.legend || null);
         if (projectToGlobe && res.overlay) {
           setTempGlobeOverlay({
@@ -1778,8 +1884,39 @@ const DeclarativeScientificToolView: React.FC<
     if (!resultChart || !Array.isArray(resultChart.labels) || resultChart.labels.length === 0) {
       return null;
     }
-    const isLine = resultChart.type === 'line';
+    const ctype = String(resultChart.type || 'bar').toLowerCase();
+    const isLine = ctype === 'line' || ctype === 'area';
+    const isScatter = ctype === 'scatter';
+    const series: any[] = [
+      {
+        name: resultChart.y_label || 'Result',
+        type: isScatter ? 'scatter' : isLine ? 'line' : 'bar',
+        smooth: isLine,
+        symbolSize: isScatter ? 5 : 4,
+        data: resultChart.values,
+        itemStyle: { color: palette.primary, borderRadius: isLine || isScatter ? 0 : [2, 2, 0, 0] },
+        lineStyle: isLine ? { width: 2, color: palette.primary } : undefined,
+        areaStyle: ctype === 'area' || ctype === 'line' ? { color: palette.primary, opacity: 0.14 } : undefined,
+      },
+    ];
+    if (Array.isArray(resultChart.secondary_values) && resultChart.secondary_values.length === resultChart.labels.length) {
+      series.push({
+        name: resultChart.secondary_label || 'Secondary',
+        type: 'line',
+        smooth: true,
+        symbolSize: 3,
+        data: resultChart.secondary_values,
+        itemStyle: { color: palette.secondary },
+        lineStyle: { width: 1.5, color: palette.secondary },
+      });
+    }
     return {
+      tooltip: {
+        trigger: isScatter ? 'item' : 'axis',
+        backgroundColor: '#0f172a',
+        borderColor: '#334155',
+        textStyle: { color: '#f1f5f9', fontSize: 9.5 },
+      },
       grid: { left: 6, right: 8, top: 14, bottom: 6, containLabel: true },
       xAxis: {
         type: 'category',
@@ -1792,20 +1929,9 @@ const DeclarativeScientificToolView: React.FC<
         axisLabel: { color: '#94a3b8', fontSize: 8.5 },
         splitLine: { lineStyle: { color: 'rgba(148,163,184,0.1)' } },
       },
-      series: [
-        {
-          name: resultChart.y_label || 'Result',
-          type: isLine ? 'line' : 'bar',
-          smooth: isLine,
-          symbolSize: 4,
-          data: resultChart.values,
-          itemStyle: { color: palette.primary, borderRadius: isLine ? 0 : [2, 2, 0, 0] },
-          lineStyle: { width: 2, color: palette.primary },
-          areaStyle: isLine ? { color: palette.primary, opacity: 0.14 } : undefined,
-        },
-      ],
+      series,
     };
-  }, [resultChart, palette.primary]);
+  }, [resultChart, palette.primary, palette.secondary]);
 
   const darkSelectStyle: React.CSSProperties = {
     backgroundColor: 'var(--muted)',
@@ -1814,7 +1940,9 @@ const DeclarativeScientificToolView: React.FC<
     colorScheme: 'dark',
   };
 
-  const op = liveSpec.pipeline_op || 'range_filter';
+  const controls = (liveSpec.controls || []).slice(0, props.region === 'bottom_middle' ? 2 : 3);
+  const allSelectPair =
+    controls.length === 2 && controls.every((c) => c.control_type === 'select');
 
   return (
     <ScientificCardShell
@@ -1822,45 +1950,13 @@ const DeclarativeScientificToolView: React.FC<
       title={liveSpec.tool_title || props.title}
       subtitle={liveSpec.scientific_goal || props.subtitle}
       widgetType="ToolWorkbench"
-      badgeText={activeFile?.file_name || liveSpec.target_layer || op}
+      badgeText={adapting ? 'Synthesizing…' : activeFile?.file_name || liveSpec.target_layer || 'Docker Tool'}
     >
       <div className="flex flex-col gap-1.5 text-[10px]">
-        {/* Formula Pill for Simulation Tools */}
-        {op === 'formula_sim' && liveSpec.formula && props.region !== 'bottom_middle' && (
-          <div className={`px-2 py-0.5 rounded ${palette.accentBg} border ${palette.accentBorder} font-mono text-[8.5px] ${palette.accentText} truncate`}>
-            f(x) = {liveSpec.formula}
-          </div>
-        )}
-
-        {/* Operation-Specific Control Layouts */}
-        {op === 'line_transect' ? (
-          <div className="grid grid-cols-4 gap-1">
-            {[
-              { id: 'sw_ne', lbl: 'SW→NE' },
-              { id: 'nw_se', lbl: 'NW→SE' },
-              { id: 'w_e', lbl: 'W→E' },
-              { id: 's_n', lbl: 'S→N' },
-            ].map((dir) => {
-              const active = String(params.direction || 'sw_ne') === dir.id;
-              return (
-                <button
-                  key={dir.id}
-                  type="button"
-                  onClick={() => setParams((prev) => ({ ...prev, direction: dir.id }))}
-                  className={`py-1 rounded border font-mono text-[9px] transition-colors ${
-                    active
-                      ? `${palette.accentBg} ${palette.accentBorder} ${palette.accentText} font-semibold`
-                      : 'bg-muted/70 border-border text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  {dir.lbl}
-                </button>
-              );
-            })}
-          </div>
-        ) : op === 'class_transition' && (liveSpec.controls || []).length >= 2 ? (
+        {/* Dynamic Controls (Zero Hardcoded Op Branches) */}
+        {allSelectPair ? (
           <div className="grid grid-cols-2 gap-1.5">
-            {(liveSpec.controls || []).slice(0, 2).map((ctrl) => (
+            {controls.map((ctrl) => (
               <select
                 key={ctrl.id}
                 value={String(params[ctrl.id] ?? ctrl.default ?? '')}
@@ -1879,7 +1975,7 @@ const DeclarativeScientificToolView: React.FC<
             ))}
           </div>
         ) : (
-          (liveSpec.controls || []).slice(0, props.region === 'bottom_middle' ? 2 : 3).map((ctrl) => (
+          controls.map((ctrl) => (
             <div key={ctrl.id} className="w-full">
               {ctrl.control_type === 'slider' && (
                 <div className="w-full flex items-center gap-2 px-2 py-1 rounded-md bg-muted/80 border border-border">
@@ -1938,17 +2034,17 @@ const DeclarativeScientificToolView: React.FC<
           ))
         )}
 
-        {/* Live Result Chart Placed Prominently Above Metrics for Transect & Simulator Tools */}
-        {miniChartOption && props.region !== 'bottom_middle' && (op === 'line_transect' || op === 'formula_sim') && (
-          <div className="w-full h-[92px] rounded bg-muted/40 border border-border/60 px-1 py-0.5">
-            <EChartBox option={miniChartOption} height={86} />
-          </div>
-        )}
-
-        {/* Live Domain-Specific Quantitative Metrics */}
+        {/* Live Domain-Specific Quantitative Metrics (Clean 2x2 for 4 metrics, 3-col for 3, 2-col for 2) */}
         {metrics.length > 0 && (
-          <div className="grid grid-cols-3 gap-1">
-            {metrics.map((m, idx) => (
+          <div
+            className="grid gap-1"
+            style={{
+              gridTemplateColumns: `repeat(${
+                metrics.length === 4 ? 2 : Math.min(3, metrics.length)
+              }, minmax(0, 1fr))`,
+            }}
+          >
+            {metrics.slice(0, 4).map((m, idx) => (
               <div
                 key={idx}
                 className={`px-2 py-1 rounded border flex flex-col gap-0.5 ${
@@ -1970,14 +2066,42 @@ const DeclarativeScientificToolView: React.FC<
           </div>
         )}
 
-        {/* Live Result Chart for Filter / Transition Tools */}
-        {miniChartOption && props.region !== 'bottom_middle' && op !== 'line_transect' && op !== 'formula_sim' && (
-          <div className="w-full h-[88px] rounded bg-muted/40 border border-border/60 px-1 py-0.5">
-            <EChartBox option={miniChartOption} height={82} />
+        {/* Live Result Chart */}
+        {miniChartOption && props.region !== 'bottom_middle' && (
+          <div className="w-full h-[90px] rounded bg-muted/40 border border-border/60 px-1 py-0.5">
+            <EChartBox option={miniChartOption} height={84} />
           </div>
         )}
 
-        {/* Highlight Color Legend — Explains Exactly What Highlighted Pixels Mean on the 3D Globe */}
+        {/* Optional Compact Scientific Breakdown Table */}
+        {resultTable && props.region !== 'bottom_middle' && (
+          <div className="w-full rounded bg-muted/40 border border-border/60 overflow-x-auto no-scrollbar">
+            <table className="w-full text-[8.5px] font-mono border-collapse">
+              <thead>
+                <tr className="border-b border-border/70 text-muted-foreground">
+                  {resultTable.headers.map((h, i) => (
+                    <th key={i} className="text-left px-1.5 py-0.5 font-semibold truncate max-w-[90px]">
+                      {h}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {resultTable.rows.slice(0, 5).map((row, rIdx) => (
+                  <tr key={rIdx} className="border-b border-border/30 last:border-b-0 text-foreground">
+                    {row.map((cell, cIdx) => (
+                      <td key={cIdx} className="px-1.5 py-0.5 truncate max-w-[90px]">
+                        {cell}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Highlight Color Legend — Shown Whenever the Tool Emits a 3D Globe Overlay */}
         {overlayLegend && (
           <div className="px-2 py-1 rounded bg-muted/60 border border-border/70 flex flex-col gap-0.5">
             <div className="flex items-center justify-between gap-1.5 text-[8.5px] font-mono text-muted-foreground">
@@ -1998,23 +2122,25 @@ const DeclarativeScientificToolView: React.FC<
           </div>
         )}
 
-        {/* Domain-Themed Run & Project Button (No CSV Button) */}
+        {/* Run Scientific Analysis Button */}
         <button
           type="button"
-          disabled={running}
+          disabled={running || adapting}
           onClick={() => void runTool(true)}
           className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-medium ${palette.accentBg} border ${palette.accentBorder} ${palette.accentText} hover:brightness-110 transition-all disabled:opacity-50`}
         >
           <Play className="w-3 h-3 shrink-0" />
           <span className="truncate">
-            {running
-              ? 'Computing…'
-              : liveSpec.action_label || 'Highlight on 3D Globe'}
+            {adapting
+              ? 'Synthesizing file tool…'
+              : running
+              ? 'Running in Docker…'
+              : liveSpec.action_label || 'Run Scientific Analysis'}
           </span>
         </button>
 
         {errorMsg && (
-          <div className="text-[9px] text-rose-400 font-mono truncate">{errorMsg}</div>
+          <div className="text-[9px] text-rose-400 font-mono break-words">{errorMsg}</div>
         )}
       </div>
     </ScientificCardShell>

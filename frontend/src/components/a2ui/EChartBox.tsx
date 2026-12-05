@@ -9,6 +9,11 @@ import {
   HeatmapChart,
   SankeyChart,
   RadarChart,
+  GaugeChart,
+  TreemapChart,
+  SunburstChart,
+  PictorialBarChart,
+  EffectScatterChart,
 } from 'echarts/charts';
 import {
   GridComponent,
@@ -20,6 +25,7 @@ import {
   MarkLineComponent,
   MarkPointComponent,
   DatasetComponent,
+  PolarComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 
@@ -32,6 +38,11 @@ echarts.use([
   HeatmapChart,
   SankeyChart,
   RadarChart,
+  GaugeChart,
+  TreemapChart,
+  SunburstChart,
+  PictorialBarChart,
+  EffectScatterChart,
   GridComponent,
   TooltipComponent,
   LegendComponent,
@@ -41,6 +52,7 @@ echarts.use([
   MarkLineComponent,
   MarkPointComponent,
   DatasetComponent,
+  PolarComponent,
   CanvasRenderer,
 ]);
 
@@ -133,11 +145,18 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
     const patchXAxis = (x: any) => {
       if (!x || typeof x !== 'object') return x;
       const stripMiddleName = isCompactCanvas && x.nameLocation === 'middle';
+      const labelMargin = x.axisLabel?.margin ?? (isLargeCanvas ? 10 : 8);
+      const hasRotate = Math.abs(Number(x.axisLabel?.rotate || 0)) > 0;
+      const dynamicNameGap = Math.ceil(
+        labelMargin + axisFontSize * (hasRotate ? 2.4 : 1.45) + (isLargeCanvas ? 10 : 7)
+      );
+      const effectiveNameGap = Math.max(Number(x.nameGap || 0), dynamicNameGap);
       return {
         ...x,
         ...(stripMiddleName ? { name: '', nameGap: 0 } : {}),
         ...(x.name && !stripMiddleName
           ? {
+              nameGap: effectiveNameGap,
               nameTextStyle: {
                 ...(x.nameTextStyle || {}),
                 fontSize: titleFontSize,
@@ -146,6 +165,7 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
           : {}),
         axisLabel: {
           hideOverlap: true,
+          margin: labelMargin,
           ...(x.axisLabel || {}),
           fontSize: axisFontSize,
         },
@@ -158,6 +178,7 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
     const rawYHasName = Array.isArray(option.yAxis)
       ? option.yAxis.some((y: any) => Boolean(y?.name))
       : Boolean(option.yAxis?.name);
+    const hasDualYAxis = Array.isArray(option.yAxis) && option.yAxis.length >= 2;
     const keepYName = rawYHasName && !(isCompactCanvas && hasVisibleLegend);
     const xHasMiddleName =
       !isCompactCanvas &&
@@ -168,22 +189,22 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
     const topPad =
       hasVisibleLegend && keepYName
         ? isLargeCanvas
-          ? 48
-          : 40
+          ? 58
+          : 46
         : hasVisibleLegend
         ? isLargeCanvas
-          ? 34
-          : 22
+          ? 38
+          : 28
         : keepYName
         ? isLargeCanvas
-          ? 30
-          : 22
-        : 12;
-    const bottomPad = xHasMiddleName ? (isLargeCanvas ? 28 : 22) : 8;
+          ? 36
+          : 26
+        : 14;
+    const bottomPad = xHasMiddleName ? (isLargeCanvas ? 42 : 30) : isLargeCanvas ? 14 : 10;
     const plotH = Math.max(40, liveH - topPad - bottomPad - 16);
     const dynamicSplits = plotH < 75 ? 2 : plotH < 115 ? 3 : plotH < 165 ? 4 : 5;
 
-    const patchYAxis = (y: any) =>
+    const patchYAxis = (y: any, idx = 0) =>
       y && typeof y === 'object'
         ? {
             ...(y.type === 'value' && y.splitNumber === undefined
@@ -191,29 +212,35 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
               : {}),
             ...y,
             ...(isCompactCanvas && hasVisibleLegend ? { name: '' } : {}),
+            nameGap: Math.max(Number(y.nameGap || 0), isLargeCanvas ? 14 : 10),
             nameTextStyle: {
-              align: y.position === 'right' ? 'right' : 'left',
-              padding: y.position === 'right' ? [0, -6, 0, 0] : [0, 0, 0, -6],
+              align: y.position === 'right' || idx === 1 ? 'right' : 'left',
+              padding: [0, 0, 2, 0],
               ...(y.nameTextStyle || {}),
               fontSize: titleFontSize,
             },
             axisLabel: {
               hideOverlap: true,
+              margin: isLargeCanvas ? 10 : 8,
               ...(y.axisLabel || {}),
               fontSize: axisFontSize,
             },
           }
         : y;
     const patchedYAxis = Array.isArray(option.yAxis)
-      ? option.yAxis.map(patchYAxis)
-      : patchYAxis(option.yAxis);
+      ? option.yAxis.map((y: any, idx: number) => patchYAxis(y, idx))
+      : patchYAxis(option.yAxis, 0);
 
     const patchedLegend =
       option.legend && typeof option.legend === 'object'
         ? {
             ...option.legend,
+            top: option.legend.top ?? 2,
+            ...(hasDualYAxis ? { left: 'center', right: undefined } : {}),
+            itemGap: isLargeCanvas ? 16 : option.legend.itemGap ?? 10,
             itemWidth: isLargeCanvas ? 14 : option.legend.itemWidth ?? 10,
             itemHeight: isLargeCanvas ? 8 : option.legend.itemHeight ?? 6,
+            padding: [2, 4, 6, 4],
             textStyle: {
               ...(option.legend.textStyle || {}),
               fontSize: isLargeCanvas ? 12 : option.legend.textStyle?.fontSize ?? 9.5,
@@ -226,15 +253,19 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
       delete (userGrid as any).top;
       delete (userGrid as any).bottom;
     }
+    const resolvedTop =
+      typeof userGrid.top === 'number' ? Math.max(topPad, userGrid.top) : topPad;
+    const resolvedBottom =
+      typeof userGrid.bottom === 'number' ? Math.max(bottomPad, userGrid.bottom) : bottomPad;
 
     const safeGrid = hasCartesian
       ? {
-          left: isLargeCanvas ? 14 : 8,
-          right: isLargeCanvas ? 18 : 12,
-          top: topPad,
-          bottom: bottomPad,
+          left: isLargeCanvas ? 16 : 10,
+          right: isLargeCanvas ? 20 : 14,
           containLabel: true,
           ...userGrid,
+          top: resolvedTop,
+          bottom: resolvedBottom,
         }
       : option.grid;
     const merged: Record<string, any> = {
@@ -287,7 +318,7 @@ export const EChartBox: React.FC<EChartBoxProps> = ({
     if (onPointLeave) chart.on('mouseout', onPointLeave);
   }, [onPointClick, onPointHover, onPointLeave]);
 
-  const clampedH = Math.max(85, Math.min(340, height));
+  const clampedH = Math.max(54, Math.min(440, height));
   return (
     <div
       ref={containerRef}

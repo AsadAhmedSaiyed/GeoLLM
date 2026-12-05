@@ -21,9 +21,15 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from harness.analysis_engine import normalize_expression
+from harness.widget_catalog import (
+    VALID_BENTO_SIZES,
+    WIDGET_CATALOG,
+    default_size_for_widget,
+    parse_bento_size,
+)
 
 GEOLLM_SCIENCE_CATALOG_ID = "https://geollm.stellaria.ai/catalogs/science-v1.json"
 
@@ -33,21 +39,7 @@ SURFACE_BOTTOM = "region-bottom"
 
 WidgetSide = Literal["left", "right", "bottom"]
 
-WidgetType = Literal[
-    "DistributionPlot",
-    "DonutBreakdown",
-    "RankedBarChart",
-    "SankeyFlow",
-    "HeatmapMatrix",
-    "ScatterRegression",
-    "TimeSeriesPlot",
-    "TemporalAnimationPlayer",
-    "BoxViolinPlot",
-    "PolarRose",
-    "ComboBarLine",
-    "KpiSparkStrip",
-    "ToolWorkbench",
-]
+WidgetType = str
 
 DomainTheme = Literal[
     "hydrology_cyan",
@@ -73,154 +65,9 @@ ToolMode = Literal[
 ULayoutMode = Literal["full_bottom", "left_bottom", "right_bottom", "pillars"]
 
 # ---------------------------------------------------------------------------
-# Declarative Widget Requirements Catalog (given to LLM & used by validator)
+# Declarative 100-Widget Bento Requirements Catalog (from harness.widget_catalog)
 # ---------------------------------------------------------------------------
-WIDGET_REQUIREMENTS_CATALOG: Dict[str, Dict[str, Any]] = {
-    "KpiSparkStrip": {
-        "description": "Compact key metrics summary strip (4 metric tiles).",
-        "min_w": 210,
-        "min_h": 110,
-        "max_h": 165,
-        "preferred_w": 300,
-        "preferred_h": 140,
-        "natural_size_mode": "auto",
-        "aspect_preference": "flexible",
-        "supports_compact": True,
-        "readability_notes": "Content-sized (~140px tall on left/right). Never stretches vertically; leaves remaining wing height for charts.",
-    },
-    "ToolWorkbench": {
-        "description": "Interactive 3D globe scientific tool with custom sliders/selectors, formula/pipeline execution, and live result chart.",
-        "min_w": 220,
-        "min_h": 160,
-        "preferred_w": 320,
-        "preferred_h": 215,
-        "natural_size_mode": "auto",
-        "aspect_preference": "flexible",
-        "supports_compact": True,
-        "readability_notes": "Content-sized (~215px tall on left/right, expanding smoothly when run). Never stretches with empty space.",
-    },
-    "TemporalAnimationPlayer": {
-        "description": "Multi-date trajectory chart synchronized with 3D globe frame playback and scrubber controls.",
-        "min_w": 240,
-        "min_h": 160,
-        "preferred_w": 520,
-        "preferred_h": 215,
-        "natural_size_mode": "flex",
-        "aspect_preference": "wide",
-        "supports_compact": False,
-        "readability_notes": "Benefits from wider horizontal space for multi-date x-axis labels and scrubber bar, but can sit on any side >= 240px wide.",
-    },
-    "TimeSeriesPlot": {
-        "description": "Continuous temporal line/area trend chart with date axis and anomaly markers.",
-        "min_w": 220,
-        "min_h": 155,
-        "preferred_w": 460,
-        "preferred_h": 230,
-        "natural_size_mode": "flex",
-        "aspect_preference": "wide",
-        "supports_compact": False,
-        "readability_notes": "Needs horizontal room for date ticks and trend inflection readability.",
-    },
-    "DistributionPlot": {
-        "description": "Histogram + KDE probability density plot with quantile markers.",
-        "min_w": 210,
-        "min_h": 155,
-        "preferred_w": 340,
-        "preferred_h": 265,
-        "natural_size_mode": "flex",
-        "aspect_preference": "flexible",
-        "supports_compact": False,
-        "readability_notes": "Needs vertical room for density peaks, x-axis bins, and quantile annotations.",
-    },
-    "DonutBreakdown": {
-        "description": "Proportional ring chart showing categorical area/share composition with legend.",
-        "min_w": 210,
-        "min_h": 155,
-        "preferred_w": 310,
-        "preferred_h": 235,
-        "natural_size_mode": "flex",
-        "aspect_preference": "square",
-        "supports_compact": True,
-        "readability_notes": "Balanced aspect ratio keeps the donut ring and category legend legible.",
-    },
-    "RankedBarChart": {
-        "description": "Horizontal or vertical ranked comparison bars across categories or metrics.",
-        "min_w": 210,
-        "min_h": 145,
-        "preferred_w": 320,
-        "preferred_h": 220,
-        "natural_size_mode": "flex",
-        "aspect_preference": "flexible",
-        "supports_compact": True,
-        "readability_notes": "Compact when itemCount <= 3 (min_h ~145px); taller when comparing 5+ categories.",
-    },
-    "SankeyFlow": {
-        "description": "Multi-stage transition flow diagram showing class/state gains and losses.",
-        "min_w": 230,
-        "min_h": 170,
-        "preferred_w": 440,
-        "preferred_h": 300,
-        "natural_size_mode": "flex",
-        "aspect_preference": "wide",
-        "supports_compact": False,
-        "readability_notes": "Needs generous height or width so flow ribbons and node labels do not collide.",
-    },
-    "HeatmapMatrix": {
-        "description": "2D transition or correlation matrix with color scale legend.",
-        "min_w": 220,
-        "min_h": 165,
-        "preferred_w": 360,
-        "preferred_h": 285,
-        "natural_size_mode": "flex",
-        "aspect_preference": "square",
-        "supports_compact": False,
-        "readability_notes": "Needs sufficient height and width for row/column labels and color bar.",
-    },
-    "ScatterRegression": {
-        "description": "2D cross-layer scatter plot with linear regression fit and R² annotation.",
-        "min_w": 220,
-        "min_h": 165,
-        "preferred_w": 360,
-        "preferred_h": 280,
-        "natural_size_mode": "flex",
-        "aspect_preference": "square",
-        "supports_compact": False,
-        "readability_notes": "Needs clear x/y axis ticks and point-cloud separation.",
-    },
-    "BoxViolinPlot": {
-        "description": "Quartile/outlier spread distribution across groups or classes.",
-        "min_w": 220,
-        "min_h": 160,
-        "preferred_w": 360,
-        "preferred_h": 265,
-        "natural_size_mode": "flex",
-        "aspect_preference": "flexible",
-        "supports_compact": False,
-        "readability_notes": "Needs vertical resolution to distinguish median, IQR box, and whiskers.",
-    },
-    "PolarRose": {
-        "description": "Directional or radial polar rose diagram (aspect/orientation/angular classes).",
-        "min_w": 210,
-        "min_h": 160,
-        "preferred_w": 310,
-        "preferred_h": 255,
-        "natural_size_mode": "flex",
-        "aspect_preference": "square",
-        "supports_compact": False,
-        "readability_notes": "Square or slightly tall container preserves circular radial ticks.",
-    },
-    "ComboBarLine": {
-        "description": "Dual-axis bar + cumulative/trend line overlay chart.",
-        "min_w": 230,
-        "min_h": 160,
-        "preferred_w": 420,
-        "preferred_h": 250,
-        "natural_size_mode": "flex",
-        "aspect_preference": "wide",
-        "supports_compact": False,
-        "readability_notes": "Needs room for dual y-axes and legend without overlapping bars.",
-    },
-}
+WIDGET_REQUIREMENTS_CATALOG: Dict[str, Dict[str, Any]] = WIDGET_CATALOG
 
 
 class DynamicControlOption(BaseModel):
@@ -243,16 +90,17 @@ class DynamicControlSpec(BaseModel):
 class DeclarativeToolSpec(BaseModel):
     tool_title: str = Field(description="Task-specific scientific analysis tool title (e.g. 'Flood Stage & Storage Simulator').")
     scientific_goal: str = Field(default="", description="1-sentence explanation of the physical question this tool answers.")
-    pipeline_op: Literal[
-        "formula_sim",
-        "range_filter",
-        "class_transition",
-        "buffer_exclusion",
-        "line_transect",
-    ] = Field(default="range_filter")
+    pipeline_op: str = Field(
+        default="kernel",
+        description="Execution mode ('kernel' for Docker-isolated synthesized Python micro-kernel).",
+    )
+    kernel_code: str = Field(
+        default="",
+        description="Server-side synthesized Python run_analysis(active_path, sibling_paths, params) source (stripped before sending to browser).",
+    )
     formula: str = Field(
         default="",
-        description="Safe numpy expression using 'x' (active raster), optional 'y' (secondary raster), and slider control ids (for pipeline_op='formula_sim').",
+        description="Optional display formula summary.",
     )
     target_layer: str = Field(default="", description="Primary GeoTIFF filename.")
     secondary_layer: str = Field(default="", description="Optional secondary GeoTIFF filename.")
@@ -304,7 +152,7 @@ class ToolConfigSpec(BaseModel):
 
 class WidgetSpec(BaseModel):
     id: str = Field(description="Unique identifier for this widget (e.g. 'w_flow_kde').")
-    widget_type: WidgetType = Field(description="Scientific ECharts or interactive tool component type.")
+    widget_type: WidgetType = Field(description="Widget ID from the 100-widget GeoLLM geospatial catalog.")
     title: str = Field(description="Descriptive, layman-understandable scientific widget title.")
     subtitle: str = Field(default="", description="Plain-English explanation of what this chart or tool shows.")
     scope: Literal["task", "active_file"] = Field(
@@ -321,23 +169,31 @@ class WidgetSpec(BaseModel):
     )
     order: int = Field(
         default=0,
-        description="Display order along its side (top-to-bottom on left/right, left-to-right on bottom).",
+        description="Display order along its side.",
     )
+    size: Optional[str] = Field(
+        default=None,
+        description="Bento cell size token ('1x1','2x1','1x2','2x2','2x3','2x4','3x1','3x2','4x2').",
+    )
+    cell_w: int = Field(default=2, ge=1, le=6, description="Bento cell width.")
+    cell_h: int = Field(default=2, ge=1, le=4, description="Bento cell height.")
+    grid_col: Optional[int] = Field(default=None, ge=1, description="1-based start column inside side Bento grid.")
+    grid_row: Optional[int] = Field(default=None, ge=1, description="1-based start row inside side Bento grid.")
     span: int = Field(
         default=6,
-        description="Proportional size weight along its side (2..12). Widgets on the same side share space proportionally to their spans (e.g. 3 vs 9 gives a compact card + tall hero chart).",
+        description="Legacy proportional span weight (derived automatically from size when omitted).",
     )
     col_span: int = Field(
         default=6,
-        description="Horizontal grid span for bottom side (synced from `span`).",
+        description="Horizontal grid span for bottom side.",
     )
     row_span: int = Field(
         default=6,
-        description="Vertical grid span for left/right sides (synced from `span`).",
+        description="Vertical grid span for left/right sides.",
     )
     height_tier: Literal["sm", "md", "lg"] = Field(
         default="md",
-        description="Derived visual density tier ('sm', 'md', 'lg') from span.",
+        description="Derived visual density tier ('sm', 'md', 'lg') from Bento cell height.",
     )
     min_height_px: Optional[int] = Field(
         default=None,
@@ -345,16 +201,33 @@ class WidgetSpec(BaseModel):
     )
     allocated_height_px: Optional[int] = Field(
         default=None,
-        description="Computed pixel height for this widget from the live U-shape geometry.",
+        description="Computed pixel height for this widget from the live Bento grid.",
     )
     allocated_width_px: Optional[int] = Field(
         default=None,
-        description="Computed pixel width for this widget from the live U-shape geometry.",
+        description="Computed pixel width for this widget from the live Bento grid.",
     )
     tool_config: Optional[ToolConfigSpec] = Field(
         default=None,
         description="Required when widget_type == 'ToolWorkbench'.",
     )
+
+    @field_validator("widget_type")
+    @classmethod
+    def _validate_widget_type_in_catalog(cls, v: str) -> str:
+        if v not in WIDGET_CATALOG:
+            raise ValueError(f"Unknown widget_type '{v}'; must belong to the 100-widget catalog.")
+        return v
+
+    @field_validator("size")
+    @classmethod
+    def _validate_bento_size_format(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        if s not in VALID_BENTO_SIZES:
+            raise ValueError(f"Invalid Bento size '{v}'; expected one of {VALID_BENTO_SIZES}.")
+        return s
 
 
 class DashboardPlan(BaseModel):
@@ -457,10 +330,8 @@ class DashboardPlan(BaseModel):
     def llm_output_json_schema(cls) -> Dict[str, Any]:
         """
         Clean JSON schema for the LLM prompt: removes backend-derived pixel/legacy
-        fields (`col_span`, `row_span`, `height_tier`, `min_height_px`,
-        `allocated_height_px`, `allocated_width_px`) and removes `default: 6` on
-        `span` so the LLM deliberately chooses varied sizes instead of defaulting
-        everything to 6/6.
+        fields and foregrounds Bento `size` (`1x1`, `2x1`, `1x2`, `2x2`, `2x3`,
+        `2x4`, `3x1`, `3x2`, `4x2`) + `side`.
         """
         schema = cls.model_json_schema()
         defs = schema.get("$defs") or {}
@@ -470,20 +341,94 @@ class DashboardPlan(BaseModel):
             for redundant in (
                 "col_span",
                 "row_span",
+                "cell_w",
+                "cell_h",
+                "span",
                 "height_tier",
                 "min_height_px",
                 "allocated_height_px",
                 "allocated_width_px",
             ):
                 props.pop(redundant, None)
-            if "span" in props and isinstance(props["span"], dict):
-                props["span"].pop("default", None)
+            if "size" in props and isinstance(props["size"], dict):
+                props["size"] = {
+                    "type": "string",
+                    "enum": list(VALID_BENTO_SIZES),
+                    "description": "Bento cell dimensions (WxH) chosen from this widget_type's supported_sizes.",
+                }
             req = list(w_def.get("required") or [])
-            for f_name in ("side", "order", "span"):
+            for f_name in ("side", "order", "size"):
                 if f_name not in req:
                     req.append(f_name)
             w_def["required"] = req
         return schema
+
+
+def compute_bento_grid(
+    u_geometry: Optional[Dict[str, Any]],
+    u_layout: ULayoutMode,
+) -> Dict[str, Dict[str, int]]:
+    """
+    Compute discrete 2D Bento cell grids for `left`, `right`, and `bottom`:
+    - `left`: 2 columns wide × dynamically calculated rows from available wing height
+    - `right`: 2 columns wide × dynamically calculated rows below Analysis Overlays
+    - `bottom`: dynamically calculated columns (4..10) × 2 rows tall
+    """
+    arms = compute_u_arm_dimensions(u_geometry, u_layout)
+    gap = int(arms["left"]["gap_px"] or 10)
+
+    def _side_rows(h_px: int, max_r: int) -> int:
+        if h_px < 195:
+            return 1
+        return max(2, min(max_r, (h_px + gap) // 108))
+
+    left_w, left_h = arms["left"]["width_px"], arms["left"]["height_px"]
+    left_cols = 2
+    left_rows = _side_rows(left_h, 8)
+    left_cw = max(60, (left_w - gap) // left_cols)
+    left_ch = max(48, (left_h - max(0, left_rows - 1) * gap) // left_rows)
+
+    right_w, right_h = arms["right"]["width_px"], arms["right"]["height_px"]
+    right_cols = 2
+    right_rows = _side_rows(right_h, 6)
+    right_cw = max(60, (right_w - gap) // right_cols)
+    right_ch = max(48, (right_h - max(0, right_rows - 1) * gap) // right_rows)
+
+    bot_w, bot_h = arms["bottom"]["width_px"], arms["bottom"]["height_px"]
+    bot_rows = 2
+    bot_cols = max(4, min(8, int(round((bot_w + gap) / 200.0))))
+    bot_cw = max(80, (bot_w - max(0, bot_cols - 1) * gap) // bot_cols)
+    bot_ch = max(56, (bot_h - gap) // bot_rows)
+
+    return {
+        "left": {
+            "cols": left_cols,
+            "rows": left_rows,
+            "cell_w_px": left_cw,
+            "cell_h_px": left_ch,
+            "width_px": left_w,
+            "height_px": left_h,
+            "gap_px": gap,
+        },
+        "right": {
+            "cols": right_cols,
+            "rows": right_rows,
+            "cell_w_px": right_cw,
+            "cell_h_px": right_ch,
+            "width_px": right_w,
+            "height_px": right_h,
+            "gap_px": gap,
+        },
+        "bottom": {
+            "cols": bot_cols,
+            "rows": bot_rows,
+            "cell_w_px": bot_cw,
+            "cell_h_px": bot_ch,
+            "width_px": bot_w,
+            "height_px": bot_h,
+            "gap_px": gap,
+        },
+    }
 
 
 def compute_u_arm_dimensions(
@@ -497,11 +442,11 @@ def compute_u_arm_dimensions(
     """
     g = u_geometry or {}
     gap = int(g.get("gap_px") or 10)
-    left_w = int(g.get("left_w") or 320)
+    left_w = int(g.get("left_w") or 360)
     left_full_h = int(g.get("left_full_h") or g.get("left_h") or 780)
-    right_w = int(g.get("right_w") or 320)
+    right_w = int(g.get("right_w") or 360)
     right_full_h = int(g.get("right_full_h") or g.get("right_h") or 430)
-    bottom_h = int(g.get("bottom_h") or 224)
+    bottom_h = int(g.get("bottom_h") or 244)
     bottom_center_w = int(g.get("bottom_center_w") or g.get("bottom_w") or 780)
 
     extend_left = u_layout in ("full_bottom", "left_bottom")
@@ -643,7 +588,7 @@ def _ground_tool_config(
         if not tc.expression or not tc.expression.strip():
             tc.expression = f"{alias} > {tc.threshold_default}"
         else:
-            tc.expression = normalize_expression(tc.expression, [alias])
+            tc.expression = normalize_expression(tc.expression)
     elif tc.tool_mode == "threshold_mask":
         alias = re.sub(r"[^a-zA-Z0-9_]", "_", Path(tc.target_layer).stem)
         if not tc.expression:
@@ -672,8 +617,9 @@ def _plans_are_too_similar(new_plan: DashboardPlan, prev_plan: DashboardPlan, ma
     """
     Check if a regenerated plan is too similar to the previous plan
     when the workspace has enough datasets/options to allow genuine variation.
-    Requires a different U-shape corner ownership (`u_layout`) OR substantial
-    change in side placements and widget types.
+    Requires a different U-shape corner ownership (`u_layout`) AND genuinely
+    different chart selections `(widget_type, data_path)` (ignoring `side`
+    so merely moving the same charts to different sides does not pass).
     """
     if manifest_len < 3:
         return False
@@ -684,112 +630,208 @@ def _plans_are_too_similar(new_plan: DashboardPlan, prev_plan: DashboardPlan, ma
     # Require a different u_layout on regenerate so the U-shape geometry visibly changes!
     if sig_new["u_layout"] == sig_prev["u_layout"]:
         return True
-    # Also ensure side + widget_type + data_path placements changed meaningfully
-    set_new = {(w.side, w.widget_type, w.data_path) for w in new_plan.widgets}
-    set_prev = {(w.side, w.widget_type, w.data_path) for w in prev_plan.widgets}
-    if not set_new or not set_prev:
+    # Compare chart (widget_type, data_path) WITHOUT side so moving the same charts to other sides isn't enough
+    charts_new = {
+        (w.widget_type, w.data_path)
+        for w in new_plan.widgets
+        if w.widget_type != "ToolWorkbench"
+        and WIDGET_CATALOG.get(w.widget_type, {}).get("family") != "glance"
+    }
+    charts_prev = {
+        (w.widget_type, w.data_path)
+        for w in prev_plan.widgets
+        if w.widget_type != "ToolWorkbench"
+        and WIDGET_CATALOG.get(w.widget_type, {}).get("family") != "glance"
+    }
+    if not charts_new or not charts_prev:
         return False
-    overlap = len(set_new & set_prev) / max(len(set_new), len(set_prev))
-    return overlap >= 0.65
+    new_unique_charts = len(charts_new - charts_prev)
+    if manifest_len >= 7:
+        return new_unique_charts < 2
+    overlap = len(charts_new & charts_prev) / max(len(charts_new), len(charts_prev))
+    return overlap >= 0.75
 
 
 def _allocate_arm_pixels(
     plan: DashboardPlan,
     u_geometry: Optional[Dict[str, Any]],
+    repair_minor_issues: bool = False,
 ) -> List[str]:
     """
-    Compute exact allocated pixel boxes (`allocated_width_px`, `allocated_height_px`)
-    for every widget along each occupied side without mutating `u_layout` or
-    dropping/reordering widgets. Returns a list of geometry violation messages
-    if any widget falls below its `WIDGET_REQUIREMENTS_CATALOG` minimum dimensions.
+    Pack widgets onto each occupied side's 2D Bento cell grid (`left`: 2×N,
+    `right`: 2×M, `bottom`: K×2) without dropping/reordering widgets, compute exact
+    pixel boxes (`allocated_width_px`, `allocated_height_px`), and return any
+    size/fit/readability violations.
     """
-    arms = compute_u_arm_dimensions(u_geometry, plan.u_layout)
+    bento = compute_bento_grid(u_geometry, plan.u_layout)
     geom_errors: List[str] = []
 
     for side_name, side_widgets in (("left", plan.left), ("right", plan.right), ("bottom", plan.bottom_middle)):
         if not side_widgets:
             continue
-        arm = arms[side_name]
-        arm_w = arm["width_px"]
-        arm_h = arm["height_px"]
-        gap = arm["gap_px"]
+        grid = bento[side_name]
+        cols = grid["cols"]
+        rows = grid["rows"]
+        cw_px = grid["cell_w_px"]
+        ch_px = grid["cell_h_px"]
+        arm_w = grid["width_px"]
+        arm_h = grid["height_px"]
+        gap = grid["gap_px"]
         n = len(side_widgets)
 
-        # Normalize spans proportionally to sum to 12 while preserving exact LLM ratios
-        raw_spans = [max(1, int(w.span or 6)) for w in side_widgets]
-        tot_span = sum(raw_spans) or n
-        norm_spans: List[int] = []
-        if tot_span == 12:
-            norm_spans = raw_spans
-        elif n == 1:
-            norm_spans = [12]
-        else:
-            assigned = 0
-            for idx, r in enumerate(raw_spans):
-                if idx == n - 1:
-                    norm_spans.append(max(1, 12 - assigned))
-                else:
-                    v = max(2, min(10, int(round(12 * (r / tot_span)))))
-                    norm_spans.append(v)
-                    assigned += v
+        occupied: List[List[bool]] = [[False] * cols for _ in range(max(1, rows))]
 
-        for idx, (w, sp) in enumerate(zip(side_widgets, norm_spans)):
+        def _fits_at(r0: int, c0: int, wc: int, hc: int) -> bool:
+            if r0 < 0 or c0 < 0 or c0 + wc > cols or r0 + hc > len(occupied):
+                return False
+            for rr in range(r0, r0 + hc):
+                for cc in range(c0, c0 + wc):
+                    if occupied[rr][cc]:
+                        return False
+            return True
+
+        def _mark(r0: int, c0: int, wc: int, hc: int) -> None:
+            while r0 + hc > len(occupied):
+                occupied.append([False] * cols)
+            for rr in range(r0, r0 + hc):
+                for cc in range(c0, c0 + wc):
+                    occupied[rr][cc] = True
+
+        # Preserve order, and assign normalized bottom col_spans (sum=12) alongside Bento coordinates
+        placed_cell_ws: List[int] = []
+
+        for idx, w in enumerate(side_widgets):
             w.order = idx
-            w.span = sp
             cat = WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {})
-            min_w = int(cat.get("min_w") or 210)
-            min_h = int(cat.get("min_h") or 155)
+            supported = list(cat.get("supported_sizes") or ["2x2"])
+            min_w = int(cat.get("min_w") or 120)
+            min_h = int(cat.get("min_h") or 92)
             w.min_height_px = min_h
 
-            if side_name == "bottom":
-                w.col_span = sp
-                w.row_span = 12
-                w.height_tier = "md"
-                usable_w = max(0, arm_w - gap * max(0, n - 1))
-                alloc_w = int(round(usable_w * (sp / 12.0)))
-                alloc_h = arm_h
+            if w.size and w.size in VALID_BENTO_SIZES:
+                sz_str = w.size
+                cw, ch = parse_bento_size(sz_str)
+                if sz_str not in supported:
+                    if repair_minor_issues:
+                        sz_str, cw, ch = default_size_for_widget(w.widget_type, side_name, int(w.span or 6))
+                    else:
+                        geom_errors.append(
+                            f"Widget '{w.id}' ({w.widget_type}) uses size '{sz_str}' which is not in its supported_sizes {supported}."
+                        )
             else:
-                w.row_span = sp
-                w.col_span = 2
-                w.height_tier = "lg" if sp >= 7 else ("sm" if sp <= 4 else "md")
-                alloc_w = arm_w
-                # Auto-sized compact widgets (e.g. KpiSparkStrip) take their natural height (~140px)
-                # and leave the remaining vertical wing space for flex charts!
-                usable_h = max(0, arm_h - gap * max(0, n - 1))
-                auto_indices = [
-                    i for i, sw in enumerate(side_widgets)
-                    if WIDGET_REQUIREMENTS_CATALOG.get(sw.widget_type, {}).get("natural_size_mode") == "auto"
-                ]
-                auto_total_h = sum(
-                    int(WIDGET_REQUIREMENTS_CATALOG.get(side_widgets[i].widget_type, {}).get("preferred_h") or 140)
-                    for i in auto_indices
-                )
-                flex_span_sum = sum(
-                    norm_spans[i] for i in range(n) if i not in auto_indices
-                )
-                if idx in auto_indices:
-                    alloc_h = int(cat.get("preferred_h") or 140)
+                sz_str, cw, ch = default_size_for_widget(w.widget_type, side_name, int(w.span or 6))
+
+            if cw > cols:
+                if repair_minor_issues:
+                    cand_fit = next(
+                        (s for s in supported if parse_bento_size(s)[0] <= cols and parse_bento_size(s)[1] <= rows),
+                        None,
+                    )
+                    if cand_fit:
+                        sz_str = cand_fit
+                        cw, ch = parse_bento_size(cand_fit)
+                    else:
+                        cw = cols
                 else:
-                    rem_h = max(0, usable_h - auto_total_h)
-                    prop_h = int(round(rem_h * (sp / max(1, flex_span_sum))))
-                    # Left and right wings scroll vertically when needed, so never crush a chart below its readable min_h
-                    alloc_h = max(min_h, prop_h) if arm_h >= min_h else prop_h
+                    geom_errors.append(
+                        f"Widget '{w.id}' ({w.widget_type}, size={cw}x{ch}) on '{side_name}' needs {cw} columns, "
+                        f"but '{side_name}' only has {cols} Bento columns."
+                    )
+
+            if ch > rows:
+                if side_name == "bottom" or not repair_minor_issues:
+                    if repair_minor_issues:
+                        cand_fit = next(
+                            (s for s in supported if parse_bento_size(s)[0] <= cols and parse_bento_size(s)[1] <= rows),
+                            None,
+                        )
+                        if cand_fit:
+                            sz_str = cand_fit
+                            cw, ch = parse_bento_size(cand_fit)
+                        else:
+                            ch = rows
+                    else:
+                        geom_errors.append(
+                            f"Widget '{w.id}' ({w.widget_type}, size={cw}x{ch}) on '{side_name}' needs {ch} rows "
+                            f"({ch * ch_px}px), which is below its minimum / exceeds '{side_name}' {rows}-row budget ({arm_h}px)."
+                        )
+
+            cw_clamped = min(cols, max(1, cw))
+            # Check explicit LLM grid_col / grid_row first, then fall back to first-fit packing
+            placed_r, placed_c = None, None
+            if w.grid_col is not None and w.grid_row is not None:
+                if _fits_at(w.grid_row - 1, w.grid_col - 1, cw_clamped, ch):
+                    placed_r, placed_c = w.grid_row - 1, w.grid_col - 1
+            if placed_r is None:
+                for rr in range(len(occupied)):
+                    for cc in range(0, cols - cw_clamped + 1):
+                        if _fits_at(rr, cc, cw_clamped, ch):
+                            placed_r, placed_c = rr, cc
+                            break
+                    if placed_r is not None:
+                        break
+            if placed_r is None:
+                if side_name in ("left", "right") and repair_minor_issues:
+                    # Scrollable vertical extension on side wings only during safe repair
+                    placed_r = len(occupied)
+                    placed_c = 0
+                elif not repair_minor_issues:
+                    geom_errors.append(
+                        f"Widget '{w.id}' ({w.widget_type}, size={cw}x{ch}) does not fit in '{side_name}' "
+                        f"({cols}x{rows} Bento grid, {arm_w}x{arm_h}px across {n} widgets); shrink widget sizes or move it to another side."
+                    )
+                    placed_r = len(occupied)
+                    placed_c = 0
+                else:
+                    # Safe fallback inside bottom grid: place compact 1x2 at the end
+                    placed_r, placed_c = 0, max(0, cols - cw_clamped)
+
+            _mark(placed_r, placed_c, cw_clamped, ch)
+
+            w.grid_row = placed_r + 1
+            w.grid_col = placed_c + 1
+            w.cell_w = cw_clamped
+            w.cell_h = ch
+            w.size = f"{cw_clamped}x{ch}"
+            w.span = max(2, min(12, cw_clamped * 3 if side_name == "bottom" else ch * 3))
+            w.height_tier = "lg" if ch >= 3 else ("sm" if ch == 1 else "md")
+            placed_cell_ws.append(cw_clamped)
+
+            if side_name == "bottom":
+                w.row_span = 12
+                alloc_w = cw_clamped * cw_px + max(0, cw_clamped - 1) * gap
+                alloc_h = ch * ch_px + max(0, ch - 1) * gap
+            else:
+                w.col_span = cw_clamped
+                w.row_span = ch * 3
+                alloc_w = cw_clamped * cw_px + max(0, cw_clamped - 1) * gap
+                alloc_h = ch * ch_px + max(0, ch - 1) * gap
 
             w.allocated_width_px = alloc_w
             w.allocated_height_px = alloc_h
 
-            # Check hard readability minimums (allow a small 12px tolerance for rounding)
             if alloc_w < (min_w - 12):
                 geom_errors.append(
-                    f"Widget '{w.id}' ({w.widget_type}) on '{side_name}' gets {alloc_w}px width, "
+                    f"Widget '{w.id}' ({w.widget_type}, size={w.size}) on '{side_name}' gets {alloc_w}px width, "
                     f"which is below its minimum {min_w}px (side '{side_name}' has {arm_w}px total width across {n} widgets)."
                 )
             if alloc_h < (min_h - 12):
                 geom_errors.append(
-                    f"Widget '{w.id}' ({w.widget_type}) on '{side_name}' gets {alloc_h}px height, "
-                    f"which is below its minimum {min_h}px (side '{side_name}' has {arm_h}px usable height across {n} widgets; "
-                    f"reduce widgets on '{side_name}', increase its span, or move it to another side)."
+                    f"Widget '{w.id}' ({w.widget_type}, size={w.size}) on '{side_name}' gets {alloc_h}px height, "
+                    f"which is below its minimum {min_h}px (side '{side_name}' has {arm_h}px usable height across {n} widgets)."
                 )
+
+        # Normalize bottom col_spans to sum to 12 proportionally (for legacy layout DTO consumers)
+        if side_name == "bottom" and side_widgets:
+            tot_cw = sum(placed_cell_ws) or len(side_widgets)
+            assigned = 0
+            for idx, (w, cw_val) in enumerate(zip(side_widgets, placed_cell_ws)):
+                if idx == len(side_widgets) - 1:
+                    w.col_span = max(1, 12 - assigned)
+                else:
+                    cs = max(1, min(11, int(round(12 * (cw_val / tot_cw)))))
+                    w.col_span = cs
+                    assigned += cs
 
     return geom_errors
 
@@ -944,20 +986,48 @@ def validate_unified_plan(
                     )
             else:
                 used_types[w.widget_type] = w.id
+        # 3. File-First Dashboard Rule: at most 2 static /task/* widgets when >= 3 /active_file/* datasets exist
+        af_manifest_paths = [m["dataPath"] for m in manifest if str(m.get("dataPath", "")).startswith("/active_file/")]
+        if len(af_manifest_paths) >= 3 and len(plan.widgets) >= 4:
+            task_scoped = [
+                w for w in plan.widgets
+                if w.widget_type != "ToolWorkbench" and not str(w.data_path or "").startswith("/active_file/")
+            ]
+            if len(task_scoped) > 2:
+                unused_af = [p for p in af_manifest_paths if p not in used_paths]
+                errors.append(
+                    f"Too many static '/task/*' widgets ({len(task_scoped)} of {len(plan.widgets)}: {[w.id for w in task_scoped]}). "
+                    f"At most 2 widgets may use static '/task/*' paths (such as TemporalAnimationPlayer or TimeSeriesPlot). "
+                    f"Bind all other charts and KPIs to '/active_file/*' paths so clicking any GeoTIFF updates the dashboard "
+                    f"(unused '/active_file/*' paths available: {unused_af})."
+                )
 
-    # Allocate pixel geometry & check readability minimums
+        # 4. Require at least 3 analytical chart/gauge/spatial widgets when the manifest has >= 5 datasets
+        chart_widgets = [
+            w for w in plan.widgets
+            if WIDGET_CATALOG.get(w.widget_type, {}).get("family") != "glance"
+            and w.widget_type != "ToolWorkbench"
+        ]
+        if len(manifest) >= 5 and len(chart_widgets) < 3:
+            errors.append(
+                f"Dashboard has only {len(chart_widgets)} visual/chart widgets (excluding glance tiles & ToolWorkbench), "
+                f"but {len(manifest)} datasets are available. Include at least 3 distinct visual/chart widgets "
+                f"(5–8 total widgets mixing compact 1x1/2x1 tiles, 2x2 charts, and 2x3/3x2 hero panels)."
+            )
+
+    # Allocate 2D Bento cells & pixel geometry & check readability minimums
     geom = u_geometry or evidence.get("u_geometry") or evidence.get("viewport_budgets")
-    geom_errors = _allocate_arm_pixels(plan, geom)
+    geom_errors = _allocate_arm_pixels(plan, geom, repair_minor_issues=repair_minor_issues)
     if not repair_minor_issues:
         errors.extend(geom_errors)
 
-    # On Regenerate, verify genuine structural variation when alternatives exist
+    # On Regenerate, verify genuine structural + chart variation when alternatives exist
     if previous_plan is not None and not repair_minor_issues:
         if _plans_are_too_similar(plan, previous_plan, len(manifest)):
             errors.append(
                 "Regenerated layout is too similar to the previous dashboard. "
-                "Produce a meaningfully different internal arrangement: vary widget sides (left/right/bottom), "
-                "corner ownership (u_layout), widget spans/sizes, and compatible chart types."
+                "Choose a different corner ownership (u_layout) AND swap at least 2 charts to different "
+                "(widget_type, data_path) pairs from DatasetManifest (merely moving the same charts to different sides is not enough)."
             )
 
     return plan, errors
@@ -987,18 +1057,21 @@ def validate_and_balance_plan(
 def compile_plan_to_a2ui_messages(
     plan: DashboardPlan,
     data_model: Dict[str, Any],
+    u_geometry: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Compile the validated unified `DashboardPlan` and `data_model` into official
     A2UI v0.9 protocol messages (`createSurface`, `updateDataModel`, `updateComponents`)
     for the 3 physical sides of the U-shaped canvas (`region-left`, `region-right`,
-    `region-bottom`).
+    `region-bottom`), emitting 2D Bento grid coordinates and sizes.
     """
     messages: List[Dict[str, Any]] = []
+    bento = compute_bento_grid(u_geometry, plan.u_layout)
     meta_block = {
         "scientific_domain": plan.scientific_domain,
         "domain_theme": plan.domain_theme,
         "u_layout": plan.u_layout,
+        "bento_grid": bento,
     }
     data_model["meta"] = meta_block
     enriched_model = {
@@ -1006,13 +1079,13 @@ def compile_plan_to_a2ui_messages(
         "meta": meta_block,
     }
 
-    region_map: List[Tuple[str, str, List[WidgetSpec]]] = [
-        (SURFACE_LEFT, "left", plan.left),
-        (SURFACE_RIGHT, "right", plan.right),
-        (SURFACE_BOTTOM, "bottom_middle", plan.bottom_middle),
+    region_map: List[Tuple[str, str, str, List[WidgetSpec]]] = [
+        (SURFACE_LEFT, "left", "left", plan.left),
+        (SURFACE_RIGHT, "right", "right", plan.right),
+        (SURFACE_BOTTOM, "bottom_middle", "bottom", plan.bottom_middle),
     ]
 
-    for surface_id, region_key, widgets in region_map:
+    for surface_id, region_key, grid_key, widgets in region_map:
         messages.append({
             "version": "v0.9",
             "createSurface": {
@@ -1030,10 +1103,26 @@ def compile_plan_to_a2ui_messages(
             },
         })
 
+        grid_meta = bento[grid_key]
         child_ids = [f"{surface_id}_{w.id}" for w in widgets]
+        placements = []
+        for w, cid in zip(widgets, child_ids):
+            placements.append({
+                "id": cid,
+                "gridCol": int(w.grid_col or 1),
+                "gridRow": int(w.grid_row or 1),
+                "cellW": int(w.cell_w or 2),
+                "cellH": int(w.cell_h or 2),
+                "size": str(w.size or f"{int(w.cell_w or 2)}x{int(w.cell_h or 2)}"),
+            })
+        max_col_extent = max((p["gridCol"] + p["cellW"] - 1 for p in placements), default=grid_meta["cols"])
+        max_row_extent = max((p["gridRow"] + p["cellH"] - 1 for p in placements), default=grid_meta["rows"])
+        eff_cols = max(1, max_col_extent) if grid_key == "bottom" else grid_meta["cols"]
+        eff_rows = max(grid_meta["rows"], max_row_extent) if grid_key != "bottom" else 2
+
         track_weights = [max(1, int(w.span or 6)) for w in widgets]
         min_heights = [
-            int(w.min_height_px or WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {}).get("min_h") or 155)
+            int(w.min_height_px or WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {}).get("min_h") or 92)
             for w in widgets
         ]
         track_modes = [
@@ -1051,6 +1140,16 @@ def compile_plan_to_a2ui_messages(
                 "component": "RegionBento",
                 "children": child_ids,
                 "region": region_key,
+                "layoutMode": "bento",
+                "gridCols": eff_cols,
+                "gridRows": eff_rows,
+                "cellWidthPx": grid_meta["cell_w_px"],
+                "cellHeightPx": grid_meta["cell_h_px"],
+                "placements": placements,
+                "gridColsList": [p["gridCol"] for p in placements],
+                "gridRowsList": [p["gridRow"] for p in placements],
+                "cellWList": [p["cellW"] for p in placements],
+                "cellHList": [p["cellH"] for p in placements],
                 "domainTheme": plan.domain_theme,
                 "trackWeights": track_weights,
                 "minHeights": min_heights,
@@ -1068,11 +1167,16 @@ def compile_plan_to_a2ui_messages(
                 "scope": w.scope,
                 "dataPath": w.data_path,
                 "side": w.side,
+                "size": str(w.size or f"{int(w.cell_w or 2)}x{int(w.cell_h or 2)}"),
+                "cellW": int(w.cell_w or 2),
+                "cellH": int(w.cell_h or 2),
+                "gridCol": int(w.grid_col or 1),
+                "gridRow": int(w.grid_row or 1),
                 "span": w.span,
                 "colSpan": w.col_span,
                 "rowSpan": w.row_span,
                 "heightTier": w.height_tier,
-                "minHeightPx": int(w.min_height_px or cat.get("min_h") or 160),
+                "minHeightPx": int(w.min_height_px or cat.get("min_h") or 92),
                 "aspectPreference": str(cat.get("aspect_preference") or "flexible"),
                 "allocatedHeightPx": w.allocated_height_px,
                 "allocatedWidthPx": w.allocated_width_px,
