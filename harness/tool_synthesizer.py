@@ -235,12 +235,24 @@ def _build_prompt(
     file_names: List[str],
     packages: List[str],
     avoid_titles: List[str],
+    existing_widgets: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     avoid_block = (
         "- Do NOT reuse these tool ideas (already used in this task or previous generation): "
         + json.dumps(avoid_titles) + "\n"
         if avoid_titles else ""
     )
+    existing_block = ""
+    if existing_widgets:
+        brief_w = [
+            {"widget_type": w.get("widget_type"), "title": w.get("title"), "data_path": w.get("data_path")}
+            for w in existing_widgets if w.get("widget_type") != "ToolWorkbench"
+        ]
+        if brief_w:
+            existing_block = (
+                "- Do NOT duplicate charts/stats already displayed on this dashboard: "
+                + json.dumps(brief_w, ensure_ascii=False) + "\n"
+            )
     return f"""Design ONE interactive scientific analysis tool for a geospatial dashboard.
 
 ## Task context
@@ -273,7 +285,7 @@ installed - you may import ANY of them: {json.dumps(packages)}.
 - The default control values MUST produce a non-empty, non-zero result.
 - Must run in a few seconds on downsampled arrays (load_layer defaults to <=360 px).
 - Prefer returning metrics + (result_chart or table); add an overlay only when a map is meaningful.
-{avoid_block}
+{avoid_block}{existing_block}
 ## Output - return ONLY this JSON object
 {{
   "tool_title": "short specific title",
@@ -363,6 +375,7 @@ def synthesize_or_load_file_tool(
     result_science: Optional[Dict[str, Any]] = None,
     force_regenerate: bool = False,
     avoid_titles: Optional[List[str]] = None,
+    existing_widgets: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Return the verified tool spec (INCLUDING kernel_code) for `active_file`; cached per file."""
     file_name = str(active_file.get("file_name") or "")
@@ -371,9 +384,14 @@ def synthesize_or_load_file_tool(
     run_dir = Path(run_dir)
 
     with _lock_for(str(run_dir.resolve())):
+        t_tool_start = time.perf_counter()
         if not force_regenerate:
             cached = load_cached_tool(run_dir, file_name)
             if cached:
+                print(
+                    f"[Timing][ToolKernel] {task_id}/{file_name} cache hit in {(time.perf_counter() - t_tool_start)*1000:.1f}ms",
+                    flush=True,
+                )
                 return cached
 
         active_path = resolve_task_raster(run_dir, active_file.get("path") or file_name) or resolve_task_raster(run_dir, file_name)
@@ -385,7 +403,14 @@ def synthesize_or_load_file_tool(
         file_names = sorted(list_workspace_rasters(run_dir, active_path).keys())
         avoid = list(avoid_titles or []) + cached_tool_titles(run_dir, exclude_file=file_name)
         prompt = _build_prompt(
-            question, result_science or {}, active_file, siblings, file_names, installed_packages(), avoid
+            question,
+            result_science or {},
+            active_file,
+            siblings,
+            file_names,
+            installed_packages(),
+            avoid,
+            existing_widgets=existing_widgets,
         )
         messages: List[Dict[str, str]] = [
             {
@@ -399,9 +424,11 @@ def synthesize_or_load_file_tool(
         ]
 
         last_error = ""
-        t0 = time.time()
+        t0 = time.perf_counter()
         for attempt in range(MAX_REPAIR_RETRIES + 1):
+            t_llm = time.perf_counter()
             raw = _call_dashboard_llm_messages(messages, temperature=0.5 if attempt == 0 else 0.3)
+            llm_s = time.perf_counter() - t_llm
             try:
                 data = _extract_json_dict(raw)
                 spec = {
@@ -414,14 +441,17 @@ def synthesize_or_load_file_tool(
                     "target_layer": file_name,
                     "pipeline_op": "kernel",
                 }
+                t_docker = time.perf_counter()
                 _dry_run(run_dir, active_path, spec)
+                docker_s = time.perf_counter() - t_docker
                 spec["generated_at"] = int(time.time())
                 p = _cache_path(run_dir, file_name)
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
                 print(
-                    f"[ToolKernel] {task_id}/{file_name}: '{spec['tool_title']}' verified in Docker "
-                    f"(attempt {attempt + 1}, {time.time() - t0:.1f}s total, run={spec['dry_run']['elapsed_ms']}ms)",
+                    f"[Timing][ToolKernel] {task_id}/{file_name}: '{spec['tool_title']}' OK "
+                    f"(attempt {attempt + 1}, llm={llm_s:.2f}s, docker_dry_run={docker_s:.2f}s, "
+                    f"total={time.perf_counter() - t0:.2f}s)",
                     flush=True,
                 )
                 return spec

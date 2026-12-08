@@ -762,6 +762,46 @@ export function useMultiTaskStreams(options?: {
   }, []);
 
   const lastEventIdRef = useRef<Record<string, number>>({});
+  const hydratedEventsRef = useRef<Set<string>>(new Set());
+
+  const hydrateTaskEvents = useCallback(async (taskId: string) => {
+    if (
+      hydratedEventsRef.current.has(taskId) ||
+      streamsRef.current[taskId] ||
+      (tasksRef.current[taskId]?.activities?.length || 0) > 0
+    ) {
+      return;
+    }
+    hydratedEventsRef.current.add(taskId);
+    try {
+      const res = await api.getTaskEvents(taskId, lastEventIdRef.current[taskId] || 0);
+      if (Array.isArray(res.events) && res.events.length > 0) {
+        setTasks((prev) => {
+          const existing = prev[taskId] || DEFAULT_TASK_STATE;
+          let reduced = existing;
+          for (const ev of res.events) {
+            if (typeof ev.id === 'number' && ev.id > 0) {
+              const prevSeen = lastEventIdRef.current[taskId] || 0;
+              if (ev.id <= prevSeen && ev.id !== 1) continue;
+              lastEventIdRef.current[taskId] = Math.max(prevSeen, ev.id);
+            }
+            reduced = reduceTaskSSEEvent(reduced, ev);
+          }
+          return {
+            ...prev,
+            [taskId]: {
+              ...reduced,
+              status: existing.status !== 'idle' ? existing.status : reduced.status,
+              artifacts: reduced.artifacts?.length ? reduced.artifacts : existing.artifacts,
+              answer: reduced.answer ?? existing.answer,
+            },
+          };
+        });
+      }
+    } catch {
+      hydratedEventsRef.current.delete(taskId);
+    }
+  }, []);
 
   const startSlotStream = useCallback(
     (taskId: string, lastId?: number) => {
@@ -790,6 +830,7 @@ export function useMultiTaskStreams(options?: {
       }
       if (lastId === 0) {
         lastEventIdRef.current[taskId] = 0;
+        hydratedEventsRef.current.delete(taskId);
       }
       const resumeFromId = lastId !== undefined ? lastId : (lastEventIdRef.current[taskId] || 0);
 
@@ -851,6 +892,7 @@ export function useMultiTaskStreams(options?: {
     (taskId: string) => {
       stopSlotStream(taskId);
       lastEventIdRef.current[taskId] = 0;
+      hydratedEventsRef.current.delete(taskId);
       notifiedResumedRef.current.delete(taskId);
       setTasks((prev) => ({
         ...prev,
@@ -860,9 +902,11 @@ export function useMultiTaskStreams(options?: {
     [stopSlotStream]
   );
 
-  // Switch the single active SSE stream whenever the user switches workspace tabs
+  // Switch the single active SSE stream (or hydrate historical events) whenever the user switches workspace tabs
+  const activeTabId = options?.activeTaskId;
+  const activeTabStatus = activeTabId ? tasks[activeTabId]?.status : undefined;
   useEffect(() => {
-    const activeId = options?.activeTaskId;
+    const activeId = activeTabId;
     if (!activeId) return;
 
     Object.keys(streamsRef.current).forEach((tid) => {
@@ -876,11 +920,12 @@ export function useMultiTaskStreams(options?: {
       }
     });
 
-    const activeState = tasksRef.current[activeId];
-    if (activeState?.status === 'running' && !streamsRef.current[activeId]) {
+    if (activeTabStatus === 'running' && !streamsRef.current[activeId]) {
       startSlotStream(activeId);
+    } else if (activeTabStatus && activeTabStatus !== 'idle' && activeTabStatus !== 'running') {
+      void hydrateTaskEvents(activeId);
     }
-  }, [options?.activeTaskId, startSlotStream]);
+  }, [activeTabId, activeTabStatus, startSlotStream, hydrateTaskEvents]);
 
   // Restore active tasks on mount & run 1s elapsed timer + 3s fallback polling
   useEffect(() => {
@@ -910,6 +955,11 @@ export function useMultiTaskStreams(options?: {
             // (never open 5+ SSE streams at once, which exhausts Chrome's 6-connection HTTP/1.1 pool)
             if (t.status === 'running' && (!activeTaskIdRef.current || t.task_id === activeTaskIdRef.current)) {
               startSlotStream(t.task_id, 0);
+            } else if (
+              t.status !== 'running' &&
+              (!activeTaskIdRef.current || t.task_id === activeTaskIdRef.current)
+            ) {
+              void hydrateTaskEvents(t.task_id);
             }
             fetchArtifacts(t.task_id);
             if (

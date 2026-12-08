@@ -21,7 +21,7 @@ import {
   StacDownloadsResponse,
 } from '@/types/stac';
 import { TaskSummary, ContainerCapacity } from '@/types/task';
-import { ArtifactItem } from '@/types/sse';
+import { ArtifactItem, GeoLLMSSEEvent } from '@/types/sse';
 
 export interface TaskSubmissionParams {
   question: string;
@@ -42,6 +42,13 @@ export interface ArtifactsResponse {
   answer?: string | null;
   timeline_frames?: string[];
   has_3d_terrain?: boolean;
+}
+
+export interface TaskEventsResponse {
+  task_id: string;
+  status: string;
+  step: string;
+  events: GeoLLMSSEEvent[];
 }
 
 export class ApiError extends Error {
@@ -89,6 +96,12 @@ export const api = {
   async getTasksWithCapacity(): Promise<{ tasks: TaskSummary[]; capacity?: ContainerCapacity }> {
     const data = await request<{ tasks: TaskSummary[]; capacity?: ContainerCapacity }>('/api/tasks');
     return { tasks: data.tasks || [], capacity: data.capacity };
+  },
+
+  async getTaskEvents(taskId: string, sinceId = 0): Promise<TaskEventsResponse> {
+    return request<TaskEventsResponse>(
+      `/api/tasks/${encodeURIComponent(taskId)}/events?since_id=${sinceId}`
+    );
   },
 
   async createTask(): Promise<{ task_id: string; status: string; capacity?: ContainerCapacity }> {

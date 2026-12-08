@@ -2,7 +2,7 @@
 // Assembles TaskHeader, QueryConsole, SingleWorkerSlot (with Vision QA & TimeSeriesPanel),
 // GlobeView (MapLibre 3D Globe), Terrain3DViewer (Three.js DEM/LiDAR), TiffPreviewModal, StacModal, and SupervisorDrawer.
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Workspace, ContainerCapacity } from '@/types/task';
 import { ArtifactItem, TaskStatus } from '@/types/sse';
 import { api, ApiError } from '@/services/api';
@@ -30,7 +30,15 @@ interface Terrain3DModalState {
 }
 
 export function App() {
-  // 1. Dynamic Workspaces (persisted to localStorage)
+  // 1. Dynamic Workspaces (persisted to localStorage; fresh browsers hydrate from /api/tasks)
+  const hadSavedWorkspacesRef = useRef<boolean>((() => {
+    try {
+      return Boolean(localStorage.getItem('geollm_workspaces'));
+    } catch {
+      return false;
+    }
+  })());
+
   const [workspaces, setWorkspaces] = useState<Workspace[]>(() => {
     try {
       const saved = localStorage.getItem('geollm_workspaces');
@@ -84,8 +92,33 @@ export function App() {
     let cancelled = false;
     const poll = () => {
       api.getTasksWithCapacity()
-        .then(({ capacity }) => {
-          if (!cancelled && capacity) setContainerCapacity(capacity);
+        .then(({ tasks: serverTasks, capacity }) => {
+          if (cancelled) return;
+          if (capacity) setContainerCapacity(capacity);
+          if (!hadSavedWorkspacesRef.current && Array.isArray(serverTasks) && serverTasks.length > 0) {
+            hadSavedWorkspacesRef.current = true;
+            const sorted = [...serverTasks].sort((a, b) => {
+              const na = Number(a.task_id.replace(/\D+/g, '')) || 0;
+              const nb = Number(b.task_id.replace(/\D+/g, '')) || 0;
+              return na - nb;
+            });
+            const hydrated: Workspace[] = sorted.map((t, idx) => {
+              const q = (t.question || '').trim();
+              const shortLabel = q
+                ? q.length > 26
+                  ? `${q.slice(0, 26).trim()}…`
+                  : q
+                : `Analysis ${idx + 1}`;
+              return {
+                id: `ws_${t.task_id}`,
+                name: shortLabel,
+                containerId: t.task_id,
+                createdAt: Date.now() + idx,
+              };
+            });
+            setWorkspaces(hydrated);
+            setActiveWorkspaceId(hydrated[0].id);
+          }
         })
         .catch(() => {});
     };

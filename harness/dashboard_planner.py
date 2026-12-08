@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from harness import llm
+from harness.bento_catalog import build_bento_shortlist
+from harness.bento_grid import compute_bento_grid
 from harness.dashboard_schema import (
     WIDGET_REQUIREMENTS_CATALOG,
     DashboardPlan,
@@ -36,8 +38,10 @@ from harness.dashboard_schema import (
     compute_u_arm_dimensions,
     validate_unified_plan,
 )
+from harness.evidence_collector import expand_manifest_for_bento
 
 DASHBOARD_CACHE_FILENAME = "dashboard_spec.json"
+BENTO_CACHE_FILENAME = "dashboard_spec_bento.json"
 MAX_REPAIR_RETRIES = 2
 
 
@@ -56,9 +60,9 @@ def _call_dashboard_llm_messages(
     dash_model = (
         os.environ.get("GEOLLM_DASHBOARD_MODEL", "").strip()
         or os.environ.get("GEOLLM_UI_MODEL", "").strip()
-        or "anthropic/claude-haiku-5.5"
+        or "google/gemini-3.8-flash"
     )
-    fallback_model = os.environ.get("GEOLLM_MODEL", "").strip() or "anthropic/claude-haiku-5.5"
+    fallback_model = os.environ.get("GEOLLM_MODEL", "").strip() or "google/gemini-3.8-flash"
 
     if key or llm.PROVIDER == "openrouter":
         if not key:
@@ -70,41 +74,88 @@ def _call_dashboard_llm_messages(
         candidate_models = [dash_model]
         if fallback_model and fallback_model not in candidate_models:
             candidate_models.append(fallback_model)
+        total_chars = sum(len(str(m.get("content") or "")) for m in messages)
         last_err: Optional[str] = None
         for target_model in candidate_models:
+            m_low = target_model.lower()
             payload: Dict[str, Any] = {
                 "model": target_model,
                 "messages": messages,
                 "temperature": temperature,
-                "max_tokens": 8192,
-                "response_format": {"type": "json_object"},
+                "max_tokens": 12288 if "gemini" in m_low else 8192,
             }
-            if "gemini" in target_model.lower():
+            # Anthropic models on OpenRouter can return HTTP 200 with empty content when
+            # OpenAI-style response_format=json_object is combined with reasoning mode.
+            if "anthropic" not in m_low and "claude" not in m_low:
+                payload["response_format"] = {"type": "json_object"}
+            if "anthropic" in m_low or "claude" in m_low:
                 payload["reasoning"] = {"effort": "none"}
+            elif "gemini" in m_low:
+                payload["reasoning"] = {"effort": "low"}
+            t_call = time.perf_counter()
             print(
-                f"[A2UI Dashboard] Calling OpenRouter LLM planner → model={target_model}, "
-                f"turns={len(messages)}, temperature={temperature}...",
+                f"[Timing][PlannerLLM] Calling OpenRouter model={target_model}, "
+                f"turns={len(messages)}, prompt_chars={total_chars}, temp={temperature}...",
                 flush=True,
             )
-            r = requests.post(llm.OPENROUTER_URL, headers=headers, json=payload, timeout=90)
-            if r.status_code == 200:
-                res_json = r.json()
-                choices = res_json.get("choices") or []
-                if choices:
-                    msg = choices[0].get("message") or {}
-                    text = msg.get("content") or ""
-                    if text.strip():
-                        print(
-                            f"[A2UI Dashboard] OpenRouter ← response received ({len(text)} chars)",
-                            flush=True,
-                        )
-                        return text
-            last_err = f"OpenRouter error {r.status_code}: {r.text[:300]}"
-            if r.status_code == 404:
-                print(f"[A2UI Dashboard] Model {target_model} returned 404; trying fallback...", flush=True)
+            r = None
+            try:
+                r = requests.post(llm.OPENROUTER_URL, headers=headers, json=payload, timeout=90)
+                if r.status_code == 400 and "reasoning" in payload and "reasoning" in r.text.lower():
+                    payload.pop("reasoning", None)
+                    r = requests.post(llm.OPENROUTER_URL, headers=headers, json=payload, timeout=90)
+                dt = time.perf_counter() - t_call
+                if r.status_code == 200:
+                    res_json = r.json()
+                    if isinstance(res_json, dict) and "error" in res_json:
+                        err_obj = res_json["error"]
+                        last_err = f"OpenRouter 200 JSON error: {err_obj}"
+                    else:
+                        choices = res_json.get("choices") or []
+                        if choices:
+                            ch0 = choices[0]
+                            msg = ch0.get("message") or {}
+                            text = msg.get("content") or ""
+                            if text.strip():
+                                print(
+                                    f"[Timing][PlannerLLM] model={target_model} OK in {dt:.2f}s ({len(text)} chars)",
+                                    flush=True,
+                                )
+                                return text
+                            last_err = (
+                                f"OpenRouter 200 empty content from {target_model} "
+                                f"(finish_reason={ch0.get('finish_reason')!r}, "
+                                f"usage={res_json.get('usage')}, msg_keys={list(msg.keys())})"
+                            )
+                        else:
+                            last_err = f"OpenRouter 200 no choices from {target_model}"
+                else:
+                    last_err = f"OpenRouter HTTP {r.status_code}: {r.text[:200]}"
+                print(
+                    f"[Timing][PlannerLLM] model={target_model} failed in {dt:.2f}s -> {last_err}",
+                    flush=True,
+                )
+            except Exception as exc:
+                dt = time.perf_counter() - t_call
+                last_err = f"exception: {exc}"
+                print(
+                    f"[Timing][PlannerLLM] model={target_model} errored in {dt:.2f}s -> {last_err}",
+                    flush=True,
+                )
+            if r is not None and r.status_code == 404:
                 continue
             break
-        return llm._openrouter(messages, show=False, model=candidate_models[-1], stream=False)
+        t_fb = time.perf_counter()
+        print(
+            f"[Timing][PlannerLLM] Falling back to llm._openrouter model={candidate_models[-1]} (reason={last_err})...",
+            flush=True,
+        )
+        fb_out = llm._openrouter(messages, show=False, model=candidate_models[-1], stream=False)
+        print(
+            f"[Timing][PlannerLLM] Fallback model={candidate_models[-1]} completed in {time.perf_counter() - t_fb:.2f}s ({len(fb_out or '')} chars)",
+            flush=True,
+        )
+        return fb_out
 
     print(
         f"[A2UI Dashboard] Calling local/configured LLM planner → provider={llm.PROVIDER}, model={llm.MODEL}...",
@@ -132,19 +183,32 @@ def _call_dashboard_llm(prompt: str, temperature: float = 0.25) -> str:
 
 def _extract_json_dict(raw_text: str) -> Dict[str, Any]:
     text = (raw_text or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
-        text = re.sub(r"\s*```$", "", text)
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.S | re.I)
+    if fence:
+        text = fence.group(1).strip()
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end != -1 and end > start:
-        text = text[start : end + 1]
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        # Clean common LLM trailing commas before closing } or ]
-        cleaned = re.sub(r",\s*([}\]])", r"\1", text)
-        return json.loads(cleaned)
+        candidate = text[start : end + 1]
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            cleaned = re.sub(r",\s*([}\]])", r"\1", candidate)
+            try:
+                return json.loads(cleaned)
+            except json.JSONDecodeError:
+                pass
+    # Scan for the first valid JSON object anywhere in the response
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            try:
+                obj, _ = decoder.raw_decode(text, idx)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    raise ValueError(f"No valid JSON object found in LLM output ({len(text)} chars): {text[:160]!r}")
 
 
 def _build_u_geometry_summary(u_geometry: Dict[str, Any]) -> Dict[str, Any]:
@@ -161,6 +225,14 @@ def _build_u_geometry_summary(u_geometry: Dict[str, Any]) -> Dict[str, Any]:
             mode: compute_u_arm_dimensions(u_geometry, mode)  # type: ignore[arg-type]
             for mode in ("full_bottom", "left_bottom", "right_bottom", "pillars")
         },
+    }
+
+
+def _build_bento_geometry_summary(u_geometry: Dict[str, Any]) -> Dict[str, Any]:
+    """Summarize exact 2D Bento cell grids (cols x rows + cell px) for each U-layout choice."""
+    return {
+        mode: compute_bento_grid(u_geometry, mode)
+        for mode in ("full_bottom", "left_bottom", "right_bottom", "pillars")
     }
 
 
@@ -197,27 +269,38 @@ def generate_or_load_dashboard_plan(
     evidence: Dict[str, Any],
     viewport_tier: str = "desktop",
     force_regenerate: bool = False,
+    layout_mode: str = "classic_1d",
 ) -> Tuple[DashboardPlan, List[Dict[str, Any]], bool]:
     """
-    Load cached LLM `DashboardPlan` from `runs/<task_id>/dashboard_spec.json` (<20ms, 0 LLM calls)
-    or generate a new unified U-shape plan via OpenRouter, validate against exact U-shape geometry
-    with corrective LLM feedback on errors, cache to disk, and compile A2UI v0.9 messages.
+    Dual-mode Dashboard Planner & Cache:
+    - `classic_1d`: uses `runs/<task_id>/dashboard_spec.json` and preserves the 13-widget 1D U-layout.
+    - `bento_2d`: uses `runs/<task_id>/dashboard_spec_bento.json` with the 2D Bento cell grid & 100-widget shortlist.
     """
-    cache_path = run_dir / DASHBOARD_CACHE_FILENAME
+    t_fn_start = time.perf_counter()
+    is_bento = str(layout_mode).strip().lower() == "bento_2d"
+    norm_mode = "bento_2d" if is_bento else "classic_1d"
+    cache_filename = BENTO_CACHE_FILENAME if is_bento else DASHBOARD_CACHE_FILENAME
+    cache_path = run_dir / cache_filename
     u_geometry: Dict[str, Any] = evidence.get("u_geometry") or evidence.get("viewport_budgets") or {}
     previous_plan: Optional[DashboardPlan] = None
 
+    raw_manifest = list(evidence.get("dataset_manifest") or [])
+    effective_manifest = expand_manifest_for_bento(raw_manifest) if is_bento else raw_manifest
+    planning_evidence = {**evidence, "dataset_manifest": effective_manifest}
+
     if cache_path.is_file():
         try:
+            t_cache = time.perf_counter()
             cached_raw = json.loads(cache_path.read_text(encoding="utf-8"))
             cached_plan = DashboardPlan.model_validate(cached_raw)
             if not force_regenerate:
                 validated, _ = validate_unified_plan(
                     cached_plan,
-                    evidence,
+                    planning_evidence,
                     u_geometry=u_geometry,
                     previous_plan=None,
                     repair_minor_issues=True,
+                    layout_mode=norm_mode,
                 )
                 # Keep cached ToolWorkbench title/controls 100% synced with disk task_tool.json
                 if any(w.widget_type == "ToolWorkbench" for w in validated.widgets):
@@ -238,20 +321,24 @@ def generate_or_load_dashboard_plan(
                             w.title = pub["tool_title"]
                             if pub.get("scientific_goal"):
                                 w.subtitle = pub["scientific_goal"]
-                messages = compile_plan_to_a2ui_messages(validated, evidence["data_model"])
+                messages = compile_plan_to_a2ui_messages(
+                    validated,
+                    evidence["data_model"],
+                    u_geometry=u_geometry,
+                    layout_mode=norm_mode,
+                )
                 print(
-                    f"[A2UI Dashboard] Loaded cached unified plan from {cache_path.as_posix()} (0 LLM calls) → "
-                    f"u_layout={validated.u_layout}, widgets={len(validated.widgets)} "
-                    f"(L={len(validated.left)}, R={len(validated.right)}, B={len(validated.bottom_middle)})",
+                    f"[Timing][Planner] Cache hit ({norm_mode}) for task={task_id} in {(time.perf_counter() - t_cache)*1000:.1f}ms "
+                    f"(0 LLM calls) -> u_layout={validated.u_layout}, widgets={len(validated.widgets)}",
                     flush=True,
                 )
                 return validated, messages, True
             else:
                 previous_plan = cached_plan
         except Exception as exc:
-            print(f"[A2UI Dashboard] Cache inspection note for {task_id}: {exc}", flush=True)
+            print(f"[A2UI Dashboard] Cache inspection note for {task_id} ({norm_mode}): {exc}", flush=True)
 
-    manifest = evidence.get("dataset_manifest") or []
+    manifest = effective_manifest
     siblings = evidence.get("sibling_rasters") or []
     result_science = evidence.get("result_science") or {}
     timeline = evidence.get("enriched_timeline") or {}
@@ -259,10 +346,10 @@ def generate_or_load_dashboard_plan(
     allowed_tool_modes = _available_tool_modes_for_workspace(siblings, has_temporal)
 
     geom_summary = _build_u_geometry_summary(u_geometry)
+    seed = int(time.time()) if force_regenerate else abs(hash(task_id)) % 97
 
     regen_block = ""
     if force_regenerate and previous_plan is not None:
-        seed = int(time.time())
         remaining_u = [
             m for m in ("full_bottom", "left_bottom", "right_bottom", "pillars")
             if m != previous_plan.u_layout
@@ -279,10 +366,73 @@ Design a **brand-new, unanchored dashboard composition** from scratch within the
 - **Required `u_layout` change:** Do NOT use `u_layout="{previous_plan.u_layout}"`. Choose from `{json.dumps(remaining_u)}`.
 - **Chart Variety Requirement:** Swap at least 2 charts to different `(widget_type, data_path)` pairs from `DatasetManifest` than the previous charts: `{json.dumps(prev_chart_paths)}`.
 - **Analytical Lens for This Generation:** {lens}
-- **Size Hierarchy:** Avoid uniform `6+6` splits; pair compact cards (`KpiSparkStrip`, `ToolWorkbench`) with dominant hero or panoramic visualizations (`span: 8..12`).
+- **Size Hierarchy:** Avoid uniform equal splits; pair compact cards with dominant hero or panoramic visualizations.
 """
 
-    prompt = f"""Design ONE unified, task-specific Scientific Geospatial Dashboard within the fixed U-shaped space around the central 3D globe for task `{task_id}`.
+    if is_bento:
+        bento_geom = _build_bento_geometry_summary(u_geometry)
+        shortlist = build_bento_shortlist(manifest, seed=seed, max_items=36)
+        shortlist_ids = {s["id"] for s in shortlist}
+        trimmed_manifest = [
+            {
+                **m,
+                "compatibleWidgets": [
+                    w for w in (m.get("compatibleWidgets") or []) if w in shortlist_ids
+                ] or (m.get("compatibleWidgets") or [])[:6],
+            }
+            for m in manifest
+        ]
+        prompt = f"""Design ONE unified, iOS/Android-inspired **2D Bento Cell-Grid** Scientific Geospatial Dashboard around the central 3D globe for task `{task_id}`.
+{regen_block}
+### 1. Task Context
+- **User Query:** {question or "Geospatial scientific analysis"}
+- **Scientific Summary:** {result_science.get("summary") or "Completed geospatial raster/vector analysis"}
+- **Analyses Performed:** {json.dumps(result_science.get("analyses_performed") or [])}
+- **Viewport Tier:** {viewport_tier}
+- **Has Multi-Date Georeferenced Timeline:** {has_temporal}
+
+### 2. Dynamic 2D Bento Cell Grid Around the 3D Globe (Analysis Overlays Excluded)
+- ALL THREE arms (`left`, `right`, and `bottom`) are **strictly non-scrollable exact-fit grids** (`cols × rows`)! Never exceed any arm's `rows` or `cols` budget — overflowing cards cannot scroll and will be cut off or dropped.
+- Left & Right wings are **2 cells wide** (`cols=2`); Bottom dock is **2 cells tall** (`rows=2`, dynamic width columns calculated from screen space).
+- **Space-balanced principle:** Populate all 3 arms (`left`, `right`, and `bottom`) that have positive `rows`/`cols` capacity so space around the globe is balanced without crowding one wing or leaving another arm empty.
+- Pick `u_layout` (`"full_bottom"`, `"left_bottom"`, `"right_bottom"`, or `"pillars"`), then assign each widget a `side` and an allowed `size` (`1x1`, `2x1`, `2x2`, `2x3`, `3x2`, `4x2`, etc.) whose cumulative area fits inside that arm's `cols × rows`:
+```json
+{json.dumps(bento_geom, separators=(",", ":"))}
+```
+
+### 3. Curated 36-Widget Bento Catalog Shortlist (From 100-Widget Library)
+Choose `widget_type` ONLY from widgets compatible with your bound `data_path` in `DatasetManifest`, and set `size` strictly to one of that widget's `supported_sizes` (meeting `min_w`/`min_h`):
+```json
+{json.dumps(shortlist, separators=(",", ":"))}
+```
+
+### 4. Verified DatasetManifest Allowlist (Bind `data_path` ONLY to these exact paths; use each at most ONCE)
+```json
+{json.dumps(trimmed_manifest, separators=(",", ":"))}
+```
+
+### 5. Workspace GeoTIFF Rasters & Capability-Validated Scientific Tool Modes
+- **Valid `tool_mode`s:** `{json.dumps(allowed_tool_modes)}`
+- **Workspace Rasters:**
+```json
+{json.dumps(siblings[:10], separators=(",", ":"))}
+```
+
+### 6. 2D Bento Packing & Readability Rules (Make it a Rich iOS/Android 2D Chart Mosaic!)
+1. **Exactly Two `1x1` Paired Micro-Tiles (At Most 2 Non-Chart Tiles Total):** Include **two `1x1` tiles** (from `glance` or `gauges`, on two distinct datasets) so they sit **side-by-side** on one row — and do NOT spend extra slots on `2x1` split/strip/KPI cards (`DominanceSplitBar`, `RangeSpanTile`, `PartToWholeStrip`, `LayerComparisonCard`, `SpatialHotspotStrip`) when chart datasets are available.
+2. **Avoid Uniform `pillars` Symmetry & Keep Every Wing Filled with Charts:** Favor **`full_bottom`**, **`left_bottom`**, or **`right_bottom`** to unlock a wide multi-column `bottom` dock (`6–8` cols × `2` rows) holding **2–3 charts side-by-side** (e.g., `3x2` + `2x2` + `2x2` or `4x2` + `2x2`), while ensuring every side wing with `rows >= 2` contains at least one multi-row chart or `ToolWorkbench` (never KPI tiles alone on a tall wing!).
+3. **Never Squeeze Charts & Keep `ToolWorkbench` Safe:** Place `ToolWorkbench` (`2x3`, or `2x2` on shorter 2-row wings) on `left` or `right` (never `bottom`). Real analytical charts require `2x2`, `2x3`, `3x2`, or `4x2`.
+4. **Rich Chart Diversity (7–8 widgets when >= 7 datasets exist):** Bind at most **1–2 widgets** to static `/task/*` paths; bind all others and `ToolWorkbench` to `/active_file/*`. Include **at least 4 distinct multi-row analytical charts** across **>= 3 different chart families** (`distributions`, `composition`, `rankings`, `temporal`, `relationships`, `spread`, `flows`, `geospatial`) + `ToolWorkbench` + 2 `1x1` micro-tiles; never repeat `widget_type` or `data_path`.
+5. **Mandatory Time-Series Player:** Whenever `Has Multi-Date Georeferenced Timeline` is `True` and `/task/timeline` is in `DatasetManifest`, **you MUST bind `/task/timeline` to `TemporalAnimationPlayer`** (`2x2`, `3x2`, or `2x3`). Do NOT bind `/task/timeline` to `ComboBarLine` or a static chart.
+6. **Plain-English Layman Titles & Explanations (Required):** Write every widget `title` and `subtitle` in clear everyday English that a non-expert immediately understands. NEVER use technical jargon or abbreviations like `P02`, `P25`, `P75`, `P90`, `P98`, `IQR`, `CV`, `SD`, `CDF`, `KDE`, `Z-score`, `Log-frequency`, `Anisotropy`, `Exceedance`, `Bivariate`, or `ASPRS class-6` — say `"typical low"`, `"top 10%"`, `"middle 50%"`, `"cumulative share"`, `"rare extremes"`, or `"building returns"` instead.
+
+### 7. Required Output JSON Schema
+Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u_layout"`, and `"widgets"` matching:
+```json
+{json.dumps(DashboardPlan.llm_output_json_schema("bento_2d"), separators=(",", ":"))}
+```"""
+    else:
+        prompt = f"""Design ONE unified, task-specific Scientific Geospatial Dashboard within the fixed U-shaped space around the central 3D globe for task `{task_id}`.
 {regen_block}
 ### 1. Task Context
 - **User Query:** {question or "Geospatial scientific analysis"}
@@ -333,7 +483,7 @@ Choose `u_layout` (`"full_bottom"`, `"left_bottom"`, `"right_bottom"`, or `"pill
 ### 7. Required Output JSON Schema
 Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u_layout"`, and `"widgets"` matching:
 ```json
-{json.dumps(DashboardPlan.llm_output_json_schema(), indent=2)}
+{json.dumps(DashboardPlan.llm_output_json_schema("classic_1d"), indent=2)}
 ```"""
 
     system_msg = {
@@ -352,22 +502,26 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
 
     temp = 0.65 if force_regenerate else 0.30
     validated_plan: Optional[DashboardPlan] = None
+    last_valid_raw_plan: Optional[DashboardPlan] = None
     last_errors: List[str] = []
 
     for attempt in range(MAX_REPAIR_RETRIES + 1):
+        t_att = time.perf_counter()
         if attempt == 0:
             raw_json_str = _call_dashboard_llm(prompt, temperature=temp)
         else:
             raw_json_str = _call_dashboard_llm_messages(convo_messages, temperature=max(0.2, temp - 0.25))
+        t_llm_done = time.perf_counter()
 
         print(
-            f"[A2UI Dashboard] LLM Output for task={task_id} (attempt {attempt + 1}/{MAX_REPAIR_RETRIES + 1}): "
-            f"{len(raw_json_str)} chars",
+            f"[Timing][Planner] task={task_id} ({norm_mode}) attempt {attempt + 1}/{MAX_REPAIR_RETRIES + 1}: "
+            f"LLM returned {len(raw_json_str)} chars in {t_llm_done - t_att:.2f}s",
             flush=True,
         )
         try:
             parsed_dict = _extract_json_dict(raw_json_str)
             raw_plan = DashboardPlan.model_validate(parsed_dict)
+            last_valid_raw_plan = raw_plan
         except Exception as parse_exc:
             last_errors = [f"JSON/Schema validation error: {parse_exc}"]
             if attempt < MAX_REPAIR_RETRIES:
@@ -375,20 +529,37 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
                 convo_messages.append({
                     "role": "user",
                     "content": (
-                        "Your previous JSON failed schema parsing with this error:\n"
+                        "Your previous reply failed JSON parsing with this error:\n"
                         f"- {parse_exc}\n"
-                        "Return ONLY a corrected JSON object matching the exact schema."
+                        "Return ONLY a raw JSON object starting with '{' and ending with '}'."
                     ),
                 })
                 continue
+            if last_valid_raw_plan is not None:
+                validated_plan, _ = validate_unified_plan(
+                    last_valid_raw_plan,
+                    planning_evidence,
+                    u_geometry=u_geometry,
+                    previous_plan=None,
+                    repair_minor_issues=True,
+                    layout_mode=norm_mode,
+                )
+                break
             raise
 
+        t_val = time.perf_counter()
         plan_checked, errors = validate_unified_plan(
             raw_plan,
-            evidence,
+            planning_evidence,
             u_geometry=u_geometry,
             previous_plan=previous_plan if force_regenerate else None,
             repair_minor_issues=False,
+            layout_mode=norm_mode,
+        )
+        print(
+            f"[Timing][Planner] task={task_id} attempt {attempt + 1} validation took "
+            f"{(time.perf_counter() - t_val)*1000:.1f}ms (errors={len(errors)})",
+            flush=True,
         )
         if not errors:
             validated_plan = plan_checked
@@ -396,7 +567,7 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
 
         last_errors = errors
         print(
-            f"[A2UI Dashboard] Validation feedback on attempt {attempt + 1} for task={task_id}: {errors}",
+            f"[A2UI Dashboard] Validation feedback on attempt {attempt + 1} for task={task_id} ({norm_mode}): {errors}",
             flush=True,
         )
         if attempt < MAX_REPAIR_RETRIES:
@@ -416,15 +587,17 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
             # Final fallback after exhausting corrective retries: apply minimal safe repair without downgrading u_layout
             validated_plan, _ = validate_unified_plan(
                 raw_plan,
-                evidence,
+                planning_evidence,
                 u_geometry=u_geometry,
                 previous_plan=None,
                 repair_minor_issues=True,
+                layout_mode=norm_mode,
             )
 
     assert validated_plan is not None
 
     # Synthesize & Docker dry-run-verify a real file-specific tool micro-kernel for ToolWorkbench widgets
+    t_tool_start = time.perf_counter()
     active_file_bundle = (evidence.get("data_model") or {}).get("active_file") or {}
     if active_file_bundle.get("file_name") and any(w.widget_type == "ToolWorkbench" for w in validated_plan.widgets):
         from harness.dashboard_schema import DeclarativeToolSpec, ToolConfigSpec
@@ -435,6 +608,11 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
         )
 
         avoid_tool_titles = clear_task_tools(run_dir) if force_regenerate else []
+        existing_summary = (
+            [w.model_dump(include={"widget_type", "title", "data_path"}) for w in validated_plan.widgets]
+            if is_bento
+            else None
+        )
         for w in validated_plan.widgets:
             if w.widget_type != "ToolWorkbench":
                 continue
@@ -447,6 +625,7 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
                 result_science=result_science,
                 force_regenerate=force_regenerate,
                 avoid_titles=avoid_tool_titles,
+                existing_widgets=existing_summary,
             )
             pub = public_tool_spec(spec)
             avoid_tool_titles.append(pub["tool_title"])
@@ -457,24 +636,28 @@ Return ONLY a JSON object with keys `"scientific_domain"`, `"domain_theme"`, `"u
             w.title = pub["tool_title"]
             if pub.get("scientific_goal"):
                 w.subtitle = pub["scientific_goal"]
+    t_tool_s = time.perf_counter() - t_tool_start
 
-    print(
-        f"[A2UI Dashboard] Validated unified plan (u_layout={validated_plan.u_layout}, "
-        f"repair_notes={len(last_errors)}) → domain=\"{validated_plan.scientific_domain}\", "
-        f"Left={[(w.widget_type, f'span={w.span}', f'{w.allocated_height_px}px') for w in validated_plan.left]}, "
-        f"Right={[(w.widget_type, f'span={w.span}', f'{w.allocated_height_px}px') for w in validated_plan.right]}, "
-        f"Bottom={[(w.widget_type, f'span={w.span}', f'{w.allocated_width_px}x{w.allocated_height_px}px') for w in validated_plan.bottom_middle]}",
-        flush=True,
-    )
-
+    t_compile = time.perf_counter()
     try:
         cache_path.write_text(
             json.dumps(validated_plan.model_dump(), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        print(f"[A2UI Dashboard] Cached unified dashboard plan to {cache_path.as_posix()}", flush=True)
+        print(f"[A2UI Dashboard] Cached {norm_mode} plan to {cache_path.as_posix()}", flush=True)
     except Exception as exc:
         print(f"[A2UI Dashboard] Could not write cache {cache_path}: {exc}", flush=True)
 
-    messages = compile_plan_to_a2ui_messages(validated_plan, evidence["data_model"])
+    messages = compile_plan_to_a2ui_messages(
+        validated_plan,
+        evidence["data_model"],
+        u_geometry=u_geometry,
+        layout_mode=norm_mode,
+    )
+    print(
+        f"[Timing][Planner] DONE task={task_id} ({norm_mode}, u_layout={validated_plan.u_layout}) "
+        f"tool_stage={t_tool_s:.2f}s compile={(time.perf_counter() - t_compile)*1000:.1f}ms "
+        f"total_planner={time.perf_counter() - t_fn_start:.2f}s",
+        flush=True,
+    )
     return validated_plan, messages, False

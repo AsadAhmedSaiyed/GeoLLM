@@ -59,6 +59,24 @@ interface ActiveOverlayLayer {
   fullPath?: string;
 }
 
+function waitForMapStyle(map: maplibregl.Map): Promise<void> {
+  if (map.isStyleLoaded()) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      map.off('style.load', done);
+      map.off('load', done);
+      map.off('idle', done);
+      resolve();
+    };
+    map.once('style.load', done);
+    map.once('load', done);
+    map.once('idle', done);
+  });
+}
+
 function bboxesOverlap(
   a?: [number, number, number, number],
   b?: [number, number, number, number]
@@ -135,6 +153,9 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   const [layerOpacity, setLayerOpacity] = useState<number>(0.85);
   const [showInspector, setShowInspector] = useState<boolean>(false);
   const [overlaysCollapsed, setOverlaysCollapsed] = useState<boolean>(false);
+  const layoutMode = useDashboardStore((s) => s.layoutMode);
+  const isBentoMode = layoutMode === 'bento_2d';
+  const overlaysOpen = isBentoMode ? true : !overlaysCollapsed;
   const [overlayLoadingId, setOverlayLoadingId] = useState<string | null>(null);
   const [overlayError, setOverlayError] = useState<string | null>(null);
   const [rasterCmap, setRasterCmap] = useState<string>('viridis');
@@ -168,7 +189,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     const vecPtId = 'tool-vector-overlay-pt';
 
     const clearVectorToolLayers = () => {
-      if (!map) return;
+      if (!map || !map.isStyleLoaded()) return;
       if (map.getLayer(vecPtId)) map.removeLayer(vecPtId);
       if (map.getLayer(vecLineId)) map.removeLayer(vecLineId);
       if (map.getLayer(vecFillId)) map.removeLayer(vecFillId);
@@ -282,6 +303,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     const sid = 'analysis-result-src';
     const lid = 'analysis-result-layer';
     const setBaseRastersVisibility = (vis: 'visible' | 'none') => {
+      if (!map.isStyleLoaded()) return;
       for (const l of activeLayers) {
         if (map.getLayer(l.id)) {
           try {
@@ -293,6 +315,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
       }
     };
     const remove = () => {
+      if (!map.isStyleLoaded()) return;
       if (map.getLayer(lid)) map.removeLayer(lid);
       if (map.getSource(sid)) map.removeSource(sid);
     };
@@ -320,6 +343,13 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
     const applyOverlayToMap = () => {
       if (cancelled || !mapInstanceRef.current) return;
       const m = mapInstanceRef.current;
+      if (!m.isStyleLoaded()) {
+        m.once('style.load', applyOverlayToMap);
+        m.once('load', applyOverlayToMap);
+        return;
+      }
+      m.off('style.load', applyOverlayToMap);
+      m.off('load', applyOverlayToMap);
       // Hide base selected raster layers while animation/tool overlay is active so previous file never bleeds through
       setBaseRastersVisibility('none');
 
@@ -360,6 +390,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
 
     return () => {
       cancelled = true;
+      map.off('style.load', applyOverlayToMap);
+      map.off('load', applyOverlayToMap);
     };
   }, [analysisOverlay, activeLayers]);
 
@@ -735,6 +767,9 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
           return;
         }
 
+        await waitForMapStyle(map);
+        if (seq !== requestSeqRef.current || mapInstanceRef.current !== map) return;
+
         // Remove any previously mounted overlay at the same/overlapping location
         const toRemove = activeLayersRef.current.filter(
           (l) => l.id === layerId || bboxesOverlap(l.bbox, data.bbox)
@@ -937,7 +972,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
   // Remove / deselect a mounted GeoTIFF overlay from the 3D Globe
   const removeGeoTiffOverlay = useCallback((layerId: string) => {
     const map = mapInstanceRef.current;
-    if (map) {
+    if (map && map.isStyleLoaded()) {
       if (map.getLayer(layerId)) map.removeLayer(layerId);
       const srcId = `src-${layerId}`;
       if (map.getSource(srcId)) map.removeSource(srcId);
@@ -993,8 +1028,8 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
       {/* 3D Globe WebGL Container */}
       <div ref={mapContainerRef} className="w-full h-full" />
 
-      {/* Top Floating HUD Toolbar Centered */}
-      <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-20 flex flex-wrap gap-2 items-center justify-center max-w-[90vw]">
+      {/* Top Floating HUD Toolbar Centered (drops below top-left cockpit controls on narrower screens) */}
+      <div className="absolute top-14 lg:top-3.5 left-1/2 -translate-x-1/2 z-20 flex flex-wrap gap-2 items-center justify-center max-w-[90vw]">
         {/* Draw AOI Button or Active Drawing Status */}
         {!aoiMode ? (
           <button
@@ -1286,13 +1321,18 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                 </div>
               )}
 
-              {/* Clean Analysis Overlays File Picker (All | Rasters | Images | Data) — Exact Aligned Width with Right Panel */}
+              {/* Clean Analysis Overlays File Picker (All | Rasters | Images | Data) — Fixed non-collapsible height in Bento mode */}
               {(workspaceOutputs.length > 0 || activeLayers.length > 0 || overlayError) && (
-                <div className="w-full bg-card border border-border rounded-lg p-2.5 shadow-2xl pointer-events-auto flex flex-col shrink-0">
+                <div
+                  className={`w-full ${
+                    isBentoMode ? 'h-[224px]' : 'max-h-[46vh]'
+                  } bg-card border border-border rounded-lg p-2.5 shadow-2xl pointer-events-auto flex flex-col overflow-hidden shrink-0`}
+                >
                   <div
-                    onClick={() => setOverlaysCollapsed((prev) => !prev)}
-                    className={`flex justify-between items-center cursor-pointer select-none ${overlaysCollapsed ? '' : 'mb-2'
-                      }`}
+                    onClick={isBentoMode ? undefined : () => setOverlaysCollapsed((prev) => !prev)}
+                    className={`flex justify-between items-center select-none ${
+                      isBentoMode ? 'cursor-default' : 'cursor-pointer'
+                    } ${overlaysOpen ? 'mb-2' : ''}`}
                   >
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Layers className="h-3.5 w-3.5 text-sky-400 shrink-0" />
@@ -1312,15 +1352,16 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                       <span className="font-mono text-[10px] text-sky-400 bg-sky-400/15 px-1.5 py-0.5 rounded-md">
                         {workspaceOutputs.length}
                       </span>
-                      {overlaysCollapsed ? (
-                        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                      ) : (
-                        <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
-                      )}
+                      {!isBentoMode &&
+                        (overlaysCollapsed ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
+                        ))}
                     </div>
                   </div>
 
-                  {!overlaysCollapsed &&
+                  {overlaysOpen &&
                     (() => {
                       const categorized = workspaceOutputs.map((art) => {
                         const meta = getArtifactMeta(art, activeTaskId);
@@ -1376,7 +1417,7 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                                   const val = parseFloat(e.target.value);
                                   setLayerOpacity(val);
                                   const map = mapInstanceRef.current;
-                                  if (map) {
+                                  if (map && map.isStyleLoaded()) {
                                     activeLayers.forEach((l) => {
                                       if (map.getLayer(l.id)) {
                                         map.setPaintProperty(l.id, 'raster-opacity', val);
@@ -1422,7 +1463,13 @@ export const GlobeView: React.FC<GlobeViewProps> = memo(function GlobeView({
                             </div>
                           )}
 
-                          <div className="flex flex-col gap-1 max-h-[120px] overflow-y-auto no-scrollbar">
+                          <div
+                            className={
+                              isBentoMode
+                                ? 'flex flex-col gap-1 flex-1 min-h-0 overflow-y-auto no-scrollbar'
+                                : 'flex flex-col gap-1 max-h-[120px] overflow-y-auto no-scrollbar'
+                            }
+                          >
                             {visibleFiles.length === 0 ? (
                               <div className="py-2 text-center text-[10.5px] text-muted-foreground">
                                 No files in this category.

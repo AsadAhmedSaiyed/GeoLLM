@@ -435,19 +435,21 @@ def _compute_active_raster_telemetry(
                         q_boxes.append([round(float(x), 3) for x in (p5, q25, med, q75, p95)])
                         q_means.append(round(float(np.mean(q_sample)), 3))
                     if len(q_cats) >= 2:
-                        meta["quadrant_breakdown"] = {
-                            "kind": "boxplot",
-                            "title": (
-                                f"{meta['title']} Quadrant {dom_cls_lbl} Spread"
-                                if meta["is_categorical"]
-                                else f"{meta['title']} Quadrant Value Spread"
-                            ),
-                            "subtitle": f"NW / NE / SW / SE quartile distribution (p5–p95) across {meta['file_name']}.",
-                            "categories": q_cats,
-                            "boxes": q_boxes,
-                            "means": q_means,
-                            "unit": "%" if meta["is_categorical"] else units,
-                        }
+                        flat_q = [v for b in q_boxes for v in b]
+                        if flat_q and (max(flat_q) - min(flat_q)) > 1e-6:
+                            meta["quadrant_breakdown"] = {
+                                "kind": "boxplot",
+                                "title": (
+                                    f"{meta['title']} Quadrant {dom_cls_lbl} Spread"
+                                    if meta["is_categorical"]
+                                    else f"{meta['title']} Quadrant Value Spread"
+                                ),
+                                "subtitle": f"NW / NE / SW / SE quartile distribution (p5–p95) across {meta['file_name']}.",
+                                "categories": q_cats,
+                                "boxes": q_boxes,
+                                "means": q_means,
+                                "unit": "%" if meta["is_categorical"] else units,
+                            }
     except Exception:
         pass
 
@@ -1293,6 +1295,9 @@ def build_dashboard_data_model_and_manifest(
             "task_id": evidence.get("task_id"),
             "status": result_science.get("status"),
             "confidence": result_science.get("confidence"),
+            "summary": str(result_science.get("summary") or ""),
+            "analyses_performed": list(result_science.get("analyses_performed") or []),
+            "artifact_descriptions": dict(result_science.get("artifact_descriptions") or {}),
             "kpis": task_kpis,
             "metrics": quant_metrics,
             "datasets": task_datasets,
@@ -1384,17 +1389,20 @@ def build_dashboard_data_model_and_manifest(
             "unit": str(sp_ds.get("unit") or active_file_bundle["unit"]),
             "description": str(sp_ds.get("interpretation") or sp_ds.get("subtitle") or ""),
         })
-    if isinstance(active_file_bundle.get("quadrant_breakdown"), dict):
+    if isinstance(active_file_bundle.get("quadrant_breakdown"), dict) and not active_file_bundle.get("is_categorical"):
         qb_ds = active_file_bundle["quadrant_breakdown"]
-        manifest.append({
-            "dataPath": "/active_file/quadrant_breakdown",
-            "scope": "active_file",
-            "compatibleWidgets": ["BoxViolinPlot"],
-            "itemCount": len(qb_ds.get("categories") or []),
-            "title": str(qb_ds.get("title") or f"{active_file_bundle['title']} Quadrant Spread"),
-            "unit": str(qb_ds.get("unit") or active_file_bundle["unit"]),
-            "description": str(qb_ds.get("interpretation") or qb_ds.get("subtitle") or ""),
-        })
+        qb_boxes = qb_ds.get("boxes") or []
+        qb_flat = [v for b in qb_boxes for v in (b if isinstance(b, (list, tuple)) else [])]
+        if qb_flat and (max(qb_flat) - min(qb_flat)) > 1e-6:
+            manifest.append({
+                "dataPath": "/active_file/quadrant_breakdown",
+                "scope": "active_file",
+                "compatibleWidgets": ["BoxViolinPlot"],
+                "itemCount": len(qb_ds.get("categories") or []),
+                "title": str(qb_ds.get("title") or f"{active_file_bundle['title']} Quadrant Spread"),
+                "unit": str(qb_ds.get("unit") or active_file_bundle["unit"]),
+                "description": str(qb_ds.get("interpretation") or qb_ds.get("subtitle") or ""),
+            })
     if isinstance(active_file_bundle.get("matrix_view"), dict):
         mv_ds = active_file_bundle["matrix_view"]
         manifest.append({
@@ -1524,6 +1532,111 @@ def build_dashboard_data_model_and_manifest(
                 })
 
     return data_model, manifest
+
+
+def expand_manifest_for_bento(manifest: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Dynamically expand each `DatasetManifest` entry's `compatibleWidgets` using the
+    100-widget `BENTO_WIDGET_CATALOG` based strictly on the entry's abstract data
+    shape (`dataPath` and classic compatible widget types) — zero hardcoding and
+    without mutating the Classic 1D manifest.
+    """
+    from harness.bento_catalog import widgets_for_data_kind
+
+    primary_entry = next(
+        (m for m in (manifest or []) if str(m.get("dataPath") or "") == "/active_file/primary_chart_data"),
+        None,
+    )
+    is_categorical_primary = bool(
+        primary_entry and "DonutBreakdown" in (primary_entry.get("compatibleWidgets") or [])
+    )
+    continuous_only_widgets = {
+        "HeroMetricTile",
+        "DeltaBadgeTile",
+        "RangeSpanTile",
+        "ExtremePairTile",
+        "QualityHealthTile",
+        "SemiArcGauge",
+        "BulletTargetBar",
+        "ThresholdMeter",
+        "BalanceScaleGauge",
+        "SkewnessMeter",
+        "ConfidenceDial",
+        "RiskIndexGauge",
+        "ZScoreDistribution",
+        "LogScaleHistogram",
+        "KdeDensityCurve",
+        "BimodalPeakPlot",
+        "TailOutlierPlot",
+        "PercentileLadder",
+        "QuantileStripPlot",
+        "DistributionPlot",
+    }
+
+    expanded: List[Dict[str, Any]] = []
+    for entry in manifest or []:
+        e = dict(entry)
+        dp = str(e.get("dataPath") or "")
+        classic_compat = list(e.get("compatibleWidgets") or [])
+        kinds: List[str] = []
+
+        if dp == "/active_file/kpis":
+            kinds.extend(["kpis", "summary"])
+            if is_categorical_primary:
+                kinds.append("categorical")
+        elif dp == "/active_file/primary_chart_data":
+            if is_categorical_primary:
+                kinds.extend(["categorical", "ranked"])
+            else:
+                kinds.extend(["distribution", "combo"])
+        elif dp == "/active_file/combo_dist_cdf":
+            kinds.extend(["combo", "distribution"])
+        elif dp == "/active_file/ranked_breakdown":
+            kinds.extend(["ranked", "categorical", "summary"])
+        elif dp == "/active_file/polar_rose":
+            kinds.append("polar")
+        elif dp == "/active_file/spatial_profile":
+            kinds.extend(["spatial_profile", "timeseries"])
+        elif dp in ("/active_file/quadrant_breakdown", "/active_file/zonal_boxplot"):
+            kinds.append("boxplot")
+        elif dp == "/active_file/matrix_view":
+            kinds.append("matrix")
+        elif dp == "/active_file/bivariate_scatter":
+            kinds.append("scatter")
+        elif dp == "/active_file/sankey_transitions":
+            kinds.append("sankey")
+        elif dp == "/task/timeline":
+            kinds.extend(["timeline", "timeseries"])
+        else:
+            # Generic /task/datasets/* inference from classic_compat
+            compat_to_kind = {
+                "DistributionPlot": "distribution",
+                "DonutBreakdown": "categorical",
+                "RankedBarChart": "ranked",
+                "HeatmapMatrix": "matrix",
+                "ScatterRegression": "scatter",
+                "BoxViolinPlot": "boxplot",
+                "SankeyFlow": "sankey",
+                "PolarRose": "polar",
+                "ComboBarLine": "combo",
+                "TimeSeriesPlot": "timeseries",
+                "TemporalAnimationPlayer": "timeline",
+                "KpiSparkStrip": "kpis",
+            }
+            for cw in classic_compat:
+                if cw in compat_to_kind and compat_to_kind[cw] not in kinds:
+                    kinds.append(compat_to_kind[cw])
+
+        bento_compat: List[str] = list(classic_compat)
+        for k in kinds:
+            for wid in widgets_for_data_kind(k):
+                if is_categorical_primary and dp.startswith("/active_file/") and wid in continuous_only_widgets:
+                    continue
+                if wid not in bento_compat:
+                    bento_compat.append(wid)
+        e["compatibleWidgets"] = bento_compat
+        expanded.append(e)
+    return expanded
 
 
 def collect_scientific_evidence(

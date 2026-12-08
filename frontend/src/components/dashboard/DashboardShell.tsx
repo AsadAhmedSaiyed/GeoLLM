@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { A2uiSurface, ReactCatalogComponent } from '@a2ui/react/v0_9';
 import {
   MessageProcessor,
@@ -6,8 +6,8 @@ import {
   SurfaceModel,
 } from '@a2ui/web_core/v0_9';
 import { geollmScienceCatalog } from './geollmScienceCatalog';
-import { ExpandedWidgetModalView } from './ScientificWidgets';
-import { useDashboardStore } from '@/stores/useDashboardStore';
+import { BentoExpandedModalView } from './bento/BentoExpandedModal';
+import { taskModeKey, useDashboardStore } from '@/stores/useDashboardStore';
 import {
   streamTaskDashboard,
   patchActiveFileData,
@@ -37,13 +37,37 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
   activeBand,
   rightColumnTopSlot,
 }) => {
-  const taskDash = useDashboardStore((s) => s.byTaskId[taskId]);
+  const layoutMode = useDashboardStore((s) => s.layoutMode);
+  const setLayoutMode = useDashboardStore((s) => s.setLayoutMode);
+  const taskDash = useDashboardStore((s) => s.byTaskId[taskModeKey(taskId, layoutMode)]);
+  const isBento = layoutMode === 'bento_2d';
   const setCurrentTaskId = useDashboardStore((s) => s.setCurrentTaskId);
   const isVisible = useDashboardStore((s) => s.isVisible);
   const toggleVisible = useDashboardStore((s) => s.toggleVisible);
   const tempGlobeOverlay = useDashboardStore((s) => s.tempGlobeOverlay);
   const setTempGlobeOverlay = useDashboardStore((s) => s.setTempGlobeOverlay);
   const consumePendingPatches = useDashboardStore((s) => s.consumePendingPatches);
+  const overlaysSlotRef = useRef<HTMLDivElement | null>(null);
+  const lastViewportByKeyRef = useRef<Record<string, { w: number; h: number }>>({});
+
+  // Trigger chart resize whenever Analysis Overlays collapses/expands so right-wing charts reflow cleanly
+  useEffect(() => {
+    const el = overlaysSlotRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let rafId: number | null = null;
+    const ro = new ResizeObserver(() => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        window.dispatchEvent(new Event('resize'));
+        rafId = null;
+      });
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [rightColumnTopSlot]);
 
   useEffect(() => {
     if (taskId) setCurrentTaskId(taskId);
@@ -56,7 +80,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         validationConfig: RELAXED_VALIDATION,
         reportErrorsOnly: true,
       }),
-    [taskId, taskDash?.a2uiMessages]
+    [taskId, layoutMode, taskDash?.a2uiMessages]
   );
 
   const [surfaces, setSurfaces] = useState<{
@@ -65,19 +89,63 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
     bottom?: SurfaceModel<ReactCatalogComponent>;
   }>({});
 
-  // 1. Auto-trigger one-time-per-task dashboard generation after DOM regions mount so getBoundingClientRect() is exact
+  // 1. Auto-trigger one-time-per-(task, mode) dashboard generation after DOM regions mount
   useEffect(() => {
     if (!taskId || !hasOutputs) return;
     if (!taskDash || taskDash.status === 'idle') {
       const raf = window.requestAnimationFrame(() => {
+        lastViewportByKeyRef.current[taskModeKey(taskId, layoutMode)] = {
+          w: window.innerWidth,
+          h: window.innerHeight,
+        };
         void streamTaskDashboard(taskId, {
           path: primaryLayerPath || undefined,
           band: activeBand,
+          layoutMode,
         });
       });
       return () => window.cancelAnimationFrame(raf);
     }
-  }, [taskId, hasOutputs, taskDash, primaryLayerPath, activeBand]);
+  }, [taskId, layoutMode, hasOutputs, taskDash, primaryLayerPath, activeBand]);
+
+  // 1b. Bento-only 0-LLM-call atomic reflow when the viewport changes significantly (e.g. pane resize)
+  useEffect(() => {
+    if (!isBento || !taskId || !hasOutputs || taskDash?.status !== 'ready') return;
+    const key = taskModeKey(taskId, layoutMode);
+    let timer: number | null = null;
+
+    const maybeReflow = () => {
+      const cw = window.innerWidth;
+      const ch = window.innerHeight;
+      const prev = lastViewportByKeyRef.current[key];
+      if (!prev) {
+        lastViewportByKeyRef.current[key] = { w: cw, h: ch };
+        return;
+      }
+      if (Math.abs(cw - prev.w) >= 120 || Math.abs(ch - prev.h) >= 100) {
+        lastViewportByKeyRef.current[key] = { w: cw, h: ch };
+        void streamTaskDashboard(taskId, {
+          path: primaryLayerPath || undefined,
+          band: activeBand,
+          layoutMode: 'bento_2d',
+          reflow: true,
+        });
+      }
+    };
+
+    maybeReflow();
+
+    const onResize = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(maybeReflow, 300);
+    };
+
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [isBento, taskId, layoutMode, hasOutputs, taskDash?.status, primaryLayerPath, activeBand]);
 
   // 2. Instantaneous (0-LLM-call) active_file patch whenever user switches GeoTIFF file in Analysis Overlays
   useEffect(() => {
@@ -121,7 +189,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
     if (!taskDash || !taskDash.pendingPatches || taskDash.pendingPatches.length === 0) {
       return;
     }
-    const patches = consumePendingPatches(taskId);
+    const patches = consumePendingPatches(taskId, layoutMode);
     if (patches.length > 0) {
       processor.processMessagesWithErrors(patches, {
         validationConfig: RELAXED_VALIDATION,
@@ -196,6 +264,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                 path: primaryLayerPath || undefined,
                 band: activeBand,
                 force: true,
+                layoutMode,
               })
             }
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-card border border-border text-muted-foreground hover:text-foreground text-[11.5px] font-medium shadow-lg transition-colors disabled:opacity-50"
@@ -204,6 +273,38 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
             <RefreshCw className={`w-3.5 h-3.5 ${(isLoading || isRegenerating) ? 'animate-spin text-teal-400' : ''}`} />
             <span>{(isLoading || isRegenerating) ? 'Synthesizing…' : 'Regenerate'}</span>
           </button>
+
+          {/* Dual-Mode Toggle: Classic 1D Backup vs 2D Bento Cell Grid */}
+          <div
+            className="inline-flex items-center rounded-lg bg-card border border-border p-0.5 shadow-lg"
+            role="group"
+            aria-label="Dashboard layout mode"
+          >
+            <button
+              type="button"
+              onClick={() => setLayoutMode('classic_1d')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                layoutMode === 'classic_1d'
+                  ? 'bg-sky-500/20 text-sky-300 border border-sky-400/40'
+                  : 'text-muted-foreground hover:text-foreground border border-transparent'
+              }`}
+              title="Classic 1D U-shaped dashboard (13 core widgets)"
+            >
+              Classic
+            </button>
+            <button
+              type="button"
+              onClick={() => setLayoutMode('bento_2d')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                layoutMode === 'bento_2d'
+                  ? 'bg-teal-500/20 text-teal-300 border border-teal-400/40'
+                  : 'text-muted-foreground hover:text-foreground border border-transparent'
+              }`}
+              title="2D iOS/Android-style Bento cell grid (100-widget library)"
+            >
+              Bento
+            </button>
+          </div>
 
           {regenError && !isRegenerating && (
             <div className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-card border border-red-500/40 text-red-400 text-[10.5px] shadow-lg max-w-[44vw]">
@@ -217,6 +318,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                     path: primaryLayerPath || undefined,
                     band: activeBand,
                     force: true,
+                    layoutMode,
                   })
                 }
                 className="px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/40 text-teal-400 hover:border-sky-400/50 text-[10px] font-medium shrink-0"
@@ -225,7 +327,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => clearRegenError(taskId)}
+                onClick={() => clearRegenError(taskId, layoutMode)}
                 className="p-0.5 rounded text-muted-foreground hover:text-red-300 transition-colors shrink-0"
                 title="Dismiss regeneration error"
               >
@@ -265,19 +367,25 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         </div>
       )}
 
-      {/* U-SHAPE LEFT WING (270-320px compact) */}
+      {/* U-SHAPE LEFT WING */}
       {showRegions && (isError || isLoading || leftCount > 0) && (
         <div
           data-dashboard-region="left"
           data-u-extend-left={extendLeft ? 'true' : 'false'}
-          className={`absolute top-[50px] left-[58px] ${
+          className={`absolute top-[96px] lg:top-[50px] left-[58px] ${
             extendLeft
-              ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
+              ? isBento
+                ? 'bottom-[calc(10px+clamp(220px,28vh,268px)+10px)]'
+                : 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
               : 'bottom-2.5'
-          } w-[min(320px,23vw)] z-20 pointer-events-auto overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full`}
+          } ${
+            isBento
+              ? 'w-[min(360px,25vw)] pointer-events-none overflow-hidden [&>div]:h-full'
+              : 'w-[min(320px,23vw)] pointer-events-auto overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full'
+          } z-20`}
         >
           {isError ? (
-            <div className="rounded-lg bg-card border border-red-500/30 p-3 text-xs text-red-400 shadow-2xl space-y-2">
+            <div className="pointer-events-auto rounded-lg bg-card border border-red-500/30 p-3 text-xs text-red-400 shadow-2xl space-y-2">
               <div className="font-semibold text-[11.5px]">Dashboard Planner Error</div>
               <div className="font-mono text-[10px] bg-red-500/10 border border-red-500/30 rounded px-2 py-1.5 break-words">
                 {taskDash?.error || 'LLM planner failed'}
@@ -289,6 +397,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                     path: primaryLayerPath || undefined,
                     band: activeBand,
                     force: true,
+                    layoutMode,
                   })
                 }
                 className="px-2.5 py-1 rounded-md bg-teal-500/15 border border-teal-500/40 text-teal-400 hover:border-sky-400/50 text-[10.5px] font-medium"
@@ -297,14 +406,14 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               </button>
             </div>
           ) : isLoading && !surfaces.left ? (
-            <div className="h-full flex flex-col gap-2.5 min-h-0">
+            <div className="pointer-events-auto h-full flex flex-col gap-2.5 min-h-0">
               {[1, 2].map((i) => (
                 <div
                   key={i}
                   className="flex-1 min-h-0 rounded-lg bg-card border border-border p-3 shadow-2xl flex flex-col justify-between animate-pulse"
                 >
                   <div className="h-3.5 w-2/3 bg-muted rounded" />
-                  <div className="flex-1 my-2 bg-muted/80 border border-border rounded-md flex items-center justify-center">
+                  <div className="flex-1 my-2 bg-muted border border-border rounded-md flex items-center justify-center">
                     <Loader2 className="w-5 h-5 text-teal-400 animate-spin" />
                   </div>
                   <div className="h-2.5 w-1/3 bg-muted rounded" />
@@ -312,7 +421,12 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               ))}
             </div>
           ) : (
-            surfaces.left && <A2uiSurface key={`${taskId}-left-${taskDash?.versionNonce || 0}`} surface={surfaces.left} />
+            surfaces.left && (
+              <A2uiSurface
+                key={`${taskId}-${layoutMode}-left-${taskDash?.versionNonce || 0}`}
+                surface={surfaces.left}
+              />
+            )
           )}
         </div>
       )}
@@ -324,41 +438,68 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
           data-u-extend-left={extendLeft ? 'true' : 'false'}
           data-u-extend-right={extendRight ? 'true' : 'false'}
           className={`absolute bottom-2.5 ${
-            extendLeft ? 'left-[58px]' : 'left-[calc(58px+min(320px,23vw)+10px)]'
+            extendLeft
+              ? 'left-[58px]'
+              : isBento
+              ? 'left-[calc(58px+min(360px,25vw)+10px)]'
+              : 'left-[calc(58px+min(320px,23vw)+10px)]'
           } ${
-            extendRight ? 'right-3.5' : 'right-[calc(14px+min(320px,23vw)+10px)]'
-          } h-[clamp(190px,26vh,236px)] z-20 pointer-events-auto overflow-hidden [&>div]:h-full`}
+            extendRight
+              ? 'right-3.5'
+              : isBento
+              ? 'right-[calc(14px+min(360px,25vw)+10px)]'
+              : 'right-[calc(14px+min(320px,23vw)+10px)]'
+          } ${
+            isBento ? 'h-[clamp(220px,28vh,268px)] pointer-events-none' : 'h-[clamp(190px,26vh,236px)] pointer-events-auto'
+          } z-20 overflow-hidden [&>div]:h-full`}
         >
           {isLoading && !surfaces.bottom ? (
-            <div className="grid grid-cols-12 gap-2.5 h-full">
+            <div className="pointer-events-auto grid grid-cols-12 gap-2.5 h-full">
               <div className="col-span-7 h-full rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
               <div className="col-span-5 h-full rounded-lg bg-card border border-border shadow-2xl animate-pulse" />
             </div>
           ) : (
-            surfaces.bottom && <A2uiSurface key={`${taskId}-bottom-${taskDash?.versionNonce || 0}`} surface={surfaces.bottom} />
+            surfaces.bottom && (
+              <A2uiSurface
+                key={`${taskId}-${layoutMode}-bottom-${taskDash?.versionNonce || 0}`}
+                surface={surfaces.bottom}
+              />
+            )
           )}
         </div>
       )}
 
-      {/* U-SHAPE RIGHT WING (270-320px compact below Analysis Overlays) */}
+      {/* U-SHAPE RIGHT WING (below Analysis Overlays) */}
       <div
         className={`absolute top-3.5 right-3.5 ${
           showRegions && extendRight && (isLoading || bottomCount > 0)
-            ? 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
+            ? isBento
+              ? 'bottom-[calc(10px+clamp(220px,28vh,268px)+10px)]'
+              : 'bottom-[calc(10px+clamp(190px,26vh,236px)+10px)]'
             : 'bottom-2.5'
-        } w-[min(320px,23vw)] z-20 pointer-events-none flex flex-col gap-2.5 overflow-hidden`}
+        } ${
+          isBento ? 'w-[min(360px,25vw)]' : 'w-[min(320px,23vw)]'
+        } z-20 pointer-events-none flex flex-col gap-2.5 overflow-hidden`}
       >
-        <div data-analysis-overlays-slot="true" className="w-full flex flex-col gap-2.5 shrink-0">
+        <div
+          ref={overlaysSlotRef}
+          data-analysis-overlays-slot="true"
+          className="w-full flex flex-col gap-2.5 shrink-0"
+        >
           {rightColumnTopSlot}
         </div>
         {showRegions && (isLoading || rightCount > 0) && (
           <div
             data-dashboard-region="right"
             data-u-extend-right={extendRight ? 'true' : 'false'}
-            className="pointer-events-auto flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full"
+            className={`${
+              isBento
+                ? 'pointer-events-none overflow-hidden [&>div]:h-full'
+                : 'pointer-events-auto overflow-y-auto overscroll-contain no-scrollbar [&>div]:min-h-full'
+            } flex-1 min-h-0`}
           >
             {isLoading && !surfaces.right ? (
-              <div className="h-full flex flex-col gap-2.5 min-h-0">
+              <div className="pointer-events-auto h-full flex flex-col gap-2.5 min-h-0">
                 {[1, 2].map((i) => (
                   <div
                     key={i}
@@ -367,14 +508,19 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                 ))}
               </div>
             ) : (
-              surfaces.right && <A2uiSurface key={`${taskId}-right-${taskDash?.versionNonce || 0}`} surface={surfaces.right} />
+              surfaces.right && (
+                <A2uiSurface
+                  key={`${taskId}-${layoutMode}-right-${taskDash?.versionNonce || 0}`}
+                  surface={surfaces.right}
+                />
+              )
             )}
           </div>
         )}
       </div>
 
       {/* Fullscreen Chart Expansion Modal */}
-      <ExpandedWidgetModalView />
+      <BentoExpandedModalView />
     </>
   );
 };

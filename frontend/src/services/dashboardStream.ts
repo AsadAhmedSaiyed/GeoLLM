@@ -1,4 +1,4 @@
-import { useDashboardStore } from '@/stores/useDashboardStore';
+import { DashboardLayoutMode, taskModeKey, useDashboardStore } from '@/stores/useDashboardStore';
 
 const inflightByTask = new Map<string, AbortController>();
 
@@ -11,18 +11,19 @@ class DashboardStreamError extends Error {
 
 /**
  * Measure the exact fixed outer U-shaped pixel geometry from the live DOM,
- * strictly excluding Analysis Overlays at the top-right and independent of
- * whichever `u_layout` is currently active.
+ * strictly excluding Analysis Overlays at the top-right and matching either
+ * `classic_1d` or `bento_2d` container dimensions.
  */
-function computeUGeometry(): Record<string, number> {
+function computeUGeometry(mode: DashboardLayoutMode = 'classic_1d'): Record<string, number> {
   const gap = 10;
+  const isBento = mode === 'bento_2d';
   if (typeof window === 'undefined') {
-    const leftW = 320;
-    const rightW = 320;
-    const bottomH = 224;
+    const leftW = isBento ? 350 : 320;
+    const rightW = isBento ? 350 : 320;
+    const bottomH = isBento ? 250 : 224;
     const leftFullH = 825;
     const rightFullH = 510;
-    const bottomCenterW = 840;
+    const bottomCenterW = isBento ? 780 : 840;
     return {
       screen_w: 1600,
       screen_h: 900,
@@ -47,21 +48,20 @@ function computeUGeometry(): Record<string, number> {
 
   const sw = window.innerWidth;
   const sh = window.innerHeight;
-  // Exact fixed outer U-shape CSS formulas from DashboardShell.tsx:
-  // Left wing:  top: 50px, left: 58px, width: min(320px, 23vw), bottom-edge: 10px
-  // Right wing: top: 14px, right: 14px, width: min(320px, 23vw), bottom-edge: 10px
-  // Bottom dock: height: clamp(190px, 26vh, 236px), bottom: 10px
-  const leftW = Math.min(320, Math.round(sw * 0.23));
-  const rightW = Math.min(320, Math.round(sw * 0.23));
-  const bottomH = Math.min(236, Math.max(190, Math.round(sh * 0.26)));
+  const leftW = isBento
+    ? Math.min(360, Math.round(sw * 0.25))
+    : Math.min(320, Math.round(sw * 0.23));
+  const rightW = leftW;
+  const bottomH = isBento
+    ? Math.min(268, Math.max(220, Math.round(sh * 0.28)))
+    : Math.min(236, Math.max(190, Math.round(sh * 0.26)));
 
   const overlaysEl = document.querySelector('[data-analysis-overlays-slot="true"]') as HTMLElement | null;
   const measuredOverlaysH = overlaysEl
     ? Math.round(overlaysEl.getBoundingClientRect().height) + gap
     : 280;
-  // Reserve at least the standard expanded Analysis Overlays height so collapsing it
-  // does not distort right-wing geometry planning when Regenerate is clicked.
-  const overlaysH = Math.max(measuredOverlaysH, 280);
+  // Reflect the live collapsed or expanded Analysis Overlays height accurately
+  const overlaysH = Math.max(48, measuredOverlaysH);
 
   const leftFullH = Math.max(300, sh - 50 - 10);
   const leftAboveBottomH = Math.max(0, leftFullH - bottomH - gap);
@@ -117,14 +117,28 @@ function hasAtLeastOneWidget(a2uiMessages: any[]): boolean {
  */
 export async function streamTaskDashboard(
   taskId: string,
-  options: { path?: string; band?: number; force?: boolean } = {}
+  options: {
+    path?: string;
+    band?: number;
+    force?: boolean;
+    reflow?: boolean;
+    layoutMode?: DashboardLayoutMode;
+  } = {}
 ): Promise<void> {
   if (!taskId) return;
   const store = useDashboardStore.getState();
-  const existing = store.byTaskId[taskId];
+  const mode: DashboardLayoutMode = options.layoutMode || store.layoutMode || 'classic_1d';
+  const streamKey = taskModeKey(taskId, mode);
+  const existing = store.byTaskId[streamKey];
 
-  // Do not re-fetch if already ready and not forced
-  if (!options.force && existing && existing.status === 'ready' && existing.a2uiMessages.length > 0) {
+  // Do not re-fetch if already ready and not forced/reflowed
+  if (
+    !options.force &&
+    !options.reflow &&
+    existing &&
+    existing.status === 'ready' &&
+    existing.a2uiMessages.length > 0
+  ) {
     if (options.path && options.path !== existing.activeFilePath) {
       await patchActiveFileData(taskId, options.path, options.band ?? 1);
     }
@@ -132,23 +146,30 @@ export async function streamTaskDashboard(
   }
 
   const isAtomicRegen = Boolean(
-    options.force && existing && existing.status === 'ready' && existing.a2uiMessages.length > 0
+    (options.force || options.reflow) &&
+      existing &&
+      existing.status === 'ready' &&
+      existing.a2uiMessages.length > 0
   );
 
-  const prevCtrl = inflightByTask.get(taskId);
+  const prevCtrl = inflightByTask.get(streamKey);
   if (prevCtrl) {
     prevCtrl.abort();
   }
   const controller = new AbortController();
-  inflightByTask.set(taskId, controller);
+  inflightByTask.set(streamKey, controller);
 
-  store.setTaskLoading(taskId, options.path ?? null, isAtomicRegen);
-  const uGeometry = computeUGeometry();
+  store.setTaskLoading(taskId, options.path ?? null, isAtomicRegen, mode);
+  const uGeometry = computeUGeometry(mode);
+
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const elapsedMs = () =>
+    Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
 
   console.log(
-    `%c[A2UI Dashboard] Connecting AG-UI SSE stream for task=${taskId} (force=${Boolean(
+    `%c[Timing][Client] task=${taskId} START mode=${mode} force=${Boolean(
       options.force
-    )}, atomicRegen=${isAtomicRegen}, path=${options.path || 'auto-primary'})...`,
+    )} atomicRegen=${isAtomicRegen} path=${options.path || 'auto-primary'}`,
     'color: #38bdf8; font-weight: bold;'
   );
 
@@ -176,14 +197,20 @@ export async function streamTaskDashboard(
           typeof window !== 'undefined' && window.innerWidth < 1440
             ? 'compact'
             : typeof window !== 'undefined' && window.innerWidth >= 2100
-            ? 'ultrawide'
-            : 'desktop',
+              ? 'ultrawide'
+              : 'desktop',
         viewport_budgets: uGeometry,
         u_geometry: uGeometry,
         force: Boolean(options.force),
+        layout_mode: mode,
       }),
       signal: controller.signal,
     });
+
+    console.log(
+      `%c[Timing][Client] task=${taskId} mode=${mode} HTTP headers (TTFB) in ${elapsedMs()}ms (status=${resp.status})`,
+      'color: #94a3b8;'
+    );
 
     if (!resp.ok || !resp.body) {
       throw new DashboardStreamError(`Dashboard stream HTTP ${resp.status}`);
@@ -209,16 +236,19 @@ export async function streamTaskDashboard(
         return;
       }
 
-      if (ev.type === 'STATE_SNAPSHOT' && ev.snapshot) {
+      if (ev.type === 'RUN_STARTED') {
+        console.log(
+          `%c[Timing][Client] task=${taskId} mode=${mode} RUN_STARTED at ${elapsedMs()}ms`,
+          'color: #94a3b8;'
+        );
+      } else if (ev.type === 'STATE_SNAPSHOT' && ev.snapshot) {
         const p = ev.snapshot.plan;
         console.log(
-          `%c[A2UI Dashboard] Received AG-UI STATE_SNAPSHOT for task=${taskId}: domain="${
-            ev.snapshot.scientificDomain
-          }", theme=${ev.snapshot.domainTheme}, u_layout=${p?.u_layout || 'full_bottom'}, fromCache=${Boolean(
-            ev.snapshot.fromCache
-          )}, widgets=[Left:${p?.left?.length || 0}, Right:${
-            p?.right?.length || 0
-          }, Bottom:${p?.bottom_middle?.length || 0}]`,
+          `%c[Timing][Client] task=${taskId} mode=${mode} STATE_SNAPSHOT at ${elapsedMs()}ms (${(
+            elapsedMs() / 1000
+          ).toFixed(2)}s) domain="${ev.snapshot.scientificDomain}", u_layout=${p?.u_layout || 'full_bottom'
+          }, fromCache=${Boolean(ev.snapshot.fromCache)}, widgets=[L:${p?.left?.length || 0}, R:${p?.right?.length || 0
+          }, B:${p?.bottom_middle?.length || 0}]`,
           'color: #34d399; font-weight: bold;'
         );
         stagedSnapshot = {
@@ -234,7 +264,10 @@ export async function streamTaskDashboard(
         sawRunFinished = true;
       } else if (ev.type === 'RUN_ERROR') {
         const msg = ev.message || 'Dashboard planner encountered an error';
-        console.error(`[A2UI Dashboard] AG-UI RUN_ERROR for task=${taskId}:`, msg);
+        console.error(
+          `[Timing][Client] task=${taskId} mode=${mode} RUN_ERROR at ${elapsedMs()}ms:`,
+          msg
+        );
         throw new DashboardStreamError(msg);
       }
     };
@@ -260,24 +293,34 @@ export async function streamTaskDashboard(
       );
     }
 
+    const totalMs = elapsedMs();
+    const committedSnapshot = stagedSnapshot as {
+      fromCache: boolean;
+      scientificDomain: string;
+      domainTheme: any;
+      plan: any;
+      dataModel: Record<string, any>;
+    };
     console.log(
-      `%c[A2UI Dashboard] Atomic commit for task=${taskId} (${stagedMessages.length} A2UI messages)`,
+      `%c[Timing][Client] task=${taskId} mode=${mode} COMMIT (${stagedMessages.length} msgs, fromCache=${committedSnapshot.fromCache}) in ${totalMs}ms (${(
+        totalMs / 1000
+      ).toFixed(2)}s)`,
       'color: #2dd4bf; font-weight: bold;'
     );
     useDashboardStore
       .getState()
-      .commitDashboardAtomic(taskId, stagedSnapshot, stagedMessages, options.path ?? null);
+      .commitDashboardAtomic(taskId, committedSnapshot, stagedMessages, options.path ?? null, mode);
   } catch (err: any) {
     if (err?.name === 'AbortError') return;
     const message = err?.message || 'Failed to stream scientific dashboard';
     if (isAtomicRegen) {
-      useDashboardStore.getState().setRegenError(taskId, message);
+      useDashboardStore.getState().setRegenError(taskId, message, mode);
     } else {
-      useDashboardStore.getState().setTaskError(taskId, message);
+      useDashboardStore.getState().setTaskError(taskId, message, mode);
     }
   } finally {
-    if (inflightByTask.get(taskId) === controller) {
-      inflightByTask.delete(taskId);
+    if (inflightByTask.get(streamKey) === controller) {
+      inflightByTask.delete(streamKey);
     }
   }
 }
@@ -293,7 +336,7 @@ export async function patchActiveFileData(
 ): Promise<void> {
   if (!taskId || !filePath) return;
   const store = useDashboardStore.getState();
-  const cur = store.byTaskId[taskId];
+  const cur = store.byTaskId[taskModeKey(taskId, store.layoutMode)];
 
   if (!cur || cur.status === 'idle' || cur.a2uiMessages.length === 0) {
     await streamTaskDashboard(taskId, { path: filePath, band });

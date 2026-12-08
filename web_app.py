@@ -1813,12 +1813,14 @@ async def stream_task_scientific_dashboard(
     band: int = 1,
     viewport_tier: str = "desktop",
     force: bool = False,
+    layout_mode: str = "classic_1d",
 ):
     """
     Official AG-UI SSE endpoint streaming A2UI v0.9 messages (`createSurface`,
     `updateComponents`, `updateDataModel`) for the 3 regions around the 3D globe
     (`region-left`, `region-right`, `region-bottom`).
-    Generated ONCE per task and cached to `runs/<task_id>/dashboard_spec.json`.
+    Generated ONCE per task and cached to `runs/<task_id>/dashboard_spec.json`
+    (or `dashboard_spec_bento.json` when `layout_mode == "bento_2d"`).
     """
     from harness.dashboard_planner import generate_or_load_dashboard_plan
     from harness.evidence_collector import (
@@ -1840,8 +1842,11 @@ async def stream_task_scientific_dashboard(
                 if isinstance(body.get("u_geometry"), dict):
                     u_geometry = body.get("u_geometry")
                 force = bool(body.get("force") if "force" in body else force)
+                if body.get("layout_mode"):
+                    layout_mode = str(body.get("layout_mode"))
         except Exception:
             pass
+    layout_mode = "bento_2d" if str(layout_mode).strip().lower() == "bento_2d" else "classic_1d"
 
     run_dir, question, ts_files = await _resolve_task_run_dir_and_question(task_id)
 
@@ -1869,6 +1874,11 @@ async def stream_task_scientific_dashboard(
             return f"data: {json.dumps(ev_dict, ensure_ascii=False)}\n\n"
 
         run_id = f"dash_{task_id}_{int(time.time() * 1000)}"
+        t_req_start = time.perf_counter()
+        print(
+            f"[Timing][SSE] task={task_id} START mode={layout_mode} force={force}",
+            flush=True,
+        )
         yield _fmt_sse({
             "type": "RUN_STARTED",
             "threadId": str(task_id),
@@ -1876,6 +1886,7 @@ async def stream_task_scientific_dashboard(
         })
 
         try:
+            t_ev_start = time.perf_counter()
             evidence = await asyncio.to_thread(
                 collect_scientific_evidence,
                 str(task_id),
@@ -1886,10 +1897,17 @@ async def stream_task_scientific_dashboard(
                 band,
                 ts_files,
             )
+            t_ev_end = time.perf_counter()
+            print(
+                f"[Timing][SSE] task={task_id} evidence_ready in {t_ev_end - t_ev_start:.2f}s",
+                flush=True,
+            )
             if viewport_budgets:
                 evidence["viewport_budgets"] = viewport_budgets
             if u_geometry:
                 evidence["u_geometry"] = u_geometry
+
+            t_plan_start = time.perf_counter()
             plan, a2ui_messages, from_cache = await asyncio.to_thread(
                 generate_or_load_dashboard_plan,
                 str(task_id),
@@ -1898,12 +1916,20 @@ async def stream_task_scientific_dashboard(
                 evidence,
                 viewport_tier,
                 force,
+                layout_mode,
+            )
+            t_plan_end = time.perf_counter()
+            print(
+                f"[Timing][SSE] task={task_id} plan_ready in {t_plan_end - t_plan_start:.2f}s "
+                f"(mode={layout_mode}, from_cache={from_cache})",
+                flush=True,
             )
 
             yield _fmt_sse({
                 "type": "STATE_SNAPSHOT",
                 "snapshot": {
                     "taskId": str(task_id),
+                    "layoutMode": layout_mode,
                     "fromCache": from_cache,
                     "scientificDomain": plan.scientific_domain,
                     "domainTheme": plan.domain_theme,
@@ -1925,6 +1951,12 @@ async def stream_task_scientific_dashboard(
                 "threadId": str(task_id),
                 "runId": run_id,
             })
+            t_total = time.perf_counter() - t_req_start
+            print(
+                f"[Timing][SSE] task={task_id} FINISHED mode={layout_mode} force={force} "
+                f"from_cache={from_cache} total={t_total:.2f}s",
+                flush=True,
+            )
         except Exception as exc:
             yield _fmt_sse({
                 "type": "RUN_ERROR",

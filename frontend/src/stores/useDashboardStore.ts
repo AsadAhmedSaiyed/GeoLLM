@@ -1,5 +1,24 @@
 import { create } from 'zustand';
 
+export type DashboardLayoutMode = 'classic_1d' | 'bento_2d';
+
+const LAYOUT_MODE_STORAGE_KEY = 'geollm_dashboard_layout_mode';
+
+function readInitialLayoutMode(): DashboardLayoutMode {
+  if (typeof window === 'undefined') return 'classic_1d';
+  try {
+    return window.localStorage.getItem(LAYOUT_MODE_STORAGE_KEY) === 'bento_2d'
+      ? 'bento_2d'
+      : 'classic_1d';
+  } catch {
+    return 'classic_1d';
+  }
+}
+
+export function taskModeKey(taskId: string, mode: DashboardLayoutMode): string {
+  return `${taskId}::${mode}`;
+}
+
 export type DomainTheme =
   | 'hydrology_cyan'
   | 'lidar_emerald'
@@ -69,6 +88,11 @@ export interface WidgetSpecDTO {
   side?: 'left' | 'right' | 'bottom';
   order?: number;
   span?: number;
+  size?: string | null;
+  cell_w?: number | null;
+  cell_h?: number | null;
+  grid_col?: number | null;
+  grid_row?: number | null;
   col_span: number;
   row_span?: number;
   min_height_px?: number | null;
@@ -142,18 +166,25 @@ export interface TaskDashboardState {
 
 interface DashboardStoreState {
   currentTaskId: string;
+  layoutMode: DashboardLayoutMode;
   byTaskId: Record<string, TaskDashboardState>;
   isVisible: boolean;
   expandedWidget: ExpandedWidgetModal | null;
   tempGlobeOverlay: TempGlobeToolOverlay | null;
 
   setCurrentTaskId: (taskId: string) => void;
+  setLayoutMode: (mode: DashboardLayoutMode) => void;
   setVisible: (visible: boolean) => void;
   toggleVisible: () => void;
   setExpandedWidget: (modal: ExpandedWidgetModal | null) => void;
   setTempGlobeOverlay: (overlay: TempGlobeToolOverlay | null) => void;
 
-  setTaskLoading: (taskId: string, activeFilePath?: string | null, isRegen?: boolean) => void;
+  setTaskLoading: (
+    taskId: string,
+    activeFilePath?: string | null,
+    isRegen?: boolean,
+    mode?: DashboardLayoutMode
+  ) => void;
   commitDashboardAtomic: (
     taskId: string,
     snapshot: {
@@ -164,10 +195,11 @@ interface DashboardStoreState {
       dataModel: Record<string, any>;
     },
     a2uiMessages: any[],
-    activeFilePath?: string | null
+    activeFilePath?: string | null,
+    mode?: DashboardLayoutMode
   ) => void;
-  setRegenError: (taskId: string, error: string) => void;
-  clearRegenError: (taskId: string) => void;
+  setRegenError: (taskId: string, error: string, mode?: DashboardLayoutMode) => void;
+  clearRegenError: (taskId: string, mode?: DashboardLayoutMode) => void;
   setTaskSnapshot: (
     taskId: string,
     payload: {
@@ -176,11 +208,12 @@ interface DashboardStoreState {
       domainTheme: DomainTheme;
       plan: DashboardPlanDTO;
       dataModel: Record<string, any>;
-    }
+    },
+    mode?: DashboardLayoutMode
   ) => void;
-  appendA2uiMessage: (taskId: string, msg: any) => void;
-  setTaskReady: (taskId: string) => void;
-  setTaskError: (taskId: string, error: string) => void;
+  appendA2uiMessage: (taskId: string, msg: any, mode?: DashboardLayoutMode) => void;
+  setTaskReady: (taskId: string, mode?: DashboardLayoutMode) => void;
+  setTaskError: (taskId: string, error: string, mode?: DashboardLayoutMode) => void;
   applyActiveFilePatch: (
     taskId: string,
     filePath: string,
@@ -188,7 +221,7 @@ interface DashboardStoreState {
     a2uiPatches: any[],
     patchedDatasets?: Record<string, any>
   ) => void;
-  consumePendingPatches: (taskId: string) => any[];
+  consumePendingPatches: (taskId: string, mode?: DashboardLayoutMode) => any[];
 }
 
 const DEFAULT_TASK_DASH: TaskDashboardState = {
@@ -209,26 +242,38 @@ const DEFAULT_TASK_DASH: TaskDashboardState = {
 
 export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
   currentTaskId: 'task_1',
+  layoutMode: readInitialLayoutMode(),
   byTaskId: {},
   isVisible: true,
   expandedWidget: null,
   tempGlobeOverlay: null,
 
   setCurrentTaskId: (taskId) => set({ currentTaskId: taskId }),
+  setLayoutMode: (mode) => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(LAYOUT_MODE_STORAGE_KEY, mode);
+      }
+    } catch {
+      // Ignore storage errors in sandboxed iframes
+    }
+    set({ layoutMode: mode, expandedWidget: null });
+  },
   setVisible: (visible) => set({ isVisible: visible }),
   toggleVisible: () => set((s) => ({ isVisible: !s.isVisible })),
   setExpandedWidget: (modal) => set({ expandedWidget: modal }),
   setTempGlobeOverlay: (overlay) => set({ tempGlobeOverlay: overlay }),
 
-  setTaskLoading: (taskId, activeFilePath, isRegen = false) =>
+  setTaskLoading: (taskId, activeFilePath, isRegen = false, mode) =>
     set((state) => {
-      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      const key = taskModeKey(taskId, mode || state.layoutMode);
+      const prev = state.byTaskId[key] || DEFAULT_TASK_DASH;
       if (isRegen && prev.status === 'ready' && prev.a2uiMessages.length > 0) {
         // Atomic regeneration: preserve existing visible dashboard while replacement generates
         return {
           byTaskId: {
             ...state.byTaskId,
-            [taskId]: {
+            [key]: {
               ...prev,
               isRegenerating: true,
               regenError: null,
@@ -239,7 +284,7 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       return {
         byTaskId: {
           ...state.byTaskId,
-          [taskId]: {
+          [key]: {
             ...prev,
             status: 'loading',
             error: null,
@@ -253,13 +298,14 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       };
     }),
 
-  commitDashboardAtomic: (taskId, snapshot, a2uiMessages, activeFilePath) =>
+  commitDashboardAtomic: (taskId, snapshot, a2uiMessages, activeFilePath, mode) =>
     set((state) => {
-      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      const key = taskModeKey(taskId, mode || state.layoutMode);
+      const prev = state.byTaskId[key] || DEFAULT_TASK_DASH;
       return {
         byTaskId: {
           ...state.byTaskId,
-          [taskId]: {
+          [key]: {
             ...prev,
             status: 'ready',
             error: null,
@@ -280,13 +326,14 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       };
     }),
 
-  setRegenError: (taskId, error) =>
+  setRegenError: (taskId, error, mode) =>
     set((state) => {
-      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      const key = taskModeKey(taskId, mode || state.layoutMode);
+      const prev = state.byTaskId[key] || DEFAULT_TASK_DASH;
       return {
         byTaskId: {
           ...state.byTaskId,
-          [taskId]: {
+          [key]: {
             ...prev,
             isRegenerating: false,
             regenError: error,
@@ -295,14 +342,15 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       };
     }),
 
-  clearRegenError: (taskId) =>
+  clearRegenError: (taskId, mode) =>
     set((state) => {
-      const prev = state.byTaskId[taskId];
+      const key = taskModeKey(taskId, mode || state.layoutMode);
+      const prev = state.byTaskId[key];
       if (!prev) return state;
       return {
         byTaskId: {
           ...state.byTaskId,
-          [taskId]: {
+          [key]: {
             ...prev,
             regenError: null,
           },
@@ -310,13 +358,14 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       };
     }),
 
-  setTaskSnapshot: (taskId, payload) =>
+  setTaskSnapshot: (taskId, payload, mode) =>
     set((state) => {
-      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      const key = taskModeKey(taskId, mode || state.layoutMode);
+      const prev = state.byTaskId[key] || DEFAULT_TASK_DASH;
       return {
         byTaskId: {
           ...state.byTaskId,
-          [taskId]: {
+          [key]: {
             ...prev,
             fromCache: payload.fromCache,
             scientificDomain: payload.scientificDomain,
@@ -330,13 +379,14 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       };
     }),
 
-  appendA2uiMessage: (taskId, msg) =>
+  appendA2uiMessage: (taskId, msg, mode) =>
     set((state) => {
-      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      const key = taskModeKey(taskId, mode || state.layoutMode);
+      const prev = state.byTaskId[key] || DEFAULT_TASK_DASH;
       return {
         byTaskId: {
           ...state.byTaskId,
-          [taskId]: {
+          [key]: {
             ...prev,
             a2uiMessages: [...prev.a2uiMessages, msg],
           },
@@ -344,13 +394,14 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       };
     }),
 
-  setTaskReady: (taskId) =>
+  setTaskReady: (taskId, mode) =>
     set((state) => {
-      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      const key = taskModeKey(taskId, mode || state.layoutMode);
+      const prev = state.byTaskId[key] || DEFAULT_TASK_DASH;
       return {
         byTaskId: {
           ...state.byTaskId,
-          [taskId]: {
+          [key]: {
             ...prev,
             status: 'ready',
             error: null,
@@ -360,13 +411,14 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
       };
     }),
 
-  setTaskError: (taskId, error) =>
+  setTaskError: (taskId, error, mode) =>
     set((state) => {
-      const prev = state.byTaskId[taskId] || DEFAULT_TASK_DASH;
+      const key = taskModeKey(taskId, mode || state.layoutMode);
+      const prev = state.byTaskId[key] || DEFAULT_TASK_DASH;
       return {
         byTaskId: {
           ...state.byTaskId,
-          [taskId]: {
+          [key]: {
             ...prev,
             status: 'error',
             error,
@@ -377,47 +429,51 @@ export const useDashboardStore = create<DashboardStoreState>((set, get) => ({
 
   applyActiveFilePatch: (taskId, filePath, activeFileBundle, a2uiPatches, patchedDatasets) =>
     set((state) => {
-      const prev = state.byTaskId[taskId];
-      if (!prev) return state;
-      const prevTask = prev.dataModel?.task || {};
-      const nextDatasets = {
-        ...(prevTask.datasets || {}),
-        ...(patchedDatasets || {}),
-      };
-      const nextDataModel = prev.dataModel
-        ? {
-            ...prev.dataModel,
-            active_file: activeFileBundle,
-            task: {
-              ...prevTask,
-              datasets: nextDatasets,
-              kpis: activeFileBundle.kpis || prevTask.kpis,
-            },
-          }
-        : { active_file: activeFileBundle };
-      return {
-        byTaskId: {
-          ...state.byTaskId,
-          [taskId]: {
-            ...prev,
-            activeFilePath: filePath,
-            dataModel: nextDataModel,
-            pendingPatches: [...prev.pendingPatches, ...a2uiPatches],
-            versionNonce: prev.versionNonce + 1,
-          },
-        },
-      };
+      const nextByTaskId = { ...state.byTaskId };
+      let updatedAny = false;
+      for (const m of ['classic_1d', 'bento_2d'] as DashboardLayoutMode[]) {
+        const key = taskModeKey(taskId, m);
+        const prev = state.byTaskId[key];
+        if (!prev) continue;
+        updatedAny = true;
+        const prevTask = prev.dataModel?.task || {};
+        const nextDatasets = {
+          ...(prevTask.datasets || {}),
+          ...(patchedDatasets || {}),
+        };
+        const nextDataModel = prev.dataModel
+          ? {
+              ...prev.dataModel,
+              active_file: activeFileBundle,
+              task: {
+                ...prevTask,
+                datasets: nextDatasets,
+                kpis: activeFileBundle.kpis || prevTask.kpis,
+              },
+            }
+          : { active_file: activeFileBundle };
+        nextByTaskId[key] = {
+          ...prev,
+          activeFilePath: filePath,
+          dataModel: nextDataModel,
+          pendingPatches: [...prev.pendingPatches, ...a2uiPatches],
+          versionNonce: prev.versionNonce + 1,
+        };
+      }
+      return updatedAny ? { byTaskId: nextByTaskId } : state;
     }),
 
-  consumePendingPatches: (taskId) => {
-    const cur = get().byTaskId[taskId];
+  consumePendingPatches: (taskId, mode) => {
+    const state = get();
+    const key = taskModeKey(taskId, mode || state.layoutMode);
+    const cur = state.byTaskId[key];
     if (!cur || cur.pendingPatches.length === 0) return [];
     const patches = cur.pendingPatches;
-    set((state) => ({
+    set((s) => ({
       byTaskId: {
-        ...state.byTaskId,
-        [taskId]: {
-          ...state.byTaskId[taskId],
+        ...s.byTaskId,
+        [key]: {
+          ...s.byTaskId[key],
           pendingPatches: [],
         },
       },

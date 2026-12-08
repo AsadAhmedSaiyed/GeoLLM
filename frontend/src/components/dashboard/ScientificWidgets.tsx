@@ -4,6 +4,7 @@ import {
   DomainTheme,
   DeclarativeToolDTO,
   ToolConfigDTO,
+  taskModeKey,
   useDashboardStore,
 } from '@/stores/useDashboardStore';
 import {
@@ -303,15 +304,15 @@ export const ScientificCardShell: React.FC<{
         {/* Header — strictly single-line on dashboard cards; scaled up cleanly in expanded modal */}
         <div className={`flex items-center justify-between gap-2 shrink-0 ${isModal ? 'pr-10' : ''}`}>
           <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex items-center gap-2 min-w-0 flex-nowrap">
+            <div className={`flex items-center gap-2 min-w-0 ${isModal ? 'flex-wrap' : 'flex-nowrap'}`}>
               <h4
                 title={
                   !showSubtitleRow && dynamicSubtitle
                     ? `${dynamicTitle} — ${dynamicSubtitle}`
                     : dynamicTitle
                 }
-                className={`font-semibold text-foreground leading-snug truncate min-w-0 ${
-                  isModal ? 'text-base' : 'text-[11px]'
+                className={`font-semibold text-foreground leading-snug min-w-0 ${
+                  isModal ? 'text-base break-words' : 'text-[11px] truncate'
                 }`}
               >
                 {dynamicTitle}
@@ -433,6 +434,11 @@ export const DistributionPlotView: React.FC<ScientificWidgetProps> = (props) => 
     ? dist.bins
     : Array.isArray(data?.histogram)
     ? data.histogram
+    : Array.isArray(dist?.labels) && Array.isArray(dist?.bar_values || dist?.counts)
+    ? dist.labels.map((lbl: any, i: number) => ({
+        label: String(lbl),
+        pct: Number((dist.bar_values || dist.counts)[i] ?? 0),
+      }))
     : [];
   const kde = dist?.kde || { x: [], y: [] };
   const summary = dist?.summary || {};
@@ -621,7 +627,7 @@ export const DonutBreakdownView: React.FC<ScientificWidgetProps> = (props) => {
   const isTallSidebar =
     !isModal &&
     props.region !== 'bottom_middle' &&
-    (props.allocatedHeightPx ?? 250) >= 245;
+    (props.allocatedHeightPx ?? 250) >= 285;
   const chartH = isModal ? 320 : isTallSidebar ? 185 : 125;
   const maxCats = isModal ? 10 : isTallSidebar ? 6 : 5;
 
@@ -742,28 +748,37 @@ export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
     });
 
     return {
+      legend: {
+        show: true,
+        top: 0,
+        right: 4,
+        itemWidth: 10,
+        itemHeight: 6,
+        textStyle: { color: '#94a3b8', fontSize: 9 },
+      },
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'shadow' },
         backgroundColor: '#0f172a',
-        borderColor: '#334155',
-        textStyle: { color: '#f1f5f9', fontSize: isModal ? 12 : 10 },
+        borderColor: 'rgba(56,189,248,0.35)',
+        textStyle: { color: '#f1f5f9', fontSize: isModal ? 12 : 10.5 },
         formatter: (params: any) => {
           const p = Array.isArray(params) ? params[0] : params;
           const d = p?.data || {};
-          return `<b>${d.fullLabel || p?.name}</b><br/>${p?.value}${d.unit ? ` ${d.unit}` : ''}`;
+          const metricName = p?.seriesName || (unit === '%' ? 'Area Share' : 'Value');
+          return `<div style="font-weight:600;color:#f8fafc;margin-bottom:2px">${d.fullLabel || p?.name}</div><div style="color:#cbd5e1">${metricName}: <b style="color:#f8fafc;font-family:monospace">${p?.value}${d.unit ? ` ${d.unit}` : ''}</b></div>`;
         },
       },
       grid: {
         left: isModal ? 14 : 8,
         right: isModal ? 54 : 38,
-        top: isModal ? 18 : 8,
+        top: isModal ? 32 : 24,
         bottom: isModal ? 32 : 22,
         containLabel: true,
       },
       xAxis: {
         type: 'value',
-        name: unit || undefined,
+        name: unit === '%' ? 'Share (%)' : unit || 'Value',
         nameLocation: 'middle',
         nameGap: isModal ? 22 : 16,
         nameTextStyle: { color: '#94a3b8', fontSize: isModal ? 11 : 9 },
@@ -772,6 +787,7 @@ export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
       },
       yAxis: {
         type: 'category',
+        name: 'Class',
         data: labels,
         axisLine: { lineStyle: { color: 'rgba(148,163,184,0.25)' } },
         axisTick: { show: false },
@@ -779,11 +795,12 @@ export const RankedBarChartView: React.FC<ScientificWidgetProps> = (props) => {
           color: '#cbd5e1',
           fontSize: isModal ? 11.5 : 9,
           width: isModal ? 220 : 110,
-          overflow: 'truncate',
+          overflow: isModal ? 'break' : 'truncate',
         },
       },
       series: [
         {
+          name: unit === '%' ? 'Area Share (%)' : unit ? `Value (${unit})` : 'Measured Value',
           type: 'bar',
           data: seriesData,
           barMaxWidth: isModal ? 30 : 16,
@@ -874,7 +891,7 @@ export const SankeyFlowView: React.FC<ScientificWidgetProps> = (props) => {
           label: {
             color: '#e2e8f0',
             fontSize: isModal ? 12.5 : 9,
-            overflow: 'truncate',
+            overflow: isModal ? 'none' : 'truncate',
             ellipsis: '…',
             width: isModal ? 220 : 128,
             formatter: (p: any) =>
@@ -924,20 +941,21 @@ export const HeatmapMatrixView: React.FC<ScientificWidgetProps> = (props) => {
 
   const option = useMemo(() => {
     return {
-      grid: { left: 8, right: 12, top: 12, bottom: 24, containLabel: true },
       xAxis: {
         type: 'category',
+        name: 'Target Class',
         data: cols,
         axisLabel: {
           color: '#94a3b8',
           fontSize: 9,
-          rotate: cols.length > 3 ? 20 : 0,
-          hideOverlap: true,
+          rotate: cols.length > 3 ? 22 : 0,
+          hideOverlap: false,
         },
         splitArea: { show: true },
       },
       yAxis: {
         type: 'category',
+        name: 'Source',
         data: rows,
         axisLabel: { color: '#94a3b8', fontSize: 9 },
         splitArea: { show: true },
@@ -946,7 +964,14 @@ export const HeatmapMatrixView: React.FC<ScientificWidgetProps> = (props) => {
         min: data?.min_val ?? (diverging ? -1 : 0),
         max: data?.max_val ?? 1,
         calculable: false,
-        show: false,
+        show: true,
+        orient: 'horizontal',
+        top: 0,
+        right: 8,
+        itemWidth: 10,
+        itemHeight: 72,
+        textStyle: { color: '#94a3b8', fontSize: 8.5 },
+        text: ['High', 'Low'],
         inRange: {
           color: diverging
             ? ['#f43f5e', '#1e293b', palette.primary]
@@ -955,6 +980,7 @@ export const HeatmapMatrixView: React.FC<ScientificWidgetProps> = (props) => {
       },
       series: [
         {
+          name: data?.unit ? `Share (${data.unit})` : diverging ? 'Correlation r' : 'Cell Value',
           type: 'heatmap',
           data: cells,
           label: {
@@ -1022,6 +1048,15 @@ export const ScatterRegressionView: React.FC<ScientificWidgetProps> = (props) =>
     const yUnit = data?.y_unit ? ` (${data.y_unit})` : '';
 
     return {
+      legend: {
+        show: true,
+        top: 0,
+        right: 4,
+        itemWidth: 10,
+        itemHeight: 6,
+        textStyle: { color: '#94a3b8', fontSize: 9 },
+      },
+      tooltip: { trigger: 'item' },
       xAxis: {
         type: 'value',
         name: `${data?.x_label || 'Layer A'}${xUnit}`,
@@ -1114,7 +1149,7 @@ export const TimeSeriesPlotView: React.FC<ScientificWidgetProps> = (props) => {
 
     return {
       legend: {
-        show: trendVals.length > 0,
+        show: true,
         top: 0,
         right: 4,
         itemWidth: 10,
@@ -1286,14 +1321,23 @@ export const TemporalAnimationPlayerView: React.FC<ScientificWidgetProps> = (pro
 
   const option = useMemo(() => {
     return {
+      legend: {
+        show: true,
+        top: 0,
+        right: 4,
+        itemWidth: 10,
+        itemHeight: 6,
+        textStyle: { color: '#94a3b8', fontSize: 9 },
+      },
       xAxis: {
         type: 'category',
+        name: data?.x_label || 'Observation Date',
         data: labels,
         axisLabel: { color: '#94a3b8', fontSize: 9, hideOverlap: true },
       },
       yAxis: {
         type: 'value',
-        name: unit,
+        name: unit ? `Measured (${unit})` : 'Value',
         scale: true,
         axisLabel: { color: '#94a3b8', fontSize: 9 },
         splitLine: { lineStyle: { color: 'rgba(148,163,184,0.1)' } },
@@ -1436,13 +1480,14 @@ export const BoxViolinPlotView: React.FC<ScientificWidgetProps> = (props) => {
       },
       xAxis: {
         type: 'category',
+        name: 'Zone / Class',
         data: categories,
         axisLabel: {
           color: '#94a3b8',
-          fontSize: 9,
+          fontSize: isModal ? 11 : 9,
           interval: 0,
-          width: 112,
-          overflow: 'truncate',
+          width: isModal ? 220 : 112,
+          overflow: isModal ? 'break' : 'truncate',
           ellipsis: '…',
         },
       },
@@ -1606,6 +1651,10 @@ export const ComboBarLineView: React.FC<ScientificWidgetProps> = (props) => {
       xAxis: {
         type: 'category',
         data: labels,
+        name: 'Period / Category',
+        nameLocation: 'middle',
+        nameGap: 18,
+        nameTextStyle: { color: '#94a3b8', fontSize: 9.5 },
         axisLabel: {
           color: '#94a3b8',
           fontSize: 9,
@@ -1615,14 +1664,14 @@ export const ComboBarLineView: React.FC<ScientificWidgetProps> = (props) => {
       yAxis: [
         {
           type: 'value',
-          name: data?.bar_unit || '',
+          name: data?.bar_unit || data?.bar_label || 'Share',
           nameTextStyle: { color: '#94a3b8', fontSize: 9 },
           axisLabel: { color: '#94a3b8', fontSize: 9 },
           splitLine: { lineStyle: { color: 'rgba(148,163,184,0.1)' } },
         },
         {
           type: 'value',
-          name: data?.line_unit || '',
+          name: data?.line_unit || data?.line_label || 'Trajectory',
           nameTextStyle: { color: '#94a3b8', fontSize: 9 },
           axisLabel: { color: '#94a3b8', fontSize: 9 },
           splitLine: { show: false },
@@ -1740,7 +1789,7 @@ const DeclarativeScientificToolView: React.FC<
   const setTempGlobeOverlay = useDashboardStore((s) => s.setTempGlobeOverlay);
   const activeTaskId = useDashboardStore((s) => s.currentTaskId || 'task_1');
   const activeFile = useDashboardStore(
-    (s) => s.byTaskId[activeTaskId]?.dataModel?.active_file
+    (s) => s.byTaskId[taskModeKey(activeTaskId, s.layoutMode)]?.dataModel?.active_file
   );
 
   const [liveSpec, setLiveSpec] = useState<DeclarativeToolDTO>(spec);
@@ -1911,20 +1960,17 @@ const DeclarativeScientificToolView: React.FC<
       });
     }
     return {
-      tooltip: {
-        trigger: isScatter ? 'item' : 'axis',
-        backgroundColor: '#0f172a',
-        borderColor: '#334155',
-        textStyle: { color: '#f1f5f9', fontSize: 9.5 },
-      },
-      grid: { left: 6, right: 8, top: 14, bottom: 6, containLabel: true },
+      legend: { show: series.length > 1, top: 0 },
+      tooltip: { trigger: isScatter ? 'item' : 'axis' },
       xAxis: {
         type: 'category',
+        name: resultChart.x_label || '',
         data: resultChart.labels,
         axisLabel: { color: '#94a3b8', fontSize: 8.5, hideOverlap: true },
       },
       yAxis: {
         type: 'value',
+        name: resultChart.y_label || '',
         splitNumber: 2,
         axisLabel: { color: '#94a3b8', fontSize: 8.5 },
         splitLine: { lineStyle: { color: 'rgba(148,163,184,0.1)' } },
@@ -1952,7 +1998,7 @@ const DeclarativeScientificToolView: React.FC<
       widgetType="ToolWorkbench"
       badgeText={adapting ? 'Synthesizing…' : activeFile?.file_name || liveSpec.target_layer || 'Docker Tool'}
     >
-      <div className="flex flex-col gap-1.5 text-[10px]">
+      <div className="flex-1 min-h-0 flex flex-col gap-1.5 text-[10px] overflow-y-auto no-scrollbar">
         {/* Dynamic Controls (Zero Hardcoded Op Branches) */}
         {allSelectPair ? (
           <div className="grid grid-cols-2 gap-1.5">
@@ -1992,7 +2038,7 @@ const DeclarativeScientificToolView: React.FC<
                       setParams((prev) => ({ ...prev, [ctrl.id]: Number(e.target.value) }))
                     }
                     style={{ accentColor: palette.primary }}
-                    className="flex-1 h-1.5 cursor-pointer"
+                    className="flex-1 min-w-0 h-1.5 cursor-pointer"
                   />
                   <span className={`font-mono text-[9px] shrink-0 ${palette.accentText}`}>
                     {Number(params[ctrl.id] ?? ctrl.default ?? 0)}

@@ -21,9 +21,16 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from harness.analysis_engine import normalize_expression
+from harness.bento_catalog import (
+    BENTO_WIDGET_CATALOG,
+    VALID_BENTO_SIZES,
+    is_analytical_chart,
+    is_valid_bento_widget,
+)
+from harness.bento_grid import compute_bento_grid, pack_bento_arm, rebalance_bento_plan
 
 GEOLLM_SCIENCE_CATALOG_ID = "https://geollm.stellaria.ai/catalogs/science-v1.json"
 
@@ -305,7 +312,7 @@ class ToolConfigSpec(BaseModel):
 
 class WidgetSpec(BaseModel):
     id: str = Field(description="Unique identifier for this widget (e.g. 'w_flow_kde').")
-    widget_type: WidgetType = Field(description="Scientific ECharts or interactive tool component type.")
+    widget_type: str = Field(description="Scientific ECharts or interactive tool component type.")
     title: str = Field(description="Descriptive, layman-understandable scientific widget title.")
     subtitle: str = Field(default="", description="Plain-English explanation of what this chart or tool shows.")
     scope: Literal["task", "active_file"] = Field(
@@ -328,6 +335,26 @@ class WidgetSpec(BaseModel):
         default=6,
         description="Proportional size weight along its side (2..12). Widgets on the same side share space proportionally to their spans (e.g. 3 vs 9 gives a compact card + tall hero chart).",
     )
+    size: Optional[str] = Field(
+        default=None,
+        description="Optional iOS/Android-style 2D Bento cell size ('1x1', '2x1', '1x2', '2x2', '2x3', '2x4', '3x1', '3x2', '4x2') used in bento_2d mode.",
+    )
+    cell_w: Optional[int] = Field(
+        default=None,
+        description="Resolved Bento horizontal cell span (bento_2d mode).",
+    )
+    cell_h: Optional[int] = Field(
+        default=None,
+        description="Resolved Bento vertical cell span (bento_2d mode).",
+    )
+    grid_col: Optional[int] = Field(
+        default=None,
+        description="Resolved 1-based CSS Grid starting column inside its arm (bento_2d mode).",
+    )
+    grid_row: Optional[int] = Field(
+        default=None,
+        description="Resolved 1-based CSS Grid starting row inside its arm (bento_2d mode).",
+    )
     col_span: int = Field(
         default=6,
         description="Horizontal grid span for bottom side (synced from `span`).",
@@ -342,7 +369,7 @@ class WidgetSpec(BaseModel):
     )
     min_height_px: Optional[int] = Field(
         default=None,
-        description="Minimum readable pixel height grounded from WIDGET_REQUIREMENTS_CATALOG.",
+        description="Minimum readable pixel height grounded from widget catalog.",
     )
     allocated_height_px: Optional[int] = Field(
         default=None,
@@ -356,6 +383,13 @@ class WidgetSpec(BaseModel):
         default=None,
         description="Required when widget_type == 'ToolWorkbench'.",
     )
+
+    @field_validator("widget_type")
+    @classmethod
+    def _validate_widget_type(cls, v: str) -> str:
+        if not is_valid_bento_widget(v) and v not in WIDGET_REQUIREMENTS_CATALOG:
+            raise ValueError(f"Unknown widget_type '{v}'. Must be a valid catalog widget ID.")
+        return v
 
 
 class DashboardPlan(BaseModel):
@@ -455,13 +489,11 @@ class DashboardPlan(BaseModel):
         return base
 
     @classmethod
-    def llm_output_json_schema(cls) -> Dict[str, Any]:
+    def llm_output_json_schema(cls, layout_mode: str = "classic_1d") -> Dict[str, Any]:
         """
-        Clean JSON schema for the LLM prompt: removes backend-derived pixel/legacy
-        fields (`col_span`, `row_span`, `height_tier`, `min_height_px`,
-        `allocated_height_px`, `allocated_width_px`) and removes `default: 6` on
-        `span` so the LLM deliberately chooses varied sizes instead of defaulting
-        everything to 6/6.
+        Clean JSON schema for the LLM prompt:
+        - `classic_1d`: preserves exact 13-widget 1D U-layout schema (removes Bento & pixel fields, removes `span` default).
+        - `bento_2d`: exposes `size` (`1x1`..`4x2`) and removes 1D `span` and derived grid coordinates.
         """
         schema = cls.model_json_schema()
         defs = schema.get("$defs") or {}
@@ -475,14 +507,38 @@ class DashboardPlan(BaseModel):
                 "min_height_px",
                 "allocated_height_px",
                 "allocated_width_px",
+                "cell_w",
+                "cell_h",
+                "grid_col",
+                "grid_row",
             ):
                 props.pop(redundant, None)
-            if "span" in props and isinstance(props["span"], dict):
-                props["span"].pop("default", None)
+
             req = list(w_def.get("required") or [])
-            for f_name in ("side", "order", "span"):
-                if f_name not in req:
-                    req.append(f_name)
+            if layout_mode == "bento_2d":
+                props.pop("span", None)
+                req = [f for f in req if f != "span"]
+                props["size"] = {
+                    "type": "string",
+                    "enum": list(VALID_BENTO_SIZES),
+                    "description": "2D Bento cell size ('1x1', '2x1', '1x2', '2x2', '2x3', '2x4', '3x1', '3x2', '4x2') allowed by widget's supported_sizes.",
+                }
+                for f_name in ("side", "order", "size"):
+                    if f_name not in req:
+                        req.append(f_name)
+            else:
+                props.pop("size", None)
+                if "widget_type" in props and isinstance(props["widget_type"], dict):
+                    props["widget_type"] = {
+                        "type": "string",
+                        "enum": list(WIDGET_REQUIREMENTS_CATALOG.keys()),
+                        "description": props["widget_type"].get("description", ""),
+                    }
+                if "span" in props and isinstance(props["span"], dict):
+                    props["span"].pop("default", None)
+                for f_name in ("side", "order", "span"):
+                    if f_name not in req:
+                        req.append(f_name)
             w_def["required"] = req
         return schema
 
@@ -813,24 +869,16 @@ def validate_unified_plan(
     u_geometry: Optional[Dict[str, Any]] = None,
     previous_plan: Optional[DashboardPlan] = None,
     repair_minor_issues: bool = False,
+    layout_mode: str = "classic_1d",
 ) -> Tuple[DashboardPlan, List[str]]:
     """
     Pure constraint validator for the unified U-shaped dashboard plan.
 
-    Checks:
-    1. Non-empty widget list (at least 2 widgets total).
-    2. Valid `data_path` against `evidence['dataset_manifest']` and compatible `widget_type`.
-    3. No duplicate `data_path` across non-tool widgets.
-    4. Exact U-shape geometry feasibility against `WIDGET_REQUIREMENTS_CATALOG`.
-    5. On regeneration (`previous_plan` provided), checks that the new layout is genuinely
-       different when alternatives exist.
-
-    NEVER silently downgrades `u_layout`, NEVER overrides valid LLM widget types,
-    and NEVER forces widget types onto specific sides.
-
-    When `repair_minor_issues=True` (used only after corrective LLM retries are exhausted),
-    repairs invalid data paths and grounds tool configs so the UI can still render safely.
+    Supports both:
+    - `classic_1d`: preserves the exact 13-widget 1D proportional validation & `_allocate_arm_pixels`.
+    - `bento_2d`: validates against `BENTO_WIDGET_CATALOG`, `compute_bento_grid`, and 2D occupancy packing.
     """
+    is_bento = layout_mode == "bento_2d"
     manifest: List[Dict[str, Any]] = list(evidence.get("dataset_manifest") or [])
     sibling_rasters: List[Dict[str, Any]] = evidence.get("sibling_rasters") or []
     active_file: Dict[str, Any] = (evidence.get("data_model") or {}).get("active_file") or {}
@@ -855,6 +903,14 @@ def validate_unified_plan(
             clean_id = f"{clean_id}_{idx}"
         w.id = clean_id
         seen_ids.add(clean_id)
+
+        if not is_bento and w.widget_type not in WIDGET_REQUIREMENTS_CATALOG:
+            if repair_minor_issues:
+                w.widget_type = "DistributionPlot"
+            else:
+                errors.append(
+                    f"Widget '{w.id}' uses '{w.widget_type}', which is only available in bento_2d mode."
+                )
 
         if w.widget_type == "ToolWorkbench":
             _ground_tool_config(w, sibling_rasters, active_file, used_tool_modes, has_temporal)
@@ -900,7 +956,9 @@ def validate_unified_plan(
                     f"Compatible widget types: {compat}."
                 )
 
-        if w.data_path in used_paths:
+        # In bento_2d, allow multiple distinct 1x1 micro-tiles to share the summary `/active_file/kpis` bundle
+        allow_shared_kpi = is_bento and w.data_path == "/active_file/kpis" and (w.size or "").strip().lower() == "1x1"
+        if w.data_path in used_paths and not allow_shared_kpi:
             if repair_minor_issues:
                 alt_entry = next(
                     (
@@ -936,7 +994,7 @@ def validate_unified_plan(
             errors.append(
                 "Plan must include at least 1 interactive 'ToolWorkbench' widget with a task-specific declarative_tool."
             )
-        # 2. Enforce global chart-type diversity across the ENTIRE dashboard (no duplicate DistributionPlot, DonutBreakdown, TimeSeriesPlot, etc.)
+        # 2. Enforce global widget-type diversity across the ENTIRE dashboard
         used_types: Dict[str, str] = {}
         all_manifest_types = {
             wt for m in manifest for wt in (m.get("compatibleWidgets") or [])
@@ -948,12 +1006,12 @@ def validate_unified_plan(
                 unused_types = sorted(
                     t for t in all_manifest_types
                     if t not in used_types and t != w.widget_type
-                )
+                )[:12]
                 if unused_types:
                     errors.append(
-                        f"Duplicate chart widget_type '{w.widget_type}' used by '{used_types[w.widget_type]}' and '{w.id}'. "
-                        f"Each chart type may appear AT MOST ONCE across the dashboard. "
-                        f"Replace '{w.id}' using one of the unused chart types available in DatasetManifest: {unused_types}."
+                        f"Duplicate widget_type '{w.widget_type}' used by '{used_types[w.widget_type]}' and '{w.id}'. "
+                        f"Each widget_type may appear AT MOST ONCE across the dashboard. "
+                        f"Replace '{w.id}' using an unused compatible widget such as: {unused_types}."
                     )
             else:
                 used_types[w.widget_type] = w.id
@@ -973,21 +1031,108 @@ def validate_unified_plan(
                     f"(unused '/active_file/*' paths available: {unused_af})."
                 )
 
-        # 4. Require at least 4 scientific charts/graphs when the manifest has >= 5 datasets
-        chart_widgets = [
-            w for w in plan.widgets
-            if w.widget_type not in ("KpiSparkStrip", "ToolWorkbench")
-        ]
-        if len(manifest) >= 5 and len(chart_widgets) < 4:
-            errors.append(
-                f"Dashboard has only {len(chart_widgets)} chart/graph widgets (excluding KPI & ToolWorkbench), "
-                f"but {len(manifest)} datasets are available. Include at least 4 distinct scientific charts/graphs "
-                f"(6–7 total widgets including KpiSparkStrip and ToolWorkbench) across the U-shaped space."
-            )
+        # 4. Data-chart count, temporal player mandate, & true 2D Bento mosaic variety checks
+        if is_bento:
+            chart_widgets = [w for w in plan.widgets if is_analytical_chart(w.widget_type)]
+            non_chart_tiles = [
+                w
+                for w in plan.widgets
+                if not is_analytical_chart(w.widget_type) and w.widget_type != "ToolWorkbench"
+            ]
+            micro_1x1 = [w for w in plan.widgets if (w.size or "").strip().lower() == "1x1"]
+            min_charts_needed = 4 if len(manifest) >= 7 else (3 if len(micro_1x1) >= 2 else 4)
+            if len(manifest) >= 5 and len(chart_widgets) < min_charts_needed:
+                errors.append(
+                    f"Dashboard has only {len(chart_widgets)} real analytical charts/graphs (found {[w.widget_type for w in chart_widgets]}; "
+                    f"non-chart KPI/strip tiles were {[w.widget_type for w in non_chart_tiles]}), "
+                    f"but {len(manifest)} datasets are available. Include at least {min_charts_needed} distinct multi-row analytical charts/graphs (`2x2`/`3x2`/`4x2`/`2x3`)."
+                )
+            if len(manifest) >= 7 and len(non_chart_tiles) > 2:
+                errors.append(
+                    f"Too many non-chart KPI/strip tiles ({len(non_chart_tiles)}: {[w.widget_type for w in non_chart_tiles]}). "
+                    f"Keep AT MOST 2 compact micro-tiles (e.g., two '1x1' tiles) and replace extra KPI/split/strip tiles with real multi-row analytical charts."
+                )
+            if len(chart_widgets) >= 4:
+                avail_chart_families = {
+                    BENTO_WIDGET_CATALOG.get(wt, {}).get("family")
+                    for m in manifest
+                    for wt in (m.get("compatibleWidgets") or [])
+                    if is_analytical_chart(wt)
+                }
+                used_chart_families = {
+                    BENTO_WIDGET_CATALOG.get(w.widget_type, {}).get("family")
+                    for w in chart_widgets
+                }
+                if len(avail_chart_families) >= 3 and len(used_chart_families) < 3:
+                    errors.append(
+                        f"Charts use only {len(used_chart_families)} analytical families ({sorted(str(f) for f in used_chart_families)}). "
+                        f"Spread your charts across at least 3 distinct families from: {sorted(str(f) for f in avail_chart_families)}."
+                    )
+            has_timeline_entry = any(m.get("dataPath") == "/task/timeline" for m in manifest)
+            if has_temporal and has_timeline_entry:
+                has_temporal_player = any(
+                    w.widget_type == "TemporalAnimationPlayer" and w.data_path == "/task/timeline"
+                    for w in plan.widgets
+                )
+                if not has_temporal_player:
+                    errors.append(
+                        "This workspace has a multi-date timeline ('/task/timeline'). You MUST include 'TemporalAnimationPlayer' "
+                        "bound to '/task/timeline' (size '2x2', '3x2', or '2x3') rather than binding '/task/timeline' to a static chart."
+                    )
+            if len(manifest) >= 5:
+                if len(micro_1x1) < 2:
+                    one_x_one_opts = sorted(
+                        wt
+                        for m in manifest
+                        for wt in (m.get("compatibleWidgets") or [])
+                        if "1x1" in (BENTO_WIDGET_CATALOG.get(wt, {}).get("supported_sizes") or [])
+                    )[:10]
+                    if one_x_one_opts:
+                        errors.append(
+                            f"2D Bento mosaic requires at least two '1x1' side-by-side/stacked micro-tiles "
+                            f"(found {len(micro_1x1)}) so the 2-column grid looks truly 2D instead of a 1D stack. "
+                            f"Bind two distinct unused datasets to '1x1' tiles from: {one_x_one_opts}."
+                        )
+                distinct_sizes = {
+                    (w.size or BENTO_WIDGET_CATALOG.get(w.widget_type, {}).get("default_size") or "2x2").strip().lower()
+                    for w in plan.widgets
+                }
+                if len(distinct_sizes) < 2:
+                    errors.append(
+                        f"All widgets used the same size ({list(distinct_sizes)}). "
+                        f"Mix sizes (e.g. two '1x1' tiles, '2x1' strips, '2x2' or '3x2'/'4x2' hero charts, and '2x3' ToolWorkbench)."
+                    )
+        else:
+            chart_widgets = [
+                w for w in plan.widgets
+                if w.widget_type not in ("KpiSparkStrip", "ToolWorkbench")
+            ]
+            if len(manifest) >= 5 and len(chart_widgets) < 4:
+                errors.append(
+                    f"Dashboard has only {len(chart_widgets)} chart/graph widgets (excluding KPI & ToolWorkbench), "
+                    f"but {len(manifest)} datasets are available. Include at least 4 distinct scientific charts/graphs "
+                    f"(6–7 total widgets including KpiSparkStrip and ToolWorkbench) across the U-shaped space."
+                )
 
     # Allocate pixel geometry & check readability minimums
     geom = u_geometry or evidence.get("u_geometry") or evidence.get("viewport_budgets")
-    geom_errors = _allocate_arm_pixels(plan, geom)
+    if is_bento:
+        if repair_minor_issues:
+            rebalance_bento_plan(plan, geom)
+        bento_grid = compute_bento_grid(geom, plan.u_layout)
+        geom_errors: List[str] = []
+        for side_name, side_widgets in (("left", plan.left), ("right", plan.right), ("bottom", plan.bottom_middle)):
+            if not side_widgets:
+                continue
+            _, _, _, s_errs = pack_bento_arm(
+                side_widgets,
+                bento_grid[side_name],
+                repair_minor_issues=repair_minor_issues,
+            )
+            geom_errors.extend(s_errs)
+    else:
+        geom_errors = _allocate_arm_pixels(plan, geom)
+
     if not repair_minor_issues:
         errors.extend(geom_errors)
 
@@ -1007,19 +1152,20 @@ def validate_and_balance_plan(
     plan: DashboardPlan,
     evidence: Dict[str, Any],
     variation_offset: int = 0,
+    layout_mode: str = "classic_1d",
 ) -> DashboardPlan:
     """
     Backward-compatible entry point that validates and allocates pixels on the
-    unified plan with safe minor-issue repair enabled (no forced downgrades or
-    forced widget-to-side rules).
+    unified plan with safe minor-issue repair enabled.
     """
-    del variation_offset  # No longer used for deterministic overrides
+    del variation_offset
     validated, _ = validate_unified_plan(
         plan,
         evidence,
         u_geometry=evidence.get("u_geometry") or evidence.get("viewport_budgets"),
         previous_plan=None,
         repair_minor_issues=True,
+        layout_mode=layout_mode,
     )
     return validated
 
@@ -1027,6 +1173,8 @@ def validate_and_balance_plan(
 def compile_plan_to_a2ui_messages(
     plan: DashboardPlan,
     data_model: Dict[str, Any],
+    u_geometry: Optional[Dict[str, Any]] = None,
+    layout_mode: str = "classic_1d",
 ) -> List[Dict[str, Any]]:
     """
     Compile the validated unified `DashboardPlan` and `data_model` into official
@@ -1034,11 +1182,13 @@ def compile_plan_to_a2ui_messages(
     for the 3 physical sides of the U-shaped canvas (`region-left`, `region-right`,
     `region-bottom`).
     """
+    is_bento = layout_mode == "bento_2d"
     messages: List[Dict[str, Any]] = []
     meta_block = {
         "scientific_domain": plan.scientific_domain,
         "domain_theme": plan.domain_theme,
         "u_layout": plan.u_layout,
+        "layout_mode": layout_mode,
     }
     data_model["meta"] = meta_block
     enriched_model = {
@@ -1046,13 +1196,18 @@ def compile_plan_to_a2ui_messages(
         "meta": meta_block,
     }
 
-    region_map: List[Tuple[str, str, List[WidgetSpec]]] = [
-        (SURFACE_LEFT, "left", plan.left),
-        (SURFACE_RIGHT, "right", plan.right),
-        (SURFACE_BOTTOM, "bottom_middle", plan.bottom_middle),
+    if is_bento:
+        rebalance_bento_plan(plan, u_geometry)
+
+    bento_grid = compute_bento_grid(u_geometry, plan.u_layout) if is_bento else {}
+
+    region_map: List[Tuple[str, str, str, List[WidgetSpec]]] = [
+        (SURFACE_LEFT, "left", "left", plan.left),
+        (SURFACE_RIGHT, "right", "right", plan.right),
+        (SURFACE_BOTTOM, "bottom_middle", "bottom", plan.bottom_middle),
     ]
 
-    for surface_id, region_key, widgets in region_map:
+    for surface_id, region_key, arm_key, widgets in region_map:
         messages.append({
             "version": "v0.9",
             "createSurface": {
@@ -1071,57 +1226,117 @@ def compile_plan_to_a2ui_messages(
         })
 
         child_ids = [f"{surface_id}_{w.id}" for w in widgets]
-        track_weights = [max(1, int(w.span or 6)) for w in widgets]
-        min_heights = [
-            int(w.min_height_px or WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {}).get("min_h") or 155)
-            for w in widgets
-        ]
-        track_modes = [
-            "auto"
-            if (
-                region_key != "bottom_middle"
-                and WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {}).get("natural_size_mode") == "auto"
+
+        if is_bento:
+            placements, eff_cols, eff_rows, _ = pack_bento_arm(
+                widgets,
+                bento_grid[arm_key],
+                repair_minor_issues=True,
             )
-            else "fr"
-            for w in widgets
-        ]
-        comp_nodes: List[Dict[str, Any]] = [
-            {
+            placement_by_id = {p["id"]: p for p in placements}
+            placed_widgets = [w for w in widgets if w.id in placement_by_id]
+            child_ids = [f"{surface_id}_{w.id}" for w in placed_widgets]
+            arm_cell_h = int(bento_grid[arm_key]["cell_h"])
+            root_node: Dict[str, Any] = {
                 "id": "root",
                 "component": "RegionBento",
                 "children": child_ids,
                 "region": region_key,
+                "layoutMode": "bento",
+                "gridCols": eff_cols,
+                "gridRows": eff_rows,
+                "cellHpx": arm_cell_h,
                 "domainTheme": plan.domain_theme,
-                "trackWeights": track_weights,
-                "minHeights": min_heights,
-                "trackModes": track_modes,
+                "placements": [
+                    {**placement_by_id[w.id], "id": f"{surface_id}_{w.id}"}
+                    for w in placed_widgets
+                ],
+                # Parallel primitive arrays guarantee span preservation across @a2ui/react child wrappers
+                "gridColsList": [int(placement_by_id[w.id]["gridCol"]) for w in placed_widgets],
+                "gridRowsList": [int(placement_by_id[w.id]["gridRow"]) for w in placed_widgets],
+                "cellWList": [int(placement_by_id[w.id]["cellW"]) for w in placed_widgets],
+                "cellHList": [int(placement_by_id[w.id]["cellH"]) for w in placed_widgets],
             }
-        ]
-        for w, cid in zip(widgets, child_ids):
-            cat = WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {})
-            node: Dict[str, Any] = {
-                "id": cid,
-                "component": w.widget_type,
-                "widgetId": cid,
-                "title": w.title,
-                "subtitle": w.subtitle,
-                "scope": w.scope,
-                "dataPath": w.data_path,
-                "side": w.side,
-                "span": w.span,
-                "colSpan": w.col_span,
-                "rowSpan": w.row_span,
-                "heightTier": w.height_tier,
-                "minHeightPx": int(w.min_height_px or cat.get("min_h") or 160),
-                "aspectPreference": str(cat.get("aspect_preference") or "flexible"),
-                "allocatedHeightPx": w.allocated_height_px,
-                "allocatedWidthPx": w.allocated_width_px,
-                "domainTheme": plan.domain_theme,
-                "data": {"path": w.data_path},
-            }
-            if w.tool_config is not None:
-                node["toolConfig"] = w.tool_config.model_dump()
-            comp_nodes.append(node)
+            comp_nodes: List[Dict[str, Any]] = [root_node]
+            for w, cid in zip(placed_widgets, child_ids):
+                p = placement_by_id[w.id]
+                cat = BENTO_WIDGET_CATALOG.get(w.widget_type, {})
+                node: Dict[str, Any] = {
+                    "id": cid,
+                    "component": w.widget_type,
+                    "widgetId": cid,
+                    "title": w.title,
+                    "subtitle": w.subtitle,
+                    "scope": w.scope,
+                    "dataPath": w.data_path,
+                    "side": w.side,
+                    "size": p["size"],
+                    "cellW": int(p["cellW"]),
+                    "cellH": int(p["cellH"]),
+                    "gridCol": int(p["gridCol"]),
+                    "gridRow": int(p["gridRow"]),
+                    "allocatedWidthPx": int(p["allocatedW"]),
+                    "allocatedHeightPx": int(p["allocatedH"]),
+                    "minHeightPx": int(cat.get("min_h") or 104),
+                    "aspectPreference": str(cat.get("aspect_preference") or "flexible"),
+                    "domainTheme": plan.domain_theme,
+                    "data": {"path": w.data_path},
+                }
+                if w.tool_config is not None:
+                    node["toolConfig"] = w.tool_config.model_dump()
+                comp_nodes.append(node)
+        else:
+            track_weights = [max(1, int(w.span or 6)) for w in widgets]
+            min_heights = [
+                int(w.min_height_px or WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {}).get("min_h") or 155)
+                for w in widgets
+            ]
+            track_modes = [
+                "auto"
+                if (
+                    region_key != "bottom_middle"
+                    and WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {}).get("natural_size_mode") == "auto"
+                )
+                else "fr"
+                for w in widgets
+            ]
+            comp_nodes = [
+                {
+                    "id": "root",
+                    "component": "RegionBento",
+                    "children": child_ids,
+                    "region": region_key,
+                    "domainTheme": plan.domain_theme,
+                    "trackWeights": track_weights,
+                    "minHeights": min_heights,
+                    "trackModes": track_modes,
+                }
+            ]
+            for w, cid in zip(widgets, child_ids):
+                cat = WIDGET_REQUIREMENTS_CATALOG.get(w.widget_type, {})
+                node = {
+                    "id": cid,
+                    "component": w.widget_type,
+                    "widgetId": cid,
+                    "title": w.title,
+                    "subtitle": w.subtitle,
+                    "scope": w.scope,
+                    "dataPath": w.data_path,
+                    "side": w.side,
+                    "span": w.span,
+                    "colSpan": w.col_span,
+                    "rowSpan": w.row_span,
+                    "heightTier": w.height_tier,
+                    "minHeightPx": int(w.min_height_px or cat.get("min_h") or 160),
+                    "aspectPreference": str(cat.get("aspect_preference") or "flexible"),
+                    "allocatedHeightPx": w.allocated_height_px,
+                    "allocatedWidthPx": w.allocated_width_px,
+                    "domainTheme": plan.domain_theme,
+                    "data": {"path": w.data_path},
+                }
+                if w.tool_config is not None:
+                    node["toolConfig"] = w.tool_config.model_dump()
+                comp_nodes.append(node)
 
         messages.append({
             "version": "v0.9",
